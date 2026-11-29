@@ -1,5 +1,5 @@
 /**
- * SQL Server 生产迁移：建 14 张表 + 8 索引（TypeORM synchronize=false 的生产路径）。
+ * SQL Server 生产迁移：创建缺失白名单表并执行索引与存量升级（TypeORM synchronize=false 的生产路径）。
  * 用法：npm run migrate:prod（连接配置从 .env 读取，DB_TYPE=mssql 时执行）。
  * 说明：开发库（sqlite）用 synchronize=true 自动建表，无需本脚本；
  *      本脚本对 mssql 执行幂等 DDL（IF OBJECT_ID 保护，可重复执行）。
@@ -27,7 +27,7 @@ const DDL: string[] = [
     code NVARCHAR(32) NOT NULL,
     name NVARCHAR(64) NOT NULL,
     region NVARCHAR(32) NOT NULL DEFAULT N'总部',
-    status NVARCHAR(16) NOT NULL DEFAULT 'active',
+    status NVARCHAR(16) NOT NULL DEFAULT 'draft',
     created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())`,
   // —— 用户（登录锁定：failed_count>=LOGIN_MAX_FAIL → locked_until=now+LOGIN_LOCK_MIN）——
   // status：active|pending|rejected|locked|disabled；username 全局唯一（登录仅凭用户名，跨租户不重名）
@@ -38,6 +38,9 @@ const DDL: string[] = [
     password_hash NVARCHAR(128) NOT NULL,
     display_name NVARCHAR(32) NOT NULL,
     email NVARCHAR(128) NULL,
+    task_digest_enabled INT NOT NULL DEFAULT 0,
+    task_digest_last_attempt_at DATETIME2 NULL,
+    task_digest_last_sent_at DATETIME2 NULL,
     status NVARCHAR(16) NOT NULL DEFAULT 'active',
     failed_count INT NOT NULL DEFAULT 0,
     locked_until DATETIME2 NULL,
@@ -414,6 +417,47 @@ const DDL: string[] = [
     reviewed_at DATETIME2 NULL,
     created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     CONSTRAINT FK_ai_waste_issue_batch FOREIGN KEY (batch_id) REFERENCES t_ai_waste_batch(batch_id))`,
+  // —— 跨批次人工采纳分析集：原始批次只读保留，set 仅保存人工决策与来源溯源 ——
+  `IF OBJECT_ID('t_ai_waste_analysis_set','U') IS NULL CREATE TABLE t_ai_waste_analysis_set (
+    set_id NVARCHAR(36) NOT NULL PRIMARY KEY,
+    tenant_id NVARCHAR(32) NOT NULL DEFAULT 'DEFAULT',
+    task_id NVARCHAR(32) NULL,
+    station_id NVARCHAR(32) NOT NULL,
+    version INT NOT NULL,
+    element_source NVARCHAR(16) NOT NULL,
+    title NVARCHAR(128) NOT NULL DEFAULT N'浪费问题识别清单',
+    status NVARCHAR(16) NOT NULL DEFAULT 'open',
+    active_scope_key NVARCHAR(256) NULL,
+    created_by NVARCHAR(32) NOT NULL,
+    finalized_by NVARCHAR(32) NULL,
+    finalized_at DATETIME2 NULL,
+    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT FK_ai_waste_analysis_set_station FOREIGN KEY (station_id) REFERENCES t_station(station_id),
+    CONSTRAINT CK_ai_waste_analysis_set_status CHECK (status IN ('open', 'finalized')),
+    CONSTRAINT CK_ai_waste_analysis_set_source CHECK (element_source IN ('manual', 'ai_assisted')))`,
+  `IF OBJECT_ID('t_ai_waste_analysis_item','U') IS NULL CREATE TABLE t_ai_waste_analysis_item (
+    item_id NVARCHAR(36) NOT NULL PRIMARY KEY,
+    set_id NVARCHAR(36) NOT NULL,
+    tenant_id NVARCHAR(32) NOT NULL DEFAULT 'DEFAULT',
+    batch_id NVARCHAR(36) NOT NULL,
+    source_type NVARCHAR(16) NOT NULL,
+    source_id NVARCHAR(36) NOT NULL,
+    status NVARCHAR(16) NOT NULL,
+    canonical_item_id NVARCHAR(36) NULL,
+    snapshot_json NVARCHAR(MAX) NULL,
+    decision_by NVARCHAR(32) NOT NULL,
+    decision_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    decision_note NVARCHAR(256) NULL,
+    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT FK_ai_waste_analysis_item_set FOREIGN KEY (set_id) REFERENCES t_ai_waste_analysis_set(set_id) ON DELETE CASCADE,
+    CONSTRAINT FK_ai_waste_analysis_item_batch FOREIGN KEY (batch_id) REFERENCES t_ai_waste_batch(batch_id),
+    CONSTRAINT FK_ai_waste_analysis_item_canonical FOREIGN KEY (canonical_item_id) REFERENCES t_ai_waste_analysis_item(item_id),
+    CONSTRAINT UQ_ai_waste_analysis_item_source UNIQUE (set_id, source_type, source_id),
+    CONSTRAINT CK_ai_waste_analysis_item_type CHECK (source_type IN ('finding', 'issue')),
+    CONSTRAINT CK_ai_waste_analysis_item_status CHECK (status IN ('included', 'excluded', 'merged')),
+    CONSTRAINT CK_ai_waste_analysis_item_canonical CHECK ((status = 'merged' AND canonical_item_id IS NOT NULL) OR (status <> 'merged' AND canonical_item_id IS NULL)))`,
   // —— 批量导出留档（v3.62，2026-11-09 用户决策「写入数据库」）：每次导出成功后落一行 + 文件存 storage/exports/ ——
   // 可见性=本人∪全权角色；复下载按记录可见性判定；布尔列 BIT（实体侧不写 type，v3.60 教训）
   `IF OBJECT_ID('t_batch_export_record','U') IS NULL CREATE TABLE t_batch_export_record (
@@ -475,7 +519,72 @@ const DDL: string[] = [
     ct_snapshot DECIMAL(10,2) NULL,
     tt_snapshot DECIMAL(10,2) NULL,
     seq_no INT NOT NULL DEFAULT 0,
+    membership_status NVARCHAR(16) NOT NULL DEFAULT 'active',
+    withdrawn_at DATETIME2 NULL,
+    withdrawn_by NVARCHAR(32) NULL,
+    withdrawal_reason NVARCHAR(256) NULL,
     CONSTRAINT PK_t_task_station PRIMARY KEY (task_id, station_id))`,
+  // —— 任务成员：仅授予任务级可见性；工位 ACL 与模块权限仍独立校验 ——
+  `IF OBJECT_ID('t_task_member','U') IS NULL CREATE TABLE t_task_member (
+    task_id NVARCHAR(32) NOT NULL,
+    user_id NVARCHAR(32) NOT NULL,
+    tenant_id NVARCHAR(32) NOT NULL DEFAULT 'DEFAULT',
+    member_role NVARCHAR(16) NOT NULL DEFAULT 'viewer',
+    status NVARCHAR(16) NOT NULL DEFAULT 'active',
+    added_by NVARCHAR(32) NOT NULL,
+    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    removed_at DATETIME2 NULL,
+    removed_by NVARCHAR(32) NULL,
+    CONSTRAINT PK_t_task_member PRIMARY KEY (task_id, user_id),
+    CONSTRAINT FK_t_task_member_task FOREIGN KEY (task_id) REFERENCES t_decomposition_task(task_id),
+    CONSTRAINT FK_t_task_member_user FOREIGN KEY (user_id) REFERENCES t_user(user_id))`,
+  // v3.68：循环观察与可复用动作模板；分析结果仍以 t_element 的逐次实测为底稿。
+  `IF OBJECT_ID('t_cycle_template','U') IS NULL CREATE TABLE t_cycle_template (
+    cycle_template_id NVARCHAR(36) NOT NULL PRIMARY KEY,
+    tenant_id NVARCHAR(32) NOT NULL DEFAULT 'DEFAULT',
+    task_id NVARCHAR(32) NOT NULL,
+    station_id NVARCHAR(32) NOT NULL,
+    source_bol_version INT NOT NULL,
+    template_name NVARCHAR(128) NOT NULL,
+    template_kind NVARCHAR(16) NOT NULL DEFAULT 'normal',
+    revision INT NOT NULL DEFAULT 1,
+    is_active INT NOT NULL DEFAULT 1,
+    created_by NVARCHAR(32) NOT NULL,
+    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT FK_t_cycle_template_task FOREIGN KEY (task_id) REFERENCES t_decomposition_task(task_id),
+    CONSTRAINT FK_t_cycle_template_station FOREIGN KEY (station_id) REFERENCES t_station(station_id))`,
+  `IF OBJECT_ID('t_cycle_template_element','U') IS NULL CREATE TABLE t_cycle_template_element (
+    template_element_id NVARCHAR(36) NOT NULL PRIMARY KEY,
+    cycle_template_id NVARCHAR(36) NOT NULL,
+    step_no INT NOT NULL,
+    offset_ms INT NOT NULL,
+    dur_s DECIMAL(10,2) NOT NULL,
+    hand NVARCHAR(4) NOT NULL,
+    type NVARCHAR(16) NOT NULL,
+    [desc] NVARCHAR(120) NOT NULL,
+    va_class NVARCHAR(8) NOT NULL,
+    rating DECIMAL(4,2) NOT NULL DEFAULT 1.0,
+    allowance DECIMAL(4,2) NOT NULL DEFAULT 0.15,
+    CONSTRAINT FK_t_cycle_template_element_template FOREIGN KEY (cycle_template_id) REFERENCES t_cycle_template(cycle_template_id),
+    CONSTRAINT UQ_t_cycle_template_element_step UNIQUE (cycle_template_id, step_no))`,
+  `IF OBJECT_ID('t_cycle_observation','U') IS NULL CREATE TABLE t_cycle_observation (
+    cycle_id NVARCHAR(36) NOT NULL PRIMARY KEY,
+    tenant_id NVARCHAR(32) NOT NULL DEFAULT 'DEFAULT',
+    task_id NVARCHAR(32) NOT NULL,
+    station_id NVARCHAR(32) NOT NULL,
+    bol_version INT NOT NULL,
+    cycle_no INT NOT NULL,
+    start_ms INT NOT NULL,
+    end_ms INT NOT NULL,
+    status NVARCHAR(16) NOT NULL DEFAULT 'normal',
+    include_in_stats INT NOT NULL DEFAULT 1,
+    reason NVARCHAR(256) NULL,
+    cycle_template_id NVARCHAR(36) NULL,
+    created_by NVARCHAR(32) NOT NULL,
+    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT FK_t_cycle_observation_task FOREIGN KEY (task_id) REFERENCES t_decomposition_task(task_id),
+    CONSTRAINT FK_t_cycle_observation_station FOREIGN KEY (station_id) REFERENCES t_station(station_id),
+    CONSTRAINT FK_t_cycle_observation_template FOREIGN KEY (cycle_template_id) REFERENCES t_cycle_template(cycle_template_id))`,
   // —— 正式 AI 业务逐次 HTTP 调用用量（不含 prompt/响应/API Key；NULL Token=上游未报告）——
   `IF OBJECT_ID('t_ai_usage_event','U') IS NULL CREATE TABLE t_ai_usage_event (
     usage_id NVARCHAR(36) NOT NULL PRIMARY KEY,
@@ -511,13 +620,67 @@ const DDL: string[] = [
     reject_count INT NOT NULL DEFAULT 1,
     last_reject_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     weight DECIMAL(5,2) NOT NULL DEFAULT 1.0,
+    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())`,
+
+  // v3.67（2026-11-23 用户书面同意，白名单 34→35）：改善闭环统一 Case 表
+  // 一表贯穿「VA/浪费依据 → 5W1H → ECRS+动作经济措施 → 审核 → 实施 → 实际节省」；
+  // producer 只作来源标签，不改变评分口径。mixed 来源线禁止写入本表。
+  `IF OBJECT_ID('t_improvement_case','U') IS NULL CREATE TABLE t_improvement_case (
+    case_id NVARCHAR(36) NOT NULL PRIMARY KEY,
+    tenant_id NVARCHAR(32) NOT NULL DEFAULT 'DEFAULT',
+    task_id NVARCHAR(32) NULL,
+    station_id NVARCHAR(32) NOT NULL,
+    line_id NVARCHAR(32) NOT NULL,
+    bol_version INT NOT NULL,
+    element_source NVARCHAR(16) NOT NULL,
+    producer NVARCHAR(16) NOT NULL,
+    source_ref NVARCHAR(64) NULL,
+    rule_versions NVARCHAR(128) NULL,
+    prompt_version NVARCHAR(16) NULL,
+    element_ids NVARCHAR(MAX) NULL,
+    element_seqs NVARCHAR(MAX) NULL,
+    va_classes NVARCHAR(MAX) NULL,
+    waste_type NVARCHAR(32) NULL,
+    waste_evidence NVARCHAR(360) NULL,
+    trigger_ids NVARCHAR(128) NULL,
+    five_w NVARCHAR(MAX) NULL,
+    ecrs NVARCHAR(4) NULL,
+    motion_economy NVARCHAR(64) NULL,
+    measure NVARCHAR(256) NOT NULL,
+    est_save_s DECIMAL(10,2) NOT NULL DEFAULT 0,
+    priority INT NOT NULL DEFAULT 0,
+    tier NVARCHAR(4) NULL,
+    difficulty INT NOT NULL DEFAULT 1,
+    risk_flags NVARCHAR(128) NULL,
+    validation_trace NVARCHAR(MAX) NULL,
+    scoring_model NVARCHAR(16) NULL,
+    status NVARCHAR(16) NOT NULL DEFAULT 'pending',
+    reviewed_by NVARCHAR(32) NULL,
+    reviewed_at DATETIME2 NULL,
+    reject_code NVARCHAR(4) NULL,
+    reject_reason NVARCHAR(256) NULL,
+    decision_reason NVARCHAR(256) NULL,
+    imp_id NVARCHAR(36) NULL,
+    owner NVARCHAR(32) NULL,
+    due DATETIME2 NULL,
+    actual_measure NVARCHAR(256) NULL,
+    actual_completed_at DATETIME2 NULL,
+    actual_save_s DECIMAL(10,2) NULL,
+    verified_by NVARCHAR(32) NULL,
+    verified_at DATETIME2 NULL,
+    before_ct DECIMAL(10,2) NULL,
+    after_ct DECIMAL(10,2) NULL,
+    effect_gap DECIMAL(10,2) NULL,
+    effect_ratio DECIMAL(10,4) NULL,
     created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
-    INDEX idx_fbp_tenant_type (tenant_id, pattern_type, reject_count DESC),
-    INDEX idx_fbp_weight (tenant_id, weight DESC))`,
+    updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())`,
 ];
 
 /** 存量库幂等升级（DDL 仅对新建库生效；老库需下列 ALTER 补齐增量） */
 const MIGRATIONS: string[] = [
+  `IF COL_LENGTH('t_user','task_digest_enabled') IS NULL ALTER TABLE t_user ADD task_digest_enabled INT NOT NULL DEFAULT 0`,
+  `IF COL_LENGTH('t_user','task_digest_last_attempt_at') IS NULL ALTER TABLE t_user ADD task_digest_last_attempt_at DATETIME2 NULL`,
+  `IF COL_LENGTH('t_user','task_digest_last_sent_at') IS NULL ALTER TABLE t_user ADD task_digest_last_sent_at DATETIME2 NULL`,
   // v3.1：t_user 增加 email 列
   `IF COL_LENGTH('t_user','email') IS NULL ALTER TABLE t_user ADD email NVARCHAR(128) NULL`,
   // v3.1：username 由租户内唯一改为全局唯一（存量无跨租户重名时安全；执行前已由迁移前检查保证）
@@ -553,6 +716,12 @@ const MIGRATIONS: string[] = [
   `IF COL_LENGTH('t_improvement','ai_suggestion_id') IS NULL ALTER TABLE t_improvement ADD ai_suggestion_id NVARCHAR(36) NULL`,
   // v3.33：t_element 来源溯源（source='manual'|'ai_assisted'，供 AI 采纳率统计；候选不入库，接受后落此列）
   `IF COL_LENGTH('t_element','source') IS NULL ALTER TABLE t_element ADD source NVARCHAR(16) NOT NULL DEFAULT 'manual'`,
+  `IF COL_LENGTH('t_element','cycle_id') IS NULL ALTER TABLE t_element ADD cycle_id NVARCHAR(36) NULL`,
+  `IF COL_LENGTH('t_element','template_element_id') IS NULL ALTER TABLE t_element ADD template_element_id NVARCHAR(36) NULL`,
+  `IF COL_LENGTH('t_cycle_template_element','offset_ms') IS NULL ALTER TABLE t_cycle_template_element ADD offset_ms INT NOT NULL CONSTRAINT DF_cycle_template_element_offset DEFAULT 0`,
+  `IF COL_LENGTH('t_cycle_template_element','dur_s') IS NULL ALTER TABLE t_cycle_template_element ADD dur_s DECIMAL(10,2) NOT NULL CONSTRAINT DF_cycle_template_element_dur DEFAULT 1`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_t_element_cycle') ALTER TABLE t_element ADD CONSTRAINT FK_t_element_cycle FOREIGN KEY (cycle_id) REFERENCES t_cycle_observation(cycle_id)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_t_element_template_element') ALTER TABLE t_element ADD CONSTRAINT FK_t_element_template_element FOREIGN KEY (template_element_id) REFERENCES t_cycle_template_element(template_element_id)`,
   // v3.42：工位归属与协作（方案 A）——owner_user_id 归属人；存量一律归 created_by（用户决策 #4，无例外）
   `IF COL_LENGTH('t_station','owner_user_id') IS NULL ALTER TABLE t_station ADD owner_user_id NVARCHAR(32) NULL`,
   `IF OBJECT_ID('t_station','U') IS NOT NULL AND COL_LENGTH('t_station','owner_user_id') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = OBJECT_ID('t_station') AND c.name = 'owner_user_id' AND c.is_nullable = 0)
@@ -780,6 +949,19 @@ const MIGRATIONS: string[] = [
   `IF COL_LENGTH('t_improvement','overdue_notified_at') IS NULL ALTER TABLE t_improvement ADD overdue_notified_at DATETIME2 NULL`,
   // v3.66 P3（2026-11-23 用户确认）：AI 改善自优化——否决原因回写
   `IF COL_LENGTH('t_ai_suggestion','reject_reason') IS NULL ALTER TABLE t_ai_suggestion ADD reject_reason NVARCHAR(256) NULL`,
+  // v3.67（2026-11-23 用户书面同意）：改善闭环 Case ↔ 执行任务双向溯源
+  `IF COL_LENGTH('t_improvement','case_id') IS NULL ALTER TABLE t_improvement ADD case_id NVARCHAR(36) NULL`,
+  // 索引必须在 case_id 加列之后建（INDEXES 先于 MIGRATIONS 执行）
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_imp_case') CREATE INDEX idx_imp_case ON t_improvement (tenant_id, case_id)`,
+  // v3.67：LLM 5W1H 落到 producer 明细（Case 提升时优先使用）
+  `IF COL_LENGTH('t_ai_suggestion','five_w') IS NULL ALTER TABLE t_ai_suggestion ADD five_w NVARCHAR(MAX) NULL`,
+  `IF COL_LENGTH('t_ai_waste_issue','five_w') IS NULL ALTER TABLE t_ai_waste_issue ADD five_w NVARCHAR(MAX) NULL`,
+  // S1：工位成员退出履历与 Case 忽略原因（均为既有白名单表）
+  `IF COL_LENGTH('t_task_station','membership_status') IS NULL ALTER TABLE t_task_station ADD membership_status NVARCHAR(16) NOT NULL CONSTRAINT DF_task_station_membership_status DEFAULT 'active'`,
+  `IF COL_LENGTH('t_task_station','withdrawn_at') IS NULL ALTER TABLE t_task_station ADD withdrawn_at DATETIME2 NULL`,
+  `IF COL_LENGTH('t_task_station','withdrawn_by') IS NULL ALTER TABLE t_task_station ADD withdrawn_by NVARCHAR(32) NULL`,
+  `IF COL_LENGTH('t_task_station','withdrawal_reason') IS NULL ALTER TABLE t_task_station ADD withdrawal_reason NVARCHAR(256) NULL`,
+  `IF COL_LENGTH('t_improvement_case','decision_reason') IS NULL ALTER TABLE t_improvement_case ADD decision_reason NVARCHAR(256) NULL`,
 ];
 
 const INDEXES: string[] = [
@@ -801,6 +983,10 @@ const INDEXES: string[] = [
   // P3-9：浪费识别批次按工位查询 + 批次明细查询
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_ai_waste_batch_station') CREATE INDEX idx_ai_waste_batch_station ON t_ai_waste_batch (tenant_id, station_id, created_at)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_ai_waste_issue_batch') CREATE INDEX idx_ai_waste_issue_batch ON t_ai_waste_issue (batch_id)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UQ_ai_waste_analysis_set_active_scope') CREATE UNIQUE INDEX UQ_ai_waste_analysis_set_active_scope ON t_ai_waste_analysis_set (active_scope_key) WHERE active_scope_key IS NOT NULL`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_ai_waste_analysis_set_scope') CREATE INDEX idx_ai_waste_analysis_set_scope ON t_ai_waste_analysis_set (tenant_id, task_id, station_id, element_source, version, status)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_ai_waste_analysis_item_set_status') CREATE INDEX idx_ai_waste_analysis_item_set_status ON t_ai_waste_analysis_item (set_id, status, created_at)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_ai_waste_analysis_item_batch') CREATE INDEX idx_ai_waste_analysis_item_batch ON t_ai_waste_analysis_item (batch_id)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_ai_usage_tenant_time') CREATE INDEX idx_ai_usage_tenant_time ON t_ai_usage_event (tenant_id, created_at)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_ai_usage_station_time') CREATE INDEX idx_ai_usage_station_time ON t_ai_usage_event (tenant_id, station_id, created_at)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_ai_usage_user_time') CREATE INDEX idx_ai_usage_user_time ON t_ai_usage_event (tenant_id, user_id, created_at)`,
@@ -812,6 +998,17 @@ const INDEXES: string[] = [
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_task_tenant_line') CREATE INDEX idx_task_tenant_line ON t_decomposition_task (tenant_id, line_id, created_at)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UQ_task_tenant_no') CREATE UNIQUE INDEX UQ_task_tenant_no ON t_decomposition_task (tenant_id, task_no)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_task_station_tenant_station') CREATE INDEX idx_task_station_tenant_station ON t_task_station (tenant_id, station_id)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_task_member_tenant_user_status') CREATE INDEX idx_task_member_tenant_user_status ON t_task_member (tenant_id, user_id, status)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_cycle_template_scope') CREATE INDEX idx_cycle_template_scope ON t_cycle_template (tenant_id, task_id, station_id, is_active)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_cycle_observation_version') CREATE INDEX idx_cycle_observation_version ON t_cycle_observation (tenant_id, task_id, station_id, bol_version, include_in_stats)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_cycle_template_element_template') CREATE INDEX idx_cycle_template_element_template ON t_cycle_template_element (cycle_template_id, step_no)`,
+  // v3.67：改善闭环 Case 查询索引（工位待审 / 任务 / 来源线+版本）
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_case_station_status') CREATE INDEX idx_case_station_status ON t_improvement_case (tenant_id, station_id, status, created_at)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_case_task_status') CREATE INDEX idx_case_task_status ON t_improvement_case (tenant_id, task_id, status)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_case_source_version') CREATE INDEX idx_case_source_version ON t_improvement_case (tenant_id, station_id, element_source, bol_version)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UQ_case_source_ref') CREATE UNIQUE INDEX UQ_case_source_ref ON t_improvement_case (tenant_id, producer, source_ref, bol_version) WHERE source_ref IS NOT NULL`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_fbp_tenant_type') CREATE INDEX idx_fbp_tenant_type ON t_ai_feedback_pattern (tenant_id, pattern_type, reject_count DESC)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_fbp_weight') CREATE INDEX idx_fbp_weight ON t_ai_feedback_pattern (tenant_id, weight DESC)`,
 
 ];
 
@@ -836,7 +1033,7 @@ async function main() {
   for (const sql of MIGRATIONS) {
     await conn.query(sql);
   }
-  console.log(`SQL Server 迁移完成：${DDL.length} 表 + ${INDEXES.length} 索引 + ${MIGRATIONS.length} 项存量升级（库 ${cfg.dbName}@${cfg.dbHost}）`);
+  console.log(`SQL Server 迁移完成：${DDL.length} 条前置迁移语句 + ${INDEXES.length} 索引 + ${MIGRATIONS.length} 项存量升级（库 ${cfg.dbName}@${cfg.dbHost}）`);
   await conn.destroy();
 }
 

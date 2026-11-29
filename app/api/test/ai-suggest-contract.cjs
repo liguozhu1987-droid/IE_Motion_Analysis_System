@@ -128,6 +128,7 @@ async function purgeByName(name) {
   await dbExec(`DELETE FROM t_ai_waste_issue WHERE station_id IN (${inIds})`).catch(() => {});
   await dbExec(`DELETE FROM t_ai_waste_issue WHERE batch_id IN (SELECT batch_id FROM t_ai_waste_batch WHERE station_id IN (${inIds}))`).catch(() => {});
   await dbExec(`DELETE FROM t_ai_waste_batch WHERE station_id IN (${inIds})`).catch(() => {});
+  await dbExec(`DELETE FROM t_improvement_case WHERE station_id IN (${inIds})`).catch(() => {});
   await dbExec(`DELETE FROM t_ai_suggestion WHERE station_id IN (${inIds})`).catch(() => {});
   await dbExec(`DELETE FROM t_ai_suggestion_batch WHERE station_id IN (${inIds})`).catch(() => {});
   await dbExec(`DELETE FROM t_improvement WHERE station_id IN (${inIds})`).catch(() => {});
@@ -142,6 +143,7 @@ async function setupStation(base, token, stationId, name) {
   /* 单 ID 清理同样按 FK 倒序（finding → batch → station） */
   await dbExec("DELETE FROM t_ai_waste_finding WHERE station_id = '" + stationId + "'").catch(() => {});
   await dbExec("DELETE FROM t_ai_waste_issue WHERE station_id = '" + stationId + "'").catch(() => {});
+  await dbExec("DELETE FROM t_improvement_case WHERE station_id = '" + stationId + "'").catch(() => {});
   await dbExec("DELETE FROM t_ai_suggestion WHERE station_id = '" + stationId + "'").catch(() => {});
   await dbExec("DELETE FROM t_ai_suggestion_batch WHERE station_id = '" + stationId + "'").catch(() => {});
   await dbExec("DELETE FROM t_improvement WHERE station_id = '" + stationId + "'").catch(() => {});
@@ -249,7 +251,7 @@ async function main() {
     { element_seqs: [3], waste_type: '寻找选择', method: 'S', factor: 0.5, measure: '供料唯一化一穴一件消除挑选动作', verif: 2 },
   ]);
   mockCallCount = 0;
-  const gen1 = await api(base, 'POST', `/api/stations/${stId}/ai-suggestions/generate`, { token: adminToken });
+  const gen1 = await api(base, 'POST', `/api/stations/${stId}/ai-suggestions/generate?source=manual`, { token: adminToken });
   check('生成 → 200 且非幂等命中', gen1.status === 200 && gen1.data?.idempotent_hit !== true, gen1.status);
   check('批次状态=done 且完成时间已记录', gen1.data?.status === 'done' && !!gen1.data?.completed_at, gen1.data?.status);
   const sugList = gen1.data?.suggestions ?? [];
@@ -272,28 +274,50 @@ async function main() {
   // ── 幂等槽位 200 ──
   console.log('\n[Phase B3] 幂等槽位 200/409');
   mockCallCount = 0;
-  const genAgain = await api(base, 'POST', `/api/stations/${stId}/ai-suggestions/generate`, { token: adminToken });
+  const genAgain = await api(base, 'POST', `/api/stations/${stId}/ai-suggestions/generate?source=manual`, { token: adminToken });
   check('同 (station,user) 重复生成 → 200 幂等命中 idempotent_hit=true', genAgain.status === 200 && genAgain.data?.idempotent_hit === true, genAgain.data?.idempotent_hit);
   check('幂等命中不调 LLM（mock 调用次数仍为 0）', mockCallCount === 0, mockCallCount);
   // 不同用户 = 新槽位（配额槽按 (tenant,station,user)），须先给 ie1 配额（B1 已置 0）
   await dbExec(`UPDATE t_user SET ai_quota = 5, ai_quota_used = 0 WHERE username = 'ie1'`);
   // v3.55：同上——主工位 owner 是 admin，ie1 需为 editor 协作者才过得了资源级写守卫
   await api(base, 'POST', `/api/stations/${stId}/collaborators`, { token: adminToken, body: { user_id: 'u_ie1', acl_role: 'editor' } });
-  const genOtherUser = await api(base, 'POST', `/api/stations/${stId}/ai-suggestions/generate`, { token: ieToken });
+  const genOtherUser = await api(base, 'POST', `/api/stations/${stId}/ai-suggestions/generate?source=manual`, { token: ieToken });
   check('同工位不同用户 → 新槽位正常生成（200；done 批非进行中不 409）', genOtherUser.status === 200, genOtherUser.status);
 
-  // ── 采纳（红线 422 → 确认 → t_improvement source=ai）──
-  console.log('\n[Phase B4] 采纳闭环（红线 422 → 确认 → 复制进 t_improvement）');
+  // ── 送入改善闭环（红线 422 → 确认 → t_improvement_case）──
+  console.log('\n[Phase B4] 改善闭环 Case（红线 422 → 确认 → Case 审核后创建执行任务）');
   const adopt1 = await api(base, 'POST', `/api/ai-suggestions/${sugList[0].suggestion_id}/adopt`, { token: adminToken, body: {} });
-  check('采纳无红线建议 → 200 且 imp_id 返回', adopt1.status === 200 && /^IMP-/.test(adopt1.data?.imp_id ?? ''), adopt1.data);
-  const impRows = await dbQuery(`SELECT * FROM t_improvement WHERE ai_suggestion_id = '${sugList[0].suggestion_id}'`);
-  check('t_improvement 复制：source=ai + status=待实施 + ai_suggestion_id 回填',
-    impRows.length === 1 && impRows[0].source === 'ai' && impRows[0].status === '待实施', impRows[0]?.source);
-  const sugAfter = await api(base, 'GET', `/api/stations/${stId}/ai-suggestions`, { token: adminToken });
+  check('送入无红线建议 → 200 且 case_id 返回', adopt1.status === 200 && !!adopt1.data?.case_id, adopt1.data);
+  const caseRows = await dbQuery(`SELECT * FROM t_improvement_case WHERE source_ref = '${sugList[0].suggestion_id}' AND producer = 'ai_suggest'`);
+  check('Case 待审核：producer=ai_suggest + status=pending + 未创建执行任务',
+    caseRows.length === 1 && caseRows[0].status === 'pending' && !caseRows[0].imp_id, caseRows[0]?.status);
+  const prematureImp = await dbQuery(`SELECT COUNT(*) AS n FROM t_improvement WHERE ai_suggestion_id = '${sugList[0].suggestion_id}'`);
+  check('Case 审核前不写入旧改善任务表', Number(prematureImp[0]?.n ?? 0) === 0, prematureImp[0]?.n);
+  const caseEdit = await api(base, 'PATCH', `/api/improvement-cases/${adopt1.data?.case_id}`, {
+    token: adminToken,
+    body: {
+      five_w: {
+        what: '持住动作造成额外非增值时间',
+        why: '工件未被定位装置固定，需要人工持续扶持',
+        how: '增加定位夹具固定工件并释放操作人员双手',
+      },
+      ecrs: 'E',
+      motion_economy: [],
+      measure: '增加定位夹具固定工件并取消人工持续扶持',
+    },
+  });
+  check('Case 补全后可保存', caseEdit.status === 200 && caseEdit.data?.five_w?._draft === false, caseEdit.data);
+  const caseReview = await api(base, 'POST', `/api/improvement-cases/${adopt1.data?.case_id}/review`, {
+    token: adminToken, body: { decision: 'accepted' },
+  });
+  check('Case 审核通过后才创建执行任务', caseReview.status === 200 && caseReview.data?.status === 'accepted'
+    && !!caseReview.data?.imp_id, caseReview.data);
+  const sugAfter = await api(base, 'GET', `/api/stations/${stId}/ai-suggestions?source=manual`, { token: adminToken });
   const sugAfterRow = (sugAfter.data?.suggestions ?? []).find((s) => s.suggestion_id === sugList[0].suggestion_id);
   check('回写 t_ai_suggestion：已采纳 + reviewed_by=admin', sugAfterRow?.status === '已采纳' && sugAfterRow?.reviewed_by === 'admin', sugAfterRow?.status);
   const adoptRepeat = await api(base, 'POST', `/api/ai-suggestions/${sugList[0].suggestion_id}/adopt`, { token: adminToken, body: {} });
-  check('重复采纳 → 409（状态非待审）', adoptRepeat.status === 409, adoptRepeat.status);
+  check('重复送入闭环 → 200 幂等返回同一 Case', adoptRepeat.status === 200
+    && adoptRepeat.data?.case_id === adopt1.data?.case_id && adoptRepeat.data?.idempotent === true, adoptRepeat.data);
   const adoptMissing = await api(base, 'POST', '/api/ai-suggestions/NO-SUCH-ID/adopt', { token: adminToken, body: {} });
   check('采纳不存在建议 → 404', adoptMissing.status === 404, adoptMissing.status);
 
@@ -303,19 +327,25 @@ async function main() {
   ]);
   const stRed = `L01-ST${String(Math.floor(Math.random() * 90) + 10)}`;
   await setupStation(base, adminToken, stRed, 'AI红线场景工位');
-  const genRed = await api(base, 'POST', `/api/stations/${stRed}/ai-suggestions/generate`, { token: adminToken });
+  const genRed = await api(base, 'POST', `/api/stations/${stRed}/ai-suggestions/generate?source=manual`, { token: adminToken });
   const redSug = (genRed.data?.suggestions ?? [])[0];
   check('条件词建议生成成功并加签 needs_quality_redline', !!redSug && (redSug.risk_flags ?? []).includes('needs_quality_redline'), redSug?.risk_flags);
   check('红线未确认 tier 封顶 P2', redSug?.tier !== 'P1', redSug?.tier);
   const redAdopt = await api(base, 'POST', `/api/ai-suggestions/${redSug.suggestion_id}/adopt`, { token: adminToken, body: {} });
-  check('红线未确认采纳 → 422 REDLINE_CONFIRM_REQUIRED', redAdopt.status === 422 && redAdopt.data?.code === 'REDLINE_CONFIRM_REQUIRED'
+  check('红线未确认送入闭环 → 422 REDLINE_CONFIRM_REQUIRED', redAdopt.status === 422 && redAdopt.data?.code === 'REDLINE_CONFIRM_REQUIRED'
     && (redAdopt.data?.requires ?? []).some((r) => r.type === 'quality'), redAdopt.data?.code);
+  const redBulk = await api(base, 'POST', `/api/stations/${stRed}/cases/promote`, {
+    token: adminToken, body: { producer: 'ai_suggest', element_source: 'manual' },
+  });
+  check('批量提升跳过未确认红线建议', redBulk.status === 200 && redBulk.data?.created === 0
+    && redBulk.data?.awaiting_confirmation === 1, redBulk.data);
   const redAdopt2 = await api(base, 'POST', `/api/ai-suggestions/${redSug.suggestion_id}/adopt`, {
     token: adminToken, body: { confirmations: { quality: { name: '张品质', date: '2026-10-25' } } },
   });
-  check('品质确认后采纳 → 200', redAdopt2.status === 200, redAdopt2.status);
-  const redImp = await dbQuery(`SELECT measure, source FROM t_improvement WHERE ai_suggestion_id = '${redSug.suggestion_id}'`);
-  check('红线确认标记追加 measure 尾部', /\[品质确认:张品质 2026-10-25\]/.test(redImp[0]?.measure ?? ''), redImp[0]?.measure);
+  check('品质确认后送入闭环 → 200', redAdopt2.status === 200 && !!redAdopt2.data?.case_id, redAdopt2.data);
+  const redCase = await dbQuery(`SELECT measure, producer, status FROM t_improvement_case WHERE source_ref = '${redSug.suggestion_id}'`);
+  check('红线确认标记保存在 Case 措施并保持待审核', redCase[0]?.producer === 'ai_suggest'
+    && redCase[0]?.status === 'pending' && /\[品质确认:张品质 2026-10-25\]/.test(redCase[0]?.measure ?? ''), redCase[0]?.measure);
 
   // ── 否决 ──
   mockScene = () => ([
@@ -332,12 +362,12 @@ async function main() {
   check('重复否决 → 409', rejRepeat.status === 409, rejRepeat.status);
 
   // ── 校验轨迹 / 列表 ──
-  const listFull = await api(base, 'GET', `/api/stations/${stId}/ai-suggestions`, { token: adminToken });
+  const listFull = await api(base, 'GET', `/api/stations/${stId}/ai-suggestions?source=manual`, { token: adminToken });
   check('列表含批次状态与生成时间', listFull.status === 200 && (listFull.data?.batches ?? []).length > 0
     && !!listFull.data.batches[0].completed_at, listFull.data?.batches?.length);
 
   // ── 无假金额（未配置 params 产线）──
-  console.log('\n[Phase B5] 无假金额（annual_yuan=null，P0-5）');
+  console.log('\n[Phase B5] Case 中保留服务端计算的节省秒数（不生成虚假金额）');
   // L02（OTHER 租户线）未配置收益参数——OTHER 租户工位走 other1
   const other = await api(base, 'POST', '/api/auth/login', { body: { username: 'other1', password: '123456' } });
   const otherToken = other.data.accessToken;
@@ -352,17 +382,19 @@ async function main() {
   mockScene = () => ([
     { element_seqs: [1], waste_type: '持住', method: 'E', measure: '治具夹持替代人工持住壳体动作', eliminate_basis: 'SOP规定双手装配无需持住', verif: 2 },
   ]);
-  const genNoParam = await api(base, 'POST', `/api/stations/${stNoParam}/ai-suggestions/generate`, { token: otherToken });
+  const genNoParam = await api(base, 'POST', `/api/stations/${stNoParam}/ai-suggestions/generate?source=manual`, { token: otherToken });
   const noParamSug = (genNoParam.data?.suggestions ?? [])[0];
   if (noParamSug) {
-    // 采纳后看 imp 记录 annual 相关字段（adopt 返回 note）
+    // 转入 Case 后查看服务端计算的节省秒数，不应在审核前生成执行任务
     const adoptNoParam = await api(base, 'POST', `/api/ai-suggestions/${noParamSug.suggestion_id}/adopt`, { token: otherToken, body: {} });
-    check('未配置 params：采纳返回 note 提示（无假金额）', adoptNoParam.status === 200 && /未配置/.test(adoptNoParam.data?.note ?? ''), adoptNoParam.data?.note);
-    const impNoParam = await dbQuery(`SELECT est_save_s, measure FROM t_improvement WHERE ai_suggestion_id = '${noParamSug.suggestion_id}'`);
-    check('未配置 params：t_improvement 落库 est_save_s 为服务端计算值（非 LLM 数字）',
-      impNoParam.length === 1 && Number(impNoParam[0].est_save_s) > 0 && Number(impNoParam[0].est_save_s) < 10, impNoParam[0]?.est_save_s);
+    check('未配置 params：转入 Case 成功且不返回未核实金额', adoptNoParam.status === 200
+      && !!adoptNoParam.data?.case_id && adoptNoParam.data?.annual_yuan === undefined, adoptNoParam.data);
+    const caseNoParam = await dbQuery(`SELECT est_save_s, measure, imp_id FROM t_improvement_case WHERE source_ref = '${noParamSug.suggestion_id}'`);
+    check('未配置 params：Case 的节省秒数为服务端计算值且未创建执行任务',
+      caseNoParam.length === 1 && Number(caseNoParam[0].est_save_s) > 0
+      && Number(caseNoParam[0].est_save_s) < 10 && !caseNoParam[0].imp_id, caseNoParam[0]?.est_save_s);
   } else {
-    check('未配置 params：生成成功（金额在采纳/响应侧为 null）', genNoParam.status === 200, genNoParam.status);
+    check('未配置 params：建议生成成功', genNoParam.status === 200, genNoParam.status);
   }
 
   // ── 配额计费与豁免 ──

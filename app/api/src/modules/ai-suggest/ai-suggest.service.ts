@@ -12,7 +12,6 @@ import { AiCustomDict } from './entities/ai-custom-dict.entity';
 import { AiSetting } from './entities/ai-setting.entity';
 import { AiLlmProfile } from './entities/ai-llm-profile.entity';
 import { AiFeedbackPattern } from './entities/ai-feedback-pattern.entity';
-import { Improvement } from '../../entities/improvement.entity';
 import { AnalysisService } from '../analysis/analysis.service';
 import { StationRepository } from '../stations/stations.service';
 import { ElementRepository } from '../elements/element.repository';
@@ -22,9 +21,11 @@ import {
   CompactElement, SuggestUserPayload,
 } from './prompt';
 import { ValidationContext, RawSuggestion, validateSuggestions, ValidatedItem } from './validator';
-import { ComputeParams, estimateAnnualYuan, maxTokensFor, scoreBatch, sortWithVerif } from './calculator';
+import { ComputeParams, maxTokensFor, scoreBatch, sortWithVerif } from './calculator';
 import { round2 } from '../../core/shared/util';
+import { REJECT_REASON_LABELS } from '../../core/improvement/constants';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
+import { TaskStation } from '../../entities/task-station.entity';
 
 /** 建议表仓库（租户安全） */
 class AiSuggestionRepository extends BaseRepository<AiSuggestion> {
@@ -45,6 +46,14 @@ const inflight = new Map<string, Promise<{ status: number; payload: any }>>();
 
 /** LLM 建议条目数字字段剥除（铁律②：LLM 禁产数字，输出中的数字字段一律剥除重算） */
 function stripNumbers(raw: any): RawSuggestion {
+  const str = (v: unknown) => (typeof v === 'string' ? v : '');
+  const five = raw?.five_w && typeof raw.five_w === 'object'
+    ? {
+      what: str(raw.five_w.what), why: str(raw.five_w.why), where: str(raw.five_w.where),
+      when: str(raw.five_w.when), who: str(raw.five_w.who), how: str(raw.five_w.how),
+      how_much: str(raw.five_w.how_much),
+    }
+    : undefined;
   return {
     element_seqs: Array.isArray(raw?.element_seqs) ? raw.element_seqs : [],
     waste_type: typeof raw?.waste_type === 'string' ? raw.waste_type : '',
@@ -54,6 +63,7 @@ function stripNumbers(raw: any): RawSuggestion {
     measure: typeof raw?.measure === 'string' ? raw.measure : '',
     eliminate_basis: typeof raw?.eliminate_basis === 'string' ? raw.eliminate_basis : undefined,
     verif: Number.isFinite(Number(raw?.verif)) ? Number(raw.verif) : undefined,
+    five_w: five,
   };
 }
 
@@ -559,6 +569,7 @@ export class AiSuggestService {
     ];
     const opts = {
       maxTokens: maxTokensFor(compact.length), temperature: 0.3, ignoreGlobalSwitch: true, disableThinking: true,
+      timeoutMs: this.cfg.aiSuggestTimeoutMs,
       endpoint: { baseUrl, apiKey, model },
     };
 
@@ -675,8 +686,17 @@ export class AiSuggestService {
     await this.assertEnabled();
     const station = await this.stationRepo.findOne({ station_id: stationId });
     if (!station) throw new NotFoundException(`工位 ${stationId} 不存在`);
-    const scope = await this.taskScope.resolveCurrent(stationId, explicitTaskId);
+    const scope = await this.taskScope.assertWritable(stationId, explicitTaskId);
     const taskId = scope.task_id;
+    if (taskId) {
+      const taskLink = await this.ds.getRepository(TaskStation).findOne({
+        where: { tenant_id: station.tenant_id, task_id: taskId, station_id: stationId } as any,
+      });
+      if (taskLink) {
+        station.version = Number(taskLink.bol_version) || station.version;
+        station.tt = taskLink.tt_snapshot ?? station.tt;
+      }
+    }
 
     // 配额语义：is_unlimited = 持 user:write ∨ quota=-1（超管豁免，DB 值对超管无效）
     const user = await this.ds.getRepository('t_user').findOne({ where: { user_id: userId } } as any) as any;
@@ -818,7 +838,7 @@ export class AiSuggestService {
 
     // 真实 LLM 调用 + 三轮校验
     try {
-      const result = await this.runLlmAndValidate(station, batchId, userId, source);
+      const result = await this.runLlmAndValidate(station, batchId, userId, source, taskId);
       const doneStatus = result.length > 0 ? 'done' : 'done_empty';
       // 配额自增与批次 done 同事务（纪律⑤；done_empty 计费——模型成本已发生）
       await this.batchRepo.transaction(async (mgr) => {
@@ -846,7 +866,7 @@ export class AiSuggestService {
   /** input_hash = sha1(紧凑负载 + 规则 rv + prompt_version)（调用策略 3；v3.46：按来源线分线计算）
    *  Phase 3 / D4：task 纳入 hash 输入——跨任务同内容不共享缓存（接受命中率下降 / LLM 成本上升）。 */
   private async computeInputHash(station: any, source: SuggestSource, taskId: string | null): Promise<string> {
-    const [elements, wastes] = await this.loadStationContext(station, source);
+    const [elements, wastes] = await this.loadStationContext(station, source, taskId);
     const ecrsa = this.rules.getActive('ecrsa_map');
     const wasteRules = this.rules.getActive('waste_triggers');
     const payload: SuggestUserPayload = {
@@ -859,8 +879,8 @@ export class AiSuggestService {
 
   /** 按来源线装载（v3.46）：mixed=全量 active（legacy 口径）；manual/ai_assisted=只取对应来源子集的 active 要素。
    *  要素实体来源字段名为 source（值 'manual'|'ai_assisted'）→ 紧凑负载 + 分析 wastes */
-  private async loadStationContext(station: any, source: SuggestSource): Promise<[CompactElement[], { waste: string; evidence: string; seqs: number[] }[]]> {
-    const analysis = await this.analysis.analyzeStationAtVersion(station, station.version);
+  private async loadStationContext(station: any, source: SuggestSource, taskId?: string | null): Promise<[CompactElement[], { waste: string; evidence: string; seqs: number[] }[]]> {
+    const analysis = await this.analysis.analyzeStationAtVersion(station, station.version, taskId);
     const active = (analysis.elements ?? []).filter((el: any) => Number(el.outlier_flag) === 0 && (source === 'mixed' || el.source === source));
     const compact: CompactElement[] = active.map((el: any) => ({
       seq: Number(el.seq), type: el.type, va_class: el.va_effective ?? el.va_class,
@@ -889,9 +909,9 @@ export class AiSuggestService {
   }
 
   /** LLM 调用 + 三轮校验 + 数字计算 + 落库（校验轨迹随行；v3.46：按来源线过滤输入要素） */
-  private async runLlmAndValidate(station: any, batchId: string, userId: string, source: SuggestSource): Promise<ValidatedItem[]> {
-    const [compact, wastes] = await this.loadStationContext(station, source);
-    const analysis = await this.analysis.analyzeStationAtVersion(station, station.version);
+  private async runLlmAndValidate(station: any, batchId: string, userId: string, source: SuggestSource, taskId?: string | null): Promise<ValidatedItem[]> {
+    const [compact, wastes] = await this.loadStationContext(station, source, taskId);
+    const analysis = await this.analysis.analyzeStationAtVersion(station, station.version, taskId);
     // ctx.elements 用来源线过滤后的 active 子集，保持与 prompt 输入（compact）一致
     const activeEls = (analysis.elements ?? []).filter((el: any) => Number(el.outlier_flag) === 0 && (source === 'mixed' || el.source === source));
     const whitelist = await this.wasteWhitelist(station.tenant_id);
@@ -923,14 +943,18 @@ export class AiSuggestService {
     // v3.66 P3：注入已否决的高权重模式作为负样本，减少同类低质建议
     const negatives = await this.topNegativeExamples(station.tenant_id);
     const negSuffix = negatives.length > 0
-      ? `\n\n【历史被拒模式——请避免输出同类建议】以下关键词已被反复否决，请不要输出含这些表述的建议：\n${negatives.join('、')}`
+      ? `\n\n【历史被拒模式——请避免输出同类建议】以下模式/关键词已被反复否决，请不要输出含这些表述的建议：\n${negatives.join('、')}`
       : '';
     const messages = [
       { role: 'system' as const, content: SUGGEST_SYSTEM_PROMPT + negSuffix },
       { role: 'user' as const, content: userPrompt },
     ];
     const effLlm = await this.effectiveAi();
-    const opts = { maxTokens: maxTokensFor(compact.length), temperature: 0.3, ignoreGlobalSwitch: true, disableThinking: true, endpoint: { baseUrl: effLlm.baseUrl, apiKey: effLlm.apiKey, model: effLlm.model } };
+    const opts = {
+      maxTokens: maxTokensFor(compact.length), temperature: 0.3, ignoreGlobalSwitch: true, disableThinking: true,
+      timeoutMs: this.cfg.aiSuggestTimeoutMs,
+      endpoint: { baseUrl: effLlm.baseUrl, apiKey: effLlm.apiKey, model: effLlm.model },
+    };
 
     // 解析失败重试 1 次（规格书 §5）
     const llm = this.llm;
@@ -987,6 +1011,7 @@ export class AiSuggestService {
           status: '待审',
           validation_trace: JSON.stringify(it.trace),
           raw_json: rawJson,
+          five_w: it.five_w ? JSON.stringify(it.five_w) : null,
         } as any);
         await mgr.save(row);
       }
@@ -1022,6 +1047,7 @@ export class AiSuggestService {
           est_save_s: Number(s.est_save_s), priority: s.priority, tier: s.tier,
           difficulty: s.difficulty, verif: s.verif, risk_flags: s.risk_flags,
           status: '待审', validation_trace: s.validation_trace, raw_json: s.raw_json,
+          five_w: s.five_w,
         } as any);
         await mgr.save(row);
       }
@@ -1051,6 +1077,7 @@ export class AiSuggestService {
       risk_flags: flags,
       status: r.status,
       validation_trace: r.validation_trace ? JSON.parse(r.validation_trace) : null,
+      five_w: (() => { try { return r.five_w ? JSON.parse(r.five_w) : null; } catch { return null; } })(),
       reviewed_by: r.reviewed_by, reviewed_at: r.reviewed_at,
       created_at: r.created_at,
     };
@@ -1100,85 +1127,120 @@ export class AiSuggestService {
     };
   }
 
+  /**
+ * 阶段 1：改善闭环 Case 的「AI 建议」生产者数据源（只读，不依赖 AI 开关）。
+ * 只返回待审建议；由 ImprovementCasesService 提升为 Case（source_ref=suggestion_id，幂等）。
+ */
+  async pendingForCase(
+    stationId: string,
+    source: SuggestSource,
+    explicitTaskId?: string | null,
+    suggestionId?: string,
+  ) {
+    const station = await this.stationRepo.findOne({ station_id: stationId });
+    if (!station) throw new NotFoundException(`工位 ${stationId} 不存在`);
+    const scope = await this.taskScope.resolveCurrent(stationId, explicitTaskId);
+    const batches = await this.batchRepo.find({
+      station_id: stationId, task_id: scope.task_id, element_source: source,
+    } as any, { order: { created_at: 'DESC' } });
+    if (batches.length === 0) return [];
+    const batchMap = new Map(batches.map((b) => [b.batch_id, b]));
+    const ids = batches.map((b) => b.batch_id);
+    const qb = this.ds.getRepository(AiSuggestion).createQueryBuilder('s')
+      .where('s.batch_id IN (:...ids)', { ids })
+      .andWhere("s.status = '待审'")
+      .orderBy('s.priority', 'DESC');
+    if (suggestionId) qb.andWhere('s.suggestion_id = :suggestionId', { suggestionId });
+    const rows = await qb.getMany();
+    return rows.map((r) => ({
+      ...this.suggestionVo(r),
+      element_source: source,
+      task_id: scope.task_id,
+      prompt_version: batchMap.get(r.batch_id)?.prompt_version ?? null,
+      model: batchMap.get(r.batch_id)?.model ?? null,
+    }));
+  }
+
+  /** Case 批量提升不收集红线确认；命中项应留在待审列表走单条确认流程。 */
+  caseAdoptionRequirements(suggestion: {
+    waste_type: string;
+    measure: string;
+    risk_flags?: string | string[] | null;
+  }) {
+    const redline = this.rules.getActive('redline_keywords').json;
+    const measure = String(suggestion.measure ?? '');
+    const flags = Array.isArray(suggestion.risk_flags)
+      ? suggestion.risk_flags.join('|')
+      : String(suggestion.risk_flags ?? '');
+    const qualityHit = flags.includes('needs_quality_redline')
+      || (suggestion.waste_type === '检验冗余'
+        && (redline?.quality?.keywords ?? []).some((keyword: string) => measure.includes(keyword)));
+    const ergoHit = (redline?.ergonomics?.keywords ?? []).some((keyword: string) => measure.includes(keyword));
+    const requires: { type: string; message: string }[] = [];
+    if (qualityHit) {
+      requires.push({ type: 'quality', message: '本条措施取消/弱化检验或含条件词，须品质确认（填写确认人+日期）' });
+    }
+    if (ergoHit) {
+      requires.push({ type: 'ergonomics', message: '本条措施涉及弯腰/扭转/高举等人因风险，须人因复核' });
+    }
+    return requires;
+  }
+
   // ───────────────────────── 采纳 / 否决 ─────────────────────────
 
-  /**
-   * 采纳（POST /ai-suggestions/:id/adopt）：
-   * 红线未确认 422 REDLINE_CONFIRM_REQUIRED（语义与现引擎一致）；
-   * measure+红线标记≤250 超出拒绝（P1-2）；element_ids 写入长度超限拒绝提示拆分（P1-3）；
-   * 事务：写 t_improvement{source:'ai',ai_suggestion_id,status:'待实施'} + 回写 t_ai_suggestion。
-   */
-  async adopt(suggestionId: string, operator: string, confirmations?: { quality?: any; ergonomics?: any }, explicitTaskId?: string | null) {
+  /** 校验单条建议转入改善闭环所需的来源、任务和红线确认信息。 */
+  async prepareCaseAdoption(
+    suggestionId: string,
+    confirmations?: { quality?: { name?: string; date?: string }; ergonomics?: { name?: string; date?: string } },
+    explicitTaskId?: string | null,
+  ) {
     await this.assertEnabled();
     const s = await this.suggRepo.findOne({ suggestion_id: suggestionId } as any);
     if (!s) throw new NotFoundException(`AI 建议 ${suggestionId} 不存在`);
-    if (s.status !== '待审') throw new ConflictException(`建议状态为「${s.status}」，只有待审建议可采纳`);
-
-    const station = await this.stationRepo.findOne({ station_id: s.station_id });
-    if (!station) throw new NotFoundException(`工位 ${s.station_id} 不存在`);
-
-    // 红线检测（redline_keywords 口径与现引擎 checkRedlines 一致：语义复刻、零修改现有文件）
-    const redline = this.rules.getActive('redline_keywords').json;
-    const measureStr = String(s.measure ?? '');
-    const qualityHit = (s.risk_flags ?? '').includes('needs_quality_redline')
-      || (s.waste_type === '检验冗余' && (redline?.quality?.keywords ?? []).some((k: string) => measureStr.includes(k)));
-    const ergoHit = (redline?.ergonomics?.keywords ?? []).some((k: string) => measureStr.includes(k));
-    const requires: { type: string; message: string }[] = [];
-    if (qualityHit && !confirmations?.quality) {
-      requires.push({ type: 'quality', message: '本条措施取消/弱化检验或含条件词，须品质确认（填写确认人+日期）' });
-    }
-    if (ergoHit && !confirmations?.ergonomics) {
-      requires.push({ type: 'ergonomics', message: '本条措施涉及弯腰/扭转/高举等人因风险，须人因复核' });
-    }
-    if (requires.length > 0) {
-      throw new UnprocessableEntityException({ message: '红线确认未完成，暂不能采纳', code: 'REDLINE_CONFIRM_REQUIRED', requires });
-    }
-
-    // 红线确认标记追加（留痕口径与现引擎一致）
-    const markers: string[] = [];
-    if (confirmations?.quality) markers.push(`[品质确认:${confirmations.quality.name || 'IE'} ${confirmations.quality.date || new Date().toISOString().slice(0, 10)}]`);
-    if (confirmations?.ergonomics) markers.push(`[人因复核:${confirmations.ergonomics.name || 'IE'} ${confirmations.ergonomics.date || new Date().toISOString().slice(0, 10)}]`);
-    const finalMeasure = `${measureStr}${markers.length > 0 ? ` ${markers.join(' ')}` : ''}`;
-    // P1-2：measure+红线标记 ≤250（写入 t_improvement.measure NVARCHAR(256) 留安全边界）
-    if (finalMeasure.length > 250) {
-      throw new BadRequestException({ message: `措施文案+确认标记共 ${finalMeasure.length} 字，超出 250 上限`, code: 'MEASURE_TOO_LONG', hint: '请缩短措施文案后重试' });
-    }
-    // P1-3：element_ids 写入长度（t_improvement.element_ids NVARCHAR(256)）超限拒绝提示拆分
-    const elementIdsStr = s.element_ids ?? '';
-    if (elementIdsStr.length > 256) {
-      throw new BadRequestException({ message: `涉及要素 ${s.element_ids.split(',').length} 个超出单条建议写入上限（element_ids>256 字符）`, code: 'ELEMENT_IDS_TOO_LONG', hint: '请将该建议在 AI 列表中拆分为多条后采纳' });
-    }
-
-    const params = this.lineParams(station.line_id);
-    const annual = estimateAnnualYuan(Number(s.est_save_s), params);
-    const impId = `IMP-${s.station_id}-${Date.now()}-AI`;
-    const beforeCt = Number(station.ct ?? 0);
-    // Wave2 / #106：改善任务归属**来源批次**的任务号，而不是重新解析「当前任务」——
-    // 采纳的是哪一轮 AI 建议就归哪一轮，避免前端切换任务后把历史建议错挂（A-106-1）。
     const sourceBatch = s.batch_id
       ? await this.ds.getRepository(AiSuggestionBatch).findOne({ where: { batch_id: s.batch_id } } as any)
       : null;
-    const impTaskId = sourceBatch?.task_id
+    if (explicitTaskId && sourceBatch?.task_id && explicitTaskId !== sourceBatch.task_id) {
+      throw new ConflictException('AI 建议属于另一改善任务，不可在当前任务上下文中采纳');
+    }
+    const taskId = sourceBatch?.task_id
       ?? (await this.taskScope.resolveCurrent(s.station_id, explicitTaskId)).task_id;
+    await this.taskScope.assertWritable(s.station_id, taskId);
+    if (s.status !== '待审' && s.status !== '已采纳') {
+      throw new ConflictException(`建议状态为「${s.status}」，只有待审建议可送入改善闭环`);
+    }
 
-    await this.suggRepo.transaction(async (mgr) => {
-      const imp: any = mgr.create(Improvement, {
-        imp_id: impId, tenant_id: s.tenant_id, station_id: s.station_id,
-        element_ids: elementIdsStr, waste_type: s.waste_type, method: s.method,
-        measure: finalMeasure, est_save_s: Number(s.est_save_s), priority: s.priority,
-        status: '待实施', before_ct: beforeCt, after_ct: null,
-        source: 'ai', ai_suggestion_id: s.suggestion_id, task_id: impTaskId,
-      } as any);
-      await mgr.save(imp);
-      await mgr.update(AiSuggestion, { suggestion_id: s.suggestion_id } as any, {
-        status: '已采纳', reviewed_by: operator, reviewed_at: new Date(),
-      } as any);
-    });
+    let finalMeasure = String(s.measure ?? '');
+    if (s.status === '待审') {
+      const requires = this.caseAdoptionRequirements(s);
+      const missing = requires.filter(({ type }) => (
+        type === 'quality' ? !confirmations?.quality : !confirmations?.ergonomics
+      ));
+      if (missing.length > 0) {
+        throw new UnprocessableEntityException({ message: '红线确认未完成，暂不能送入改善闭环', code: 'REDLINE_CONFIRM_REQUIRED', requires: missing });
+      }
+
+      const markers: string[] = [];
+      if (confirmations?.quality) markers.push(`[品质确认:${confirmations.quality.name || 'IE'} ${confirmations.quality.date || new Date().toISOString().slice(0, 10)}]`);
+      if (confirmations?.ergonomics) markers.push(`[人因复核:${confirmations.ergonomics.name || 'IE'} ${confirmations.ergonomics.date || new Date().toISOString().slice(0, 10)}]`);
+      finalMeasure = `${finalMeasure}${markers.length > 0 ? ` ${markers.join(' ')}` : ''}`;
+      if (finalMeasure.length > 250) {
+        throw new BadRequestException({ message: `措施文案+确认标记共 ${finalMeasure.length} 字，超出 250 上限`, code: 'MEASURE_TOO_LONG', hint: '请缩短措施文案后重试' });
+      }
+      if ((s.element_ids ?? '').length > 256) {
+        throw new BadRequestException({ message: `涉及要素 ${s.element_ids.split(',').length} 个超出单条建议写入上限（element_ids>256 字符）`, code: 'ELEMENT_IDS_TOO_LONG', hint: '请将该建议在 AI 列表中拆分后重试' });
+      }
+    }
 
     return {
-      imp_id: impId, suggestion_id: s.suggestion_id, station_id: s.station_id,
-      annual_yuan: annual,
-      note: params.dailyOutput === null ? '日产量/费率未配置：无年化金额（配置后重算）' : null,
+      suggestion_id: s.suggestion_id,
+      station_id: s.station_id,
+      tenant_id: s.tenant_id,
+      status: s.status,
+      version: Number(s.version),
+      element_source: sourceBatch?.element_source ?? 'mixed',
+      task_id: taskId,
+      measure: finalMeasure,
     };
   }
 
@@ -1186,7 +1248,7 @@ export class AiSuggestService {
    * v3.55 建议所属工位反查（供控制器做资源级写守卫）。
    * adopt / reject 的路径参数是 suggestion_id，不是 station_id——
    * 此前这两个端点只受 RBAC「suggestion:generate」保护 →
-   * 同租户任意用户可采纳（写入 t_improvement）或否决他人工位的 AI 建议。
+   * 同租户任意用户可采纳或否决他人工位的 AI 建议。
    */
   async stationIdOfSuggestion(suggestionId: string): Promise<string> {
     const s = await this.suggRepo.findOne({ suggestion_id: suggestionId } as any);
@@ -1195,11 +1257,18 @@ export class AiSuggestService {
   }
 
   /** 否决：status='已否决'+reviewed_by/at；原因码（R1–R8）写入 reject_reason 前缀，供后续结构化汇总 */
-  async reject(suggestionId: string, operator: string, reason?: string, reasonCode?: string) {
+  async reject(suggestionId: string, operator: string, reason?: string, reasonCode?: string, explicitTaskId?: string | null) {
     await this.assertEnabled();
     const s = await this.suggRepo.findOne({ suggestion_id: suggestionId } as any);
     if (!s) throw new NotFoundException(`AI 建议 ${suggestionId} 不存在`);
     if (s.status !== '待审') throw new ConflictException(`建议状态为「${s.status}」，只有待审建议可否决`);
+    const sourceBatch = s.batch_id
+      ? await this.ds.getRepository(AiSuggestionBatch).findOne({ where: { batch_id: s.batch_id } } as any)
+      : null;
+    if (explicitTaskId && sourceBatch?.task_id && explicitTaskId !== sourceBatch.task_id) {
+      throw new ConflictException('AI 建议属于另一改善任务，不可在当前任务上下文中否决');
+    }
+    await this.taskScope.assertWritable(s.station_id, sourceBatch?.task_id);
     const code = reasonCode && /^R[1-8]$/.test(String(reasonCode)) ? String(reasonCode) : null;
     const text = String(reason ?? '').trim().slice(0, 240);
     const stored = (code ? `[${code}]${text ? ` ${text}` : ''}` : text).slice(0, 256) || null;
@@ -1213,6 +1282,11 @@ export class AiSuggestService {
       void this.aggregateFeedback(s.tenant_id, stored).catch((e) => {
         // 反馈聚合属旁路统计，失败不影响否决结果
         console.warn(`否决反馈聚合失败：${(e as Error).message}`);
+      });
+    }
+    if (code) {
+      void this.recordRejectPattern(s.tenant_id, s.waste_type, code, text).catch((e) => {
+        console.warn(`拒绝原因码聚合失败：${(e as Error).message}`);
       });
     }
     const updated = await this.suggRepo.findOne({ suggestion_id: s.suggestion_id } as any);
@@ -1249,13 +1323,42 @@ export class AiSuggestService {
     }
   }
 
-  /** v3.66 P3：查询 TOP 5 高权重被拒模式作为负样本注入生成提示词 */
+  /** v3.66 P3：查询 TOP 高权重被拒模式作为负样本注入生成提示词（阶段 1：含 R1–R8 原因码） */
   async topNegativeExamples(tenantId: string): Promise<string[]> {
     const rows = await this.feedbackRepo.find(
-      { tenant_id: tenantId, pattern_type: 'waste_type' },
-      { order: { weight: 'DESC' }, take: 5 },
+      { tenant_id: tenantId, pattern_type: In(['waste_type', 'reject_reason']) } as any,
+      { order: { weight: 'DESC' }, take: 8 },
     );
-    return rows.map((r) => r.pattern_key).filter(Boolean);
+    return [...new Set(rows.map((r) => r.pattern_key).filter(Boolean))].slice(0, 6);
+  }
+
+  /** 阶段 1：Case 拒绝 → 原因码反馈模式（供 topNegativeExamples 注入提示词） */
+  async recordRejectPattern(tenantId: string, wasteType: string | null, code: string, reason: string) {
+    if (!/^R[1-8]$/.test(String(code))) return;
+    const label = REJECT_REASON_LABELS[code as keyof typeof REJECT_REASON_LABELS] ?? '';
+    const key = `${code} ${label}`.trim().slice(0, 256);
+    const existing = await this.feedbackRepo.find(
+      { tenant_id: tenantId, pattern_type: 'reject_reason', pattern_key: key } as any,
+    );
+    if (existing.length > 0) {
+      const row = existing[0];
+      await this.feedbackRepo.update({ pattern_id: row.pattern_id } as any, {
+        reject_count: (row.reject_count ?? 1) + 1,
+        last_reject_at: new Date(),
+        weight: Math.min(5, (row.weight ?? 1) + 0.5),
+      } as any);
+      return;
+    }
+    await this.feedbackRepo.create({
+      pattern_id: `fb_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      tenant_id: tenantId,
+      pattern_type: 'reject_reason',
+      pattern_key: key,
+      reject_count: 1,
+      last_reject_at: new Date(),
+      weight: 1,
+    } as any);
+    void wasteType; // 预留：后续按 waste_type × code 细分权重
   }
 
   // ───────────────────────── 自定义字典 ─────────────────────────

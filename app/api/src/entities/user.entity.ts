@@ -15,6 +15,9 @@ export class User {
   @Column({ length: 128, select: false }) password_hash: string;
   @Column({ length: 32 }) display_name: string;
   @Column({ length: 128, nullable: true }) email: string | null;
+  @Column({ type: 'int', default: 0 }) task_digest_enabled: number;
+  @Column({ type: 'datetime', nullable: true }) task_digest_last_attempt_at: Date | null;
+  @Column({ type: 'datetime', nullable: true }) task_digest_last_sent_at: Date | null;
   @Column({ length: 16, default: 'active' }) status: string; // active|pending|rejected|locked|disabled
   @Column({ type: 'int', default: 0 }) failed_count: number;
   @Column({ type: 'datetime', nullable: true }) locked_until: Date | null;

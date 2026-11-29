@@ -37,7 +37,7 @@
   `ecrsa_map.json`(RV1.1) / `redline_keywords.json`。**DB 优先、文件兜底，改 JSON 必须 publish 才生效**。
 - **数据层**：SQL Server 17 生产库 `CN_AME`（`synchronize=false`）+ sqlite 开发库；同实例 CMC 产能库只读
   （SELECT-only，零同步）。`app/api/scripts/migrate.ts`（808 行）是**表结构唯一事实来源**。
-- **外部**：IIS ARR 反代（未落地）、OIDC/Keycloak（未接入）、LLM 网关（可选，默认关）、ffmpeg 6.1.1 本地二进制。
+- **外部**：IIS ARR 反代（生产尚未落地）；应用已有 OIDC/Keycloak 接入代码，仓库配置默认关闭，目标服务器与 Keycloak 资源状态待现场核验；LLM 网关（可选，默认关）、ffmpeg 6.1.1 本地二进制。
 
 ## 4. 部署环境与并发口径
 

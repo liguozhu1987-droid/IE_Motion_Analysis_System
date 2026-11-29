@@ -329,22 +329,32 @@ function runNode(script, { cwd, env, timeoutMs = 300000, label = path.basename(s
 function waitHealthy(baseUrl, server, logPath) {
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + 60000;
+    const url = new URL(baseUrl);
+    const port = Number(url.port);
+    const logTail = () => {
+      try {
+        const text = fs.readFileSync(logPath, 'utf8');
+        return `\n--- 隔离 API 日志末 40 行 ---\n${text.split(/\r?\n/).slice(-40).join('\n')}`;
+      } catch (e) {
+        return `\n--- 隔离 API 日志不可读：${e.message} ---`;
+      }
+    };
     const attempt = () => {
       if (server.exitCode !== null) {
-        reject(new Error(`隔离 API 提前退出 code=${server.exitCode}；日志: ${logPath}`));
+        reject(new Error(`隔离 API 提前退出 code=${server.exitCode}；日志: ${logPath}${logTail()}`));
         return;
       }
-      const req = http.get(`${baseUrl}/health`, { timeout: 1500 }, (res) => {
-        res.resume();
-        if (res.statusCode && res.statusCode < 500) resolve();
-        else retry();
+      const socket = net.createConnection({ host: '127.0.0.1', port }, () => {
+        socket.end();
+        resolve();
       });
-      req.on('timeout', () => { req.destroy(); retry(); });
-      req.on('error', retry);
+      socket.setTimeout(1500);
+      socket.once('timeout', () => { socket.destroy(); retry(); });
+      socket.once('error', retry);
     };
     const retry = () => {
       if (Date.now() >= deadline) {
-        reject(new Error(`隔离 API 60 秒未就绪；日志: ${logPath}`));
+        reject(new Error(`隔离 API 60 秒未就绪；日志: ${logPath}${logTail()}`));
         return;
       }
       setTimeout(attempt, 400);

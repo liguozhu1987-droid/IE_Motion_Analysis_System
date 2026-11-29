@@ -91,6 +91,7 @@
   display: flex; align-items: center; justify-content: center;
 }
 .ai-modal { width: min(92vw, 460px); box-shadow: 0 18px 48px rgb(15 23 32 / 30%); }
+.cases-modal { width: min(92vw, 860px); }
 
 /* ══════════════════════════════════════════════════════════
    AI 切分候选层 · AIS-1.0（v3.33 增量区块）
@@ -486,17 +487,189 @@
 .aw-manual-form { border-left: 2px solid var(--copper); }
 .aw-section { border-left: 2px solid var(--steel-line); }
 .aw-kb { border-left: 2px solid var(--teal-line); }
+.aw-context-bar, .aw-source-switch, .aw-advanced-filter-content, .aw-more-tools-menu,
+.aw-next-step { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.aw-context-bar { margin: 0 0 12px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--card); }
+.aw-source-switch { gap: 4px; }
+.aw-advanced-filters, .aw-more-tools, .aw-batch-technical { position: relative; }
+.aw-advanced-filters { margin-left: auto; }
+.aw-advanced-filters > summary, .aw-more-tools > summary, .aw-batch-technical > summary,
+.aw-row-more > summary, .aw-candidate-more > summary {
+  color: var(--steel); cursor: pointer; font-size: 12px; font-weight: 600;
+}
+.aw-advanced-filter-content, .aw-more-tools-menu {
+  margin-top: 7px; padding: 9px; border: 1px solid var(--line); border-radius: var(--r-md);
+  background: var(--card-solid); box-shadow: var(--sh-2);
+}
+.aw-advanced-filter-content label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+.aw-more-tools-menu { position: absolute; right: 0; z-index: 20; min-width: 190px; flex-direction: column; align-items: stretch; }
+.aw-batch-technical { margin-left: auto; color: var(--ink2); font-size: 12px; }
+.aw-workspace-tabs, .aw-analysis-tabs {
+  display: flex; gap: 4px; overflow-x: auto; border-bottom: 1px solid var(--line); margin: 0 0 12px;
+}
+.aw-workspace-tabs > button, .aw-analysis-tabs > button {
+  display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; padding: 9px 12px;
+  border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--ink2);
+  font: inherit; font-size: 13px; cursor: pointer;
+}
+.aw-workspace-tabs > button[aria-pressed="true"], .aw-analysis-tabs > button[aria-pressed="true"] {
+  border-bottom-color: var(--steel); color: var(--steel-700); font-weight: 700;
+}
+.aw-workspace-tabs > button > span, .aw-analysis-tabs > button > span {
+  min-width: 20px; padding: 1px 5px; border-radius: 999px; background: var(--stone-200);
+  color: var(--ink2); font-size: 11px; text-align: center;
+}
+.aw-tab-panel { min-width: 0; }
+.aw-diagnostics-head { display: flex; align-items: baseline; gap: 10px; margin: 4px 0 12px; }
+.aw-diagnostics-head h2 { margin: 0; font-size: 16px; }
+.aw-next-step { justify-content: flex-end; margin: 4px 0 14px; padding: 8px 0; }
+.aw-next-step > .muted { margin-right: auto; font-size: 12px; }
+.aw-row-more { display: grid; gap: 5px; }
+.aw-row-more > summary { align-self: flex-start; }
 
 /* 问题清单：补上被 .card 缺失的卡片间距（此前相邻卡片粘连） */
 .aw-issues { display: flex; flex-direction: column; gap: 10px; }
 .aw-issue-card { transition: opacity var(--dur) var(--ease), box-shadow var(--dur) var(--ease); }
 .aw-issue-card:hover { box-shadow: var(--sh-2); }
 .aw-issue-card.decided { opacity: 0.62; background: var(--stone-50); }
+.aw-issue-head { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; flex-wrap: wrap; }
+.aw-issue-problem, .aw-issue-evidence, .aw-issue-fivew, .aw-skill-analysis { margin-top: 10px; }
+.aw-issue-problem > div, .aw-feasibility { margin-top: 4px; white-space: pre-wrap; line-height: 1.6; }
+.aw-skill-analysis > b { display: block; margin-bottom: 5px; }
+.aw-feasibility { font-size: 12px; color: var(--ink2); }
+.aw-issue-evidence > div { display: flex; gap: 6px; align-items: flex-start; flex-wrap: wrap; margin-top: 5px; }
+.aw-issue-questions { margin-top: 6px; color: var(--ink2); font-size: 12px; }
+.table-scroll.aw-issue-table-scroll { width: 100%; max-width: 100%; overflow-x: clip; }
+.aw-issue-table { display: table; width: 100%; max-width: 100%; min-width: 0; table-layout: fixed; }
+.aw-issue-table th, .aw-issue-table td {
+  box-sizing: border-box; min-width: 0; max-width: 0; padding: 6px; vertical-align: top;
+  white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+}
+.aw-issue-table .aw-issue-sort { white-space: normal; text-align: left; }
+.aw-issue-table th > *, .aw-issue-table td > * { max-width: 100%; }
+.aw-issue-table .tag {
+  box-sizing: border-box; max-width: 100%; white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+}
+.aw-issue-number { text-align: center; font-variant-numeric: tabular-nums; color: var(--ink3); }
+.aw-issue-sort { border: 0; background: transparent; color: inherit; font: inherit; font-weight: 650; padding: 2px 0; cursor: pointer; }
+.aw-issue-sort:hover { color: var(--steel); }
+.aw-issue-status { display: flex; min-width: 0; flex-direction: column; align-items: flex-start; gap: 4px; }
+.aw-issue-status .tag { max-width: 100%; white-space: normal; }
+.aw-issue-batch { font-size: 10px; }
+.aw-issue-review-meta { font-size: 10px; }
+
+.aw-analysis-set { margin: 0 0 14px; }
+.aw-analysis-head, .aw-analysis-toolbar, .aw-analysis-section-head, .aw-analysis-candidate-top,
+.aw-analysis-item-copy, .aw-analysis-actions, .aw-analysis-summary {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.aw-analysis-head, .aw-analysis-section-head { justify-content: space-between; }
+.aw-analysis-head h3 { margin: 0 0 4px; }
+.aw-analysis-select { display: flex; align-items: center; gap: 6px; }
+.aw-analysis-select select, .aw-analysis-merge-select {
+  max-width: 320px; min-width: 150px; border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--card-solid); color: var(--ink); padding: 6px 8px;
+}
+.aw-analysis-summary { margin: 12px 0; color: var(--ink2); font-size: 12px; }
+.aw-analysis-summary > span { padding: 3px 7px; border-radius: var(--r-sm); background: var(--stone-50); }
+.aw-analysis-empty, .aw-analysis-note { margin: 8px 0; padding: 9px 11px; border-radius: var(--r-sm); font-size: 12px; line-height: 1.5; }
+.aw-analysis-empty { background: var(--stone-50); color: var(--ink2); }
+.aw-analysis-note { border-left: 2px solid var(--amber-line); background: var(--amber-bg); color: var(--ink2); }
+.aw-analysis-final { margin: 12px 0 16px; }
+.aw-analysis-list { counter-reset: aw-analysis; list-style: none; margin: 0; padding: 0; }
+.aw-analysis-list-item {
+  counter-increment: aw-analysis; display: grid; grid-template-columns: 24px minmax(0, 1fr) max-content;
+  align-items: start; gap: 8px; padding: 10px 4px; border-bottom: 1px solid var(--line);
+}
+.aw-analysis-list-item::before {
+  content: counter(aw-analysis) "."; padding-top: 2px; color: var(--ink3); font-size: 12px;
+  font-variant-numeric: tabular-nums; font-weight: 650;
+}
+.aw-analysis-list-content { display: grid; min-width: 0; gap: 6px; }
+.aw-analysis-list-controls { display: flex; min-width: 120px; max-width: 240px; flex-direction: column; align-items: stretch; gap: 6px; }
+.aw-analysis-list-controls > .tag { align-self: flex-start; white-space: normal; }
+.aw-analysis-candidates { padding: 2px 6px 2px 2px; }
+.aw-analysis-candidate.decided { background: var(--stone-50); }
+.aw-analysis-item-copy { align-items: baseline; min-width: 0; }
+.aw-analysis-candidate-top { min-width: 0; }
+.aw-analysis-item-copy > span:not(.tag) { overflow-wrap: anywhere; }
+.aw-analysis-detail { display: grid; gap: 5px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.aw-analysis-detail details { margin-top: 3px; }
+.aw-analysis-detail summary, .aw-analysis-provenance summary { cursor: pointer; color: var(--steel); font-size: 12px; }
+.aw-analysis-fivew { min-width: 0; }
+.aw-analysis-fivew-list { display: grid; gap: 6px; margin: 8px 0; }
+.aw-analysis-fivew-list > div { display: grid; grid-template-columns: minmax(132px, 0.3fr) minmax(0, 1fr); gap: 8px; }
+.aw-analysis-fivew-list dt { color: var(--ink2); font-size: 11px; font-weight: 650; }
+.aw-analysis-fivew-list dd { min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.aw-analysis-fivew-economy { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.aw-analysis-fivew-economy b { margin-right: 2px; }
+.aw-analysis-provenance { color: var(--ink2); font-size: 11px; overflow-wrap: anywhere; }
+.aw-analysis-actions { padding-top: 3px; }
+.aw-analysis-actions .btn { white-space: normal; }
+.aw-analysis-actions { align-items: flex-start; }
+.aw-candidate-more { display: grid; gap: 6px; }
+.aw-candidate-more > summary { align-self: flex-start; }
+.aw-analysis-merge-controls { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.aw-analysis-candidate-head { margin: 10px 0 7px; }
+.aw-issue-problem-cell { white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 1.55; }
+.aw-issue-type { margin: 0 5px 3px 0; vertical-align: baseline; }
+.aw-issue-provenance { color: var(--ink2); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.aw-review-note { padding: 6px 8px; border-left: 2px solid var(--teal-line); background: var(--stone-50); font-size: 12px; line-height: 1.5; }
+.aw-action-cues { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 5px; }
+.aw-action-cue { display: inline-flex; align-items: baseline; gap: 4px; max-width: 100%; padding: 3px 6px; border-radius: var(--r-sm); background: var(--stone-50); font-size: 11.5px; overflow-wrap: anywhere; }
+.aw-action-cue b { color: var(--ink2); white-space: nowrap; }
+.aw-feasibility-tag { font-size: 10px; }
+.aw-issue-details { margin: 0 0 7px; }
+.aw-issue-details:last-child { margin-bottom: 0; }
+.aw-issue-details > summary { cursor: pointer; color: var(--steel); font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+.aw-issue-details[open] { min-width: 0; max-width: 100%; }
+.aw-issue-details .aw-issue-evidence, .aw-issue-details .aw-issue-fivew { margin-top: 6px; }
+.aw-issue-details[open] .aw-fivew-grid { grid-template-columns: minmax(0, 1fr); }
+.aw-issue-actions { display: flex; flex-direction: column; align-items: stretch; gap: 5px; }
+.aw-issue-actions .btn { width: 100%; min-width: 0; padding: 4px 5px; white-space: normal; line-height: 1.25; }
+.aw-issue-row-decided { opacity: 0.68; background: var(--stone-50); }
+.aw-fivew-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 7px; margin-top: 8px; }
+.aw-fivew-item { padding: 8px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--card-solid); }
+.aw-fivew-item b { font-size: 11px; color: var(--ink2); }
+.aw-fivew-item > div { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.aw-fivew-item.missing { background: var(--stone-50); color: var(--ink2); }
+.aw-failure { display: flex; flex-direction: column; gap: 4px; }
+.aw-failure details { font-size: 11px; }
+.aw-failure summary { cursor: pointer; }
+.aw-failure pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; }
 
 /* 人工录入：可引用要素勾选盒（此前无边框无底色，与表单区连成一片） */
 .aw-seq-box { border: 1px solid var(--line); border-radius: var(--r-md); background: var(--stone-50); padding: 6px 8px; }
 .aw-seq-box label { cursor: pointer; }
+
+@media (max-width: 760px) {
+  .aw-advanced-filters { margin-left: 0; }
+  .aw-advanced-filter-content { align-items: flex-start; }
+  .aw-next-step { justify-content: flex-start; }
+  .aw-next-step > .muted { flex-basis: 100%; }
+  .aw-diagnostics-head { align-items: flex-start; flex-direction: column; gap: 3px; }
+  .aw-analysis-fivew-list > div { grid-template-columns: minmax(96px, 0.35fr) minmax(0, 1fr); }
+  .aw-analysis-list-item { grid-template-columns: 20px minmax(0, 1fr); }
+  .aw-analysis-list-controls { grid-column: 2; min-width: 0; max-width: none; flex-direction: row; flex-wrap: wrap; }
+  .aw-analysis-list-controls .aw-analysis-actions { flex: 1 1 100%; }
+}
 .aw-seq-box label:hover { color: var(--steel); }
+
+/* 规则浪费基线：固定列比例，避免长要素编号挤占证据列。 */
+.aw-rule-table-scroll { width: 100%; overflow-x: auto; }
+.aw-rule-table { min-width: 780px; table-layout: fixed; }
+.aw-rule-table th, .aw-rule-table td { padding: 8px 10px; }
+.aw-rule-evidence { white-space: normal; overflow-wrap: anywhere; line-height: 1.6; }
+.aw-rule-elements { overflow-wrap: anywhere; }
+.aw-rule-seq-list { display: flex; flex-wrap: wrap; gap: 4px; }
+.aw-rule-seq-chip {
+  display: inline-flex; align-items: center; padding: 1px 5px;
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--stone-50); color: var(--ink2);
+  font: 11px var(--font-mono); white-space: nowrap;
+}
+.aw-rule-seq-details summary { color: var(--steel); cursor: pointer; font-size: 12px; }
+.aw-rule-seq-details .aw-rule-seq-list { margin-top: 7px; }
 
 /* AI 分解：场景切分候选（此前为裸 button，浏览器默认样式） */
 .aip-scenes {

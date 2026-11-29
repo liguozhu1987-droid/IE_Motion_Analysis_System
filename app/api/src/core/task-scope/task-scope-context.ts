@@ -1,9 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { AuthUser } from '../../auth/auth-user.interface';
 import { TaskScope } from './task-scope';
 
 /** 请求级任务上下文载体：Service 写入、全局拦截器读取后写响应头/审计（Service 无需碰 Request 对象） */
 export interface TaskScopeHolder {
   scope: TaskScope | null;
+  user: AuthUser | null;
 }
 
 export const taskScopeStorage = new AsyncLocalStorage<TaskScopeHolder>();
@@ -23,4 +25,8 @@ export function markTaskScope(scope: TaskScope): void {
  */
 export function currentTaskScope(): TaskScope | null {
   return taskScopeStorage.getStore()?.scope ?? null;
+}
+
+export function currentTaskUser(): AuthUser | null {
+  return taskScopeStorage.getStore()?.user ?? null;
 }

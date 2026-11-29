@@ -2,13 +2,15 @@ import { Body, Controller, Delete, ForbiddenException, Get, HttpCode, Param, Pat
 import { AiWasteService } from './ai-waste.service';
 import {
   ArchiveKbDto, CreateManualFindingDto, CreateManualIssueDto, ListKbQuery, ListWasteBatchesQuery,
+  CreateWasteAnalysisSetDto, DecideWasteAnalysisItemDto, ReviewWasteIssueDto,
   UpdateKbDto, UpdateManualFindingDto, UpdateManualIssueDto, UpdateWasteIssueDto,
-  WasteItemsQuery, WasteLatestQuery,
+  WasteAnalysisSetQuery, WasteItemsQuery, WasteLatestQuery,
 } from './dto';
 import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { CurrentUser } from '../../rbac/current-user.decorator';
 import { AuthUser } from '../../auth/auth-user.interface';
 import { StationsService } from '../stations/stations.service';
+import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 
 /**
  * P3-9 浪费识别 + 改善问题清单接口（v3.45 起双来源线；全局前缀 /api）。
@@ -25,30 +27,37 @@ export class AiWasteStationController {
   constructor(
     private readonly svc: AiWasteService,
     private readonly stations: StationsService,
+    private readonly taskScope: TaskScopeService,
   ) {}
 
-  /** 识别生成·AI 分解线（幂等 200 / 进行中 409 / 无 AI 要素 400 / 服务关 503）
+  /** 识别生成·AI 分解线（默认幂等；force=true 显式新建分析批次）
    *  v3.55：生成会写入该工位批次 → 按可写范围校验 */
   @Post('generate')
   @HttpCode(200)
   @RequirePermission('suggestion:generate')
-  async generate(@Param('stationId') stationId: string, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
+  async generate(
+    @Param('stationId') stationId: string, @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string, @Query('force') force?: string,
+  ) {
     await this.stations.assertWritable(stationId, user.userId, user.roles);
-    return this.svc.generate(stationId, user.userId, 'ai_assisted', taskId).then((r) => r.payload);
+    return this.svc.generate(stationId, user.userId, 'ai_assisted', taskId, force === 'true').then((r) => r.payload);
   }
 
   /**
-   * 识别生成·手工分解线（v3.45 新增；P0-1）。
-   * 载荷同 generate（element_source='manual'、prompt_version='WV2'、含 ct/summary）；
+   * 识别生成·手工分解线（v3.45 新增；force=true 显式新建分析批次）。
+   * 载荷同 generate（element_source='manual'、含 ct/summary）；
    * 幂等/409/503 语义与 generate 完全对称，且按 source 相互隔离。
    * v3.55：按可写范围校验。
    */
   @Post('generate-manual')
   @HttpCode(200)
   @RequirePermission('suggestion:generate')
-  async generateManual(@Param('stationId') stationId: string, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
+  async generateManual(
+    @Param('stationId') stationId: string, @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string, @Query('force') force?: string,
+  ) {
     await this.stations.assertWritable(stationId, user.userId, user.roles);
-    return this.svc.generate(stationId, user.userId, 'manual', taskId).then((r) => r.payload);
+    return this.svc.generate(stationId, user.userId, 'manual', taskId, force === 'true').then((r) => r.payload);
   }
 
   /** 最新批次视图（findings + issues + 批次元信息 + ct/summary；无批 → 空结构）。
@@ -85,6 +94,74 @@ export class AiWasteStationController {
     return this.svc.items(stationId, query.origin ?? 'all', query.scope ?? 'latest', query.source ?? 'ai_assisted', taskId);
   }
 
+  @Get('analysis-sets')
+  @RequirePermission('suggestion:generate')
+  async analysisSets(
+    @Param('stationId') stationId: string,
+    @Query() query: WasteAnalysisSetQuery,
+    @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string,
+  ) {
+    await this.stations.assertReadable(stationId, user.userId, user.roles, user.dataScope);
+    return this.svc.listAnalysisSets(stationId, query.source ?? 'ai_assisted', taskId);
+  }
+
+  @Post('analysis-sets')
+  @HttpCode(200)
+  @RequirePermission('suggestion:generate')
+  async createAnalysisSet(
+    @Param('stationId') stationId: string,
+    @Body() body: CreateWasteAnalysisSetDto,
+    @Query() query: WasteAnalysisSetQuery,
+    @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string,
+  ) {
+    await this.stations.assertWritable(stationId, user.userId, user.roles);
+    await this.taskScope.assertWritable(stationId, taskId);
+    return this.svc.createAnalysisSet(stationId, user.userId, query.source ?? 'ai_assisted', taskId, body.title);
+  }
+
+  @Get('analysis-sets/:setId')
+  @RequirePermission('suggestion:generate')
+  async analysisSet(
+    @Param('stationId') stationId: string,
+    @Param('setId') setId: string,
+    @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string,
+  ) {
+    await this.stations.assertReadable(stationId, user.userId, user.roles, user.dataScope);
+    return this.svc.analysisSetDetails(stationId, setId, taskId);
+  }
+
+  @Post('analysis-sets/:setId/items')
+  @HttpCode(200)
+  @RequirePermission('suggestion:generate')
+  async decideAnalysisSetItem(
+    @Param('stationId') stationId: string,
+    @Param('setId') setId: string,
+    @Body() body: DecideWasteAnalysisItemDto,
+    @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string,
+  ) {
+    await this.stations.assertWritable(stationId, user.userId, user.roles);
+    await this.taskScope.assertWritable(stationId, taskId);
+    return this.svc.decideAnalysisSetItem(stationId, setId, body, user.username, taskId);
+  }
+
+  @Post('analysis-sets/:setId/finalize')
+  @HttpCode(200)
+  @RequirePermission('suggestion:generate')
+  async finalizeAnalysisSet(
+    @Param('stationId') stationId: string,
+    @Param('setId') setId: string,
+    @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string,
+  ) {
+    await this.stations.assertWritable(stationId, user.userId, user.roles);
+    await this.taskScope.assertWritable(stationId, taskId);
+    return this.svc.finalizeAnalysisSet(stationId, setId, user.username, taskId);
+  }
+
   /** 人工录入·浪费点（数字服务端计算；与 AI 产出同表并存，origin='manual'）
    *  v3.55：写入他人工位 → 按可写范围校验。 */
   @Post('manual/findings')
@@ -93,9 +170,11 @@ export class AiWasteStationController {
     @Param('stationId') stationId: string,
     @Body() body: CreateManualFindingDto,
     @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string,
   ) {
     await this.stations.assertWritable(stationId, user.userId, user.roles);
-    return this.svc.createManualFinding(stationId, body, user.username);
+    await this.taskScope.assertWritable(stationId, taskId);
+    return this.svc.createManualFinding(stationId, body, user.username, taskId);
   }
 
   /** 人工录入·改善措施（v3.55：按可写范围校验） */
@@ -105,9 +184,11 @@ export class AiWasteStationController {
     @Param('stationId') stationId: string,
     @Body() body: CreateManualIssueDto,
     @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string,
   ) {
     await this.stations.assertWritable(stationId, user.userId, user.roles);
-    return this.svc.createManualIssue(stationId, body, user.username);
+    await this.taskScope.assertWritable(stationId, taskId);
+    return this.svc.createManualIssue(stationId, body, user.username, taskId);
   }
 
   /** 手动整理进知识库（人工条目 + 可选已确认 AI 条目；按 source_ref 幂等）
@@ -119,8 +200,10 @@ export class AiWasteStationController {
     @Param('stationId') stationId: string,
     @Body() body: ArchiveKbDto,
     @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string,
   ) {
     await this.stations.assertWritable(stationId, user.userId, user.roles);
+    await this.taskScope.assertWritable(stationId, taskId);
     return this.svc.archiveKb(stationId, body ?? {}, user.username);
   }
 
@@ -131,49 +214,52 @@ export class AiWasteManualController {
   constructor(
     private readonly svc: AiWasteService,
     private readonly stations: StationsService,
+    private readonly taskScope: TaskScopeService,
   ) {}
 
   /**
    * v3.55 对象级写守卫：按条目所属工位反查 → assertWritable。
    * 这些端点路径参数是 finding_id / issue_id 而非 station_id，此前无任何资源级校验。
    */
-  private async assertFindingWritable(id: string, user: AuthUser) {
+  private async assertFindingWritable(id: string, user: AuthUser, taskId?: string) {
     const stationId = await this.svc.stationIdOfFinding(id);
     await this.stations.assertWritable(stationId, user.userId, user.roles);
+    await this.taskScope.assertWritable(stationId, taskId);
   }
 
-  private async assertIssueWritable(id: string, user: AuthUser) {
+  private async assertIssueWritable(id: string, user: AuthUser, taskId?: string) {
     const stationId = await this.svc.stationIdOfIssue(id);
     await this.stations.assertWritable(stationId, user.userId, user.roles);
+    await this.taskScope.assertWritable(stationId, taskId);
   }
 
   /** 编辑人工浪费点（AI 产出不可编辑 → 409） */
   @Patch('findings/:id')
   @RequirePermission('suggestion:generate')
-  async updateFinding(@Param('id') id: string, @Body() body: UpdateManualFindingDto, @CurrentUser() user: AuthUser) {
-    await this.assertFindingWritable(id, user);
+  async updateFinding(@Param('id') id: string, @Body() body: UpdateManualFindingDto, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
+    await this.assertFindingWritable(id, user, taskId);
     return this.svc.updateManualFinding(id, body, user.username);
   }
 
   @Delete('findings/:id')
   @RequirePermission('suggestion:generate')
-  async deleteFinding(@Param('id') id: string, @CurrentUser() user: AuthUser) {
-    await this.assertFindingWritable(id, user);
+  async deleteFinding(@Param('id') id: string, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
+    await this.assertFindingWritable(id, user, taskId);
     return this.svc.deleteManualFinding(id);
   }
 
   /** 编辑人工改善措施（AI 产出不可编辑 → 409） */
   @Patch('issues/:id')
   @RequirePermission('suggestion:generate')
-  async updateIssue(@Param('id') id: string, @Body() body: UpdateManualIssueDto, @CurrentUser() user: AuthUser) {
-    await this.assertIssueWritable(id, user);
+  async updateIssue(@Param('id') id: string, @Body() body: UpdateManualIssueDto, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
+    await this.assertIssueWritable(id, user, taskId);
     return this.svc.updateManualIssue(id, body, user.username);
   }
 
   @Delete('issues/:id')
   @RequirePermission('suggestion:generate')
-  async deleteIssue(@Param('id') id: string, @CurrentUser() user: AuthUser) {
-    await this.assertIssueWritable(id, user);
+  async deleteIssue(@Param('id') id: string, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
+    await this.assertIssueWritable(id, user, taskId);
     return this.svc.deleteManualIssue(id);
   }
 
@@ -226,11 +312,12 @@ export class AiWasteIssueController {
   constructor(
     private readonly svc: AiWasteService,
     private readonly stations: StationsService,
+    private readonly taskScope: TaskScopeService,
   ) {}
 
   /**
    * 问题条目状态流转：已确认 → 复制进 t_improvement（source=ai，溯源 issue_id）；
-   * 已忽略 → 终态。只有「待处理」可流转（重复流转 409）。
+   * 已复核条目也可由此单独转入改善；已忽略 → 终态。
    * v3.55：结算会写入改善任务（他人工位）→ 按条目所属工位判写权。
    */
   @Post('issues/:id/settle')
@@ -244,6 +331,22 @@ export class AiWasteIssueController {
   ) {
     const stationId = await this.svc.stationIdOfIssue(id);
     await this.stations.assertWritable(stationId, user.userId, user.roles);
+    await this.taskScope.assertWritable(stationId, taskId);
     return this.svc.settle(id, body.status, user.username, taskId);
+  }
+
+  @Post('issues/:id/review')
+  @HttpCode(200)
+  @RequirePermission('suggestion:generate')
+  async review(
+    @Param('id') id: string,
+    @Body() body: ReviewWasteIssueDto,
+    @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string,
+  ) {
+    const stationId = await this.svc.stationIdOfIssue(id);
+    await this.stations.assertWritable(stationId, user.userId, user.roles);
+    await this.taskScope.assertWritable(stationId, taskId);
+    return this.svc.review(id, body.verdict, body.note, user.username, taskId);
   }
 }

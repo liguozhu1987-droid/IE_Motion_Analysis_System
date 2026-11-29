@@ -18,6 +18,7 @@ import { StationsModule } from './modules/stations/stations.module';
 import { ElementsModule } from './modules/elements/elements.module';
 import { AnalysisModule } from './modules/analysis/analysis.module';
 import { SuggestionsModule } from './modules/suggestions/suggestions.module';
+import { ImprovementCasesModule } from './modules/improvement-cases/improvement-cases.module';
 import { CompareModule } from './modules/compare/compare.module';
 import { SettingsModule } from './modules/settings/settings.module';
 import { UsersModule } from './modules/users/users.module';
@@ -50,6 +51,7 @@ import { MetricsInterceptor } from './core/metrics.interceptor';
     ElementsModule,
     AnalysisModule,
     SuggestionsModule,
+    ImprovementCasesModule, // 改善闭环 Case（阶段 1）：VA/浪费→5W1H→ECRS/动作经济→审核→实施→实际节省
     CompareModule,
     SettingsModule,
     UsersModule,

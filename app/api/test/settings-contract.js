@@ -22,7 +22,10 @@ async function api(path, token) {
   return { status: r.status, body: await r.json().catch(() => null) };
 }
 
-const RULE_CODES = ['va_rules', 'waste_triggers', 'ecrsa_map', 'redline_keywords', 'benefit_params', 'motion_standard'];
+const RULE_CODES = [
+  'va_rules', 'waste_triggers', 'ecrsa_map', 'redline_keywords', 'benefit_params',
+  'motion_standard', 'motion_economy', 'cycle_sample_policy', 'ai_waste_validation',
+];
 
 (async () => {
   const admin = await login('admin');
@@ -38,7 +41,7 @@ const RULE_CODES = ['va_rules', 'waste_triggers', 'ecrsa_map', 'redline_keywords
 
   console.log('== 2. 规则库 ==');
   const snap = await api('/rules', admin);
-  ok(snap.status === 200 && Object.keys(snap.body).length === 6, '规则快照 6 组（含 motion_standard 动作标准）', Object.keys(snap.body || {}).join(','));
+  ok(snap.status === 200 && Object.keys(snap.body).length === RULE_CODES.length, '规则快照包含全部规则组', Object.keys(snap.body || {}).join(','));
   ok(Object.values(snap.body).every((v) => typeof v.version === 'string' && ['db', 'file'].includes(v.source)), '每组含 version+source');
 
   for (const code of RULE_CODES) {
@@ -51,6 +54,11 @@ const RULE_CODES = ['va_rules', 'waste_triggers', 'ecrsa_map', 'redline_keywords
   const sets = await api('/rules/sets', admin);
   ok(sets.status === 200 && Array.isArray(sets.body), '历史版本列表可用', `${sets.body?.length} 条`);
   ok(sets.body.every((s) => 'rule_set_id' in s && 'is_active' in s), '列表含 rule_set_id/is_active');
+  if (sets.body?.length) {
+    const historyContent = await api(`/rules/sets/${encodeURIComponent(sets.body[0].rule_set_id)}`, admin);
+    ok(historyContent.status === 200 && historyContent.body?.content && historyContent.body?.code,
+      '有权限用户可读取历史规则内容用于审计/回滚');
+  }
 
   const nf = await api('/rules/not_exist', admin);
   ok(nf.status === 404, '未知规则码 → 404', `status=${nf.status}`);
@@ -64,6 +72,11 @@ const RULE_CODES = ['va_rules', 'waste_triggers', 'ecrsa_map', 'redline_keywords
     body: JSON.stringify({ content: { rv: 'X' } }),
   });
   ok(pubR.status === 403, 'viewer 发布规则 → 403（无 rule:write）');
+  const rollbackR = await fetch(`${BASE}/rules/sets/not-a-rule/rollback`, {
+    method: 'POST', headers: { Authorization: `Bearer ${viewer}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  ok(rollbackR.status === 403, 'viewer 回滚规则 → 403（无 rule:write）');
 
   console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
   process.exit(fail > 0 ? 1 : 0);

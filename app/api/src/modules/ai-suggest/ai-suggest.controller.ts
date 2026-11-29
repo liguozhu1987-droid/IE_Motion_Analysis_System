@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, Post, Put, Query, Req } from '@nestjs/common';
+import { Body, Controller, Delete, forwardRef, Get, HttpCode, Inject, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { AiSuggestService } from './ai-suggest.service';
 import {
   AdoptAiSuggestionDto, CreateDictDto, CreateLlmProfileDto, GenerateSuggestionsQuery, ListSuggestionsQuery,
@@ -8,6 +8,7 @@ import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { CurrentUser } from '../../rbac/current-user.decorator';
 import { AuthUser, AuthedRequest } from '../../auth/auth-user.interface';
 import { StationsService } from '../stations/stations.service';
+import { ImprovementCasesService } from '../improvement-cases/improvement-cases.service';
 
 /**
  * AI 改善建议接口（规格书 §4；全局前缀 /api）。
@@ -60,11 +61,13 @@ export class AiSuggestionController {
   constructor(
     private readonly svc: AiSuggestService,
     private readonly stations: StationsService,
+    @Inject(forwardRef(() => ImprovementCasesService))
+    private readonly cases: ImprovementCasesService,
   ) {}
 
   /**
    * v3.55 对象级写守卫：按建议所属工位反查 → assertWritable。
-   * 采纳会写入 t_improvement（改善任务），否决会改写建议状态——
+   * 送入改善闭环或否决会改写建议状态——
    * 路径参数是 suggestion_id 而非 station_id，此前无任何资源级校验，
    * 同租户任意有 suggestion:generate 的人都能采纳/否决**他人工位**的 AI 建议。
    */
@@ -73,7 +76,7 @@ export class AiSuggestionController {
     await this.stations.assertWritable(stationId, user.userId, user.roles);
   }
 
-  /** 采纳：红线未确认 422 REDLINE_CONFIRM_REQUIRED → 事务双写 t_improvement(source=ai) */
+  /** 送入闭环：红线未确认 422 REDLINE_CONFIRM_REQUIRED；Case 审核通过后才创建执行任务 */
   @Post(':id/adopt')
   @HttpCode(200)
   @RequirePermission('suggestion:generate')
@@ -84,7 +87,7 @@ export class AiSuggestionController {
     @Query('task_id') taskId?: string,
   ) {
     await this.assertSuggestionWritable(id, user);
-    return this.svc.adopt(id, user.username, body.confirmations, taskId);
+    return this.cases.adoptAiSuggestion(id, body.confirmations, user.username, taskId);
   }
 
   /** 否决 */
@@ -95,9 +98,10 @@ export class AiSuggestionController {
     @Param('id') id: string,
     @Body() body: RejectAiSuggestionDto,
     @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string,
   ) {
     await this.assertSuggestionWritable(id, user);
-    return this.svc.reject(id, user.username, body.reason, body.reason_code);
+    return this.svc.reject(id, user.username, body.reason, body.reason_code, taskId);
   }
 }
 

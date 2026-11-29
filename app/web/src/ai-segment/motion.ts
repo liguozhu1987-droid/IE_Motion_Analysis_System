@@ -18,7 +18,17 @@
  */
 
 import { Candidate, AnalyzeOptions, AnalyzeResult, ReservedRange, Roi, DEFAULT_ROI, tierOf } from './types';
+import {
+  classifyMotionFeature,
+  DEFAULT_MOTION_CLASSIFICATION_THRESHOLDS,
+  hasMotionAboveThreshold,
+} from './classification-thresholds';
 import { hoiInfer } from './hoi';
+import {
+  detectMotionEnvironmentIssue,
+  MotionEnvironmentGuardError,
+  type MotionEnvironmentSample,
+} from './environment-guard';
 
 /** 采样步长（10Hz） */
 export const MOTION_SAMPLE_MS = 100;
@@ -66,26 +76,6 @@ const EDGE_GAP_MS = 80;
 
 /** 手别建议比值阈值 */
 const HAND_RATIO = 1.3;
-/** 「段内几乎无动作」噪声基线（实测该视频帧差低位 1.8–2.9） */
-const DEAD_SEG_CAP = 3;
-
-/**
- * 分类特征阈值（v3.38，全部来自本视频实测标定，换工位复测）：
- * 分类只认「运动学上可区分」的 6 类，不确定的留给人工 —— 宁缺勿错（CMC 铁律同源）。
- */
-const CLS = {
-  /** 静止（等待/持住候选）：段内能量峰值都低于噪声基线 */
-  stillPeak: 4.5,
-  /** 位移显著的移物类：运动质心净位移 / 画面对角线 */
-  moveDisp: 0.045,
-  /** 长时低幅（检查/目视类）：时长下限 + 能量上限 */
-  inspectMinMs: 1500,
-  inspectMaxEnergy: 9,
-  /** 高能量短动作（装配/操作类）：能量下限 + 时长上限 */
-  actMinEnergy: 8,
-  actMaxMs: 2500,
-} as const;
-
 interface EnergyPoint {
   t: number;
   roi: number;
@@ -112,13 +102,6 @@ interface SegFeat {
   /** 左/右半区相对基线能量比 */
   rL: number;
   rR: number;
-}
-
-/** 分类结果：类型 + 依据（依据必须可展示给用户，可解释性是铁律） */
-interface ClsOut {
-  type: string;
-  basis: string;
-  confAdj: number; // 分类置信修正（乘到 conf 上）
 }
 
 function overlaps(a: ReservedRange, start: number, end: number, gap: number): boolean {
@@ -178,6 +161,7 @@ export async function analyzeMotion(
   const t0 = Date.now();
   const signal = opts.signal;
   const reserved = opts.reserved ?? [];
+  const classificationThresholds = opts.classificationThresholds ?? DEFAULT_MOTION_CLASSIFICATION_THRESHOLDS;
   /** v3.43：ROI 逐工位标定（工位 roi 列 / 框选校准），缺省回退 PA10 默认值 */
   const ROI: Roi = opts.roi ?? DEFAULT_ROI;
   /** v3.44 P2-1：功能区子区（HOI 对象层）；未配置 = 整条 HOI 链静默关闭，行为与 v3.43 一致 */
@@ -209,6 +193,7 @@ export async function analyzeMotion(
   opts.onProgress?.({ phase: 'load', processedMs: 0, totalMs, detected: 0 });
 
   const points: EnergyPoint[] = [];
+  const environmentSamples: MotionEnvironmentSample[] = [];
   let prev: Float32Array | null = null;
 
   for (let i = 0; i < totalFrames; i += 1) {
@@ -226,16 +211,51 @@ export async function analyzeMotion(
     if (prev) {
       let sr = 0, nr = 0, sl = 0, nl = 0, srr = 0, nrr = 0;
       let sumX = 0, sumY = 0, nMov = 0;
+      let sumSignedDelta = 0, positiveChanges = 0, negativeChanges = 0;
+      const tileCols = 4;
+      const tileRows = 4;
+      const tileChanges = new Uint32Array(tileCols * tileRows);
+      const roiWidth = rx1 - rx0;
+      const roiHeight = ry1 - ry0;
       for (let y = ry0; y < ry1; y += 1) {
         const row = y * GW;
         for (let x = rx0; x < rx1; x += 1) {
-          const d = Math.abs(gray[row + x] - prev[row + x]);
+          const pixelIndex = row + x;
+          const signedDelta = gray[pixelIndex] - prev[pixelIndex];
+          const d = Math.abs(signedDelta);
           sr += d;
+          sumSignedDelta += signedDelta;
           nr += 1;
           if (x < sx) { sl += d; nl += 1; } else { srr += d; nrr += 1; }
-          if (d > PX_THRESH) { sumX += x; sumY += y; nMov += 1; }
+          if (d > PX_THRESH) {
+            sumX += x;
+            sumY += y;
+            nMov += 1;
+            if (signedDelta > 0) positiveChanges += 1;
+            else negativeChanges += 1;
+            const tileX = Math.min(tileCols - 1, Math.floor(((x - rx0) / roiWidth) * tileCols));
+            const tileY = Math.min(tileRows - 1, Math.floor(((y - ry0) / roiHeight) * tileRows));
+            tileChanges[tileY * tileCols + tileX] += 1;
+          }
         }
       }
+      const changedAreaRatio = nr ? nMov / nr : 0;
+      const minChangedPixelsPerTile = Math.max(1, Math.ceil((roiArea / tileChanges.length) * 0.05));
+      const changedTileRatio = tileChanges.filter((count) => count >= minChangedPixelsPerTile).length / tileChanges.length;
+      const dominantChangeDirectionRatio = nMov
+        ? Math.max(positiveChanges, negativeChanges) / nMov
+        : 0;
+      const environmentSample: MotionEnvironmentSample = {
+        meanLuminanceDelta: nr ? sumSignedDelta / nr : 0,
+        changedAreaRatio,
+        changedTileRatio,
+        dominantChangeDirectionRatio,
+      };
+      environmentSamples.push(environmentSample);
+      if (environmentSamples.length > 3) environmentSamples.shift();
+      const environmentIssue = detectMotionEnvironmentIssue(environmentSamples);
+      if (environmentIssue) throw new MotionEnvironmentGuardError(environmentIssue);
+
       points.push({
         t: tMs,
         roi: nr ? sr / nr : 0,
@@ -338,8 +358,8 @@ export async function analyzeMotion(
       const sideB = b.rL > b.rR * HAND_RATIO ? 'L' : b.rR > b.rL * HAND_RATIO ? 'R' : 'B';
       const sideOk = sideA === 'B' || sideB === 'B' || sideA === sideB;
       // 至少一侧有真实运动（两侧皆死 = 两段等待，不该并成一个动作）
-      const hasMotion = (a.eMean > DEAD_SEG_CAP || a.ePeak > CLS.stillPeak)
-        || (b.eMean > DEAD_SEG_CAP || b.ePeak > CLS.stillPeak);
+      const hasMotion = hasMotionAboveThreshold(a, classificationThresholds)
+        || hasMotionAboveThreshold(b, classificationThresholds);
       if (sideOk && hasMotion) {
         last.end = seg.end;
         last.endKind = seg.endKind;
@@ -369,7 +389,7 @@ export async function analyzeMotion(
     else if (feat.rR > feat.rL * HAND_RATIO) { hand = 'R'; handSure = true; }
 
     // 分类（规则可解释，只认运动学上可区分的 6 类）
-    const cls = classify(feat);
+    const cls = classifyMotionFeature(feat, classificationThresholds);
 
     // ---- v3.44 P2-1：HOI 状态机（对象/位置建议） ----
     // 只在有功能区子区时启用；结果仅填充 object/dest 建议与依据，永不降档（铁律：只建议不裁决）。
@@ -390,7 +410,7 @@ export async function analyzeMotion(
     if (s.endKind === 'micro') { conf = Math.min(conf, 0.75); reasons.push('边界为微停顿合并，建议核对'); }
     // 段内几乎无运动事件：帧差法分不清「人在等」还是「机器自动加工」，
     // 两者处置不同（前者是 NVA 要素、后者该并进上一条），必须人工确认。
-    if (feat.eMean < DEAD_SEG_CAP && feat.ePeak < CLS.stillPeak) {
+    if (feat.eMean < classificationThresholds.deadSegCap && feat.ePeak < classificationThresholds.stillPeak) {
       conf = durMs >= 1500 ? 0.4 : 0.5;
       reasons.push(durMs >= 1500 ? '疑似长等待/机器自动' : '疑似短等待/持住');
     }
@@ -409,7 +429,8 @@ export async function analyzeMotion(
     // 只提示不定罪：AI 标记疑似浪费 + 依据，采纳/忽略由人工终裁（三铁律同源）。
     const wasteHints: string[] = [];
     // 等待浪费：整段近静止且 ≥1.5s（等待/持住/机器自动仍需人工分辨，此处只提示）
-    if (feat.eMean < DEAD_SEG_CAP && feat.ePeak < CLS.stillPeak && durMs >= 1500) {
+    if (feat.eMean < classificationThresholds.deadSegCap
+      && feat.ePeak < classificationThresholds.stillPeak && durMs >= 1500) {
       wasteHints.push(`疑似等待浪费（静置 ${(durMs / 1000).toFixed(1)}s，考虑并入循环或重排）`);
     }
     // 双手不平衡：单手能量低于基线（近闲置）而另手显著活跃，持续 ≥2s（行业规则：idle<20%/busy>70% 的能量比等价形式）
@@ -487,33 +508,4 @@ export async function analyzeMotion(
     };
   }
 
-  /**
-   * 运动学规则分类 → 公司标准库类型（motion_standard MS1.1 的子集）。
-   * 只输出「运动学上可区分」的，分不清的给「其他」让人工定 —— 宁缺勿错。
-   * 依据字符串直接进候选表（可解释性）。
-   */
-  function classify(f: SegFeat): ClsOut {
-    // 1) 静置类：整段几乎没有运动 → 等待/持住（两者分不清，默认等待，人工可改持住）
-    if (f.eMean < DEAD_SEG_CAP && f.ePeak < CLS.stillPeak) {
-      return { type: '等待', basis: '整段能量≈静止', confAdj: 0.4 };
-    }
-    // 2) 移物类：质心显著位移（拿起来搬到别处）
-    if (f.disp >= CLS.moveDisp) {
-      return { type: '移物', basis: `质心位移 ${(f.disp * 100).toFixed(0)}% 画面`, confAdj: 0.9 };
-    }
-    // 3) 检查/目检类：长时间低幅度（看/翻找，不是搬）
-    if (f.durMs >= CLS.inspectMinMs && f.eMean < CLS.inspectMaxEnergy && f.disp < CLS.moveDisp) {
-      return { type: '目检', basis: `长时(${(f.durMs / 1000).toFixed(1)}s)低幅`, confAdj: 0.75 };
-    }
-    // 4) 高能短动作：装配/按/压类（原地爆发式）
-    if (f.eMean >= CLS.actMinEnergy && f.durMs <= CLS.actMaxMs && f.disp < CLS.moveDisp) {
-      return { type: '装配', basis: '原地高能短动作', confAdj: 0.75 };
-    }
-    // 5) 常规取放：中等能量 + 有位移路径（伸手→握取→收回 的复合）
-    if (f.disp >= CLS.moveDisp * 0.5 || f.path >= CLS.moveDisp * 1.5) {
-      return { type: '拿取', basis: `中等位移(净${(f.disp * 100).toFixed(0)}%/路径${(f.path * 100).toFixed(0)}%)`, confAdj: 0.85 };
-    }
-    // 6) 分不清 → 人工定（铁律：宁缺勿错）
-    return { type: '其他', basis: `运动学特征不典型(位移${(f.disp * 100).toFixed(0)}%/能量${f.eMean.toFixed(1)})`, confAdj: 0.85 };
-  }
 }

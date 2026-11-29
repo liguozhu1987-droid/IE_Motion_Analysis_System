@@ -1,16 +1,21 @@
 import { Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
-import { DataSource } from 'typeorm';
+import { DataSource, In } from 'typeorm';
 import { BaseRepository } from '../../core/database/base.repository';
 import { RulesService } from '../../core/rules/rules.service';
 import { Station } from '../../entities/station.entity';
 import { Line } from '../../entities/line.entity';
+import { Element } from '../../entities/element.entity';
 import { NotFoundException, BadRequestException, ForbiddenException, ConflictException } from '@nestjs/common';
 import { round2 } from '../../core/shared/util';
 import { DataScope } from '../../auth/auth-user.interface';
 import { FULL_ACCESS_ROLES } from '../../rbac/full-access';
 import { currentTenantId } from '../../tenant/tenant-context';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
+import { CycleObservation } from '../../entities/cycle-observation.entity';
+import { CycleTemplate } from '../../entities/cycle-template.entity';
+import { CycleTemplateElement } from '../../entities/cycle-template-element.entity';
+import { computeCycleMetrics } from '../elements/cycle-metrics';
 
 /**
  * 工位服务（MVP stations/service.js 平移示例）。
@@ -544,8 +549,26 @@ export class StationsService {
    * 点击会无限堆积空壳版本（L01-ST01 曾积到 v45 而只有 v1 有要素，版本清单被空版本撑爆，
    * 且作废一次只能回退一版，误点多次几乎无法恢复）。封存语义不变：有要素才值得封存。
    */
-  async startRetest(stationId: string, operator: string) {
+  async startRetest(stationId: string, operator: string, taskId?: string) {
+    await this.taskScope.assertWritable(stationId, taskId);
     const s = await this.get(stationId);
+    if (taskId) {
+      const tenantId = currentTenantId() ?? 'DEFAULT';
+      const taskMember = await this.ds.getRepository('t_task_station').findOne({
+        where: { tenant_id: tenantId, task_id: taskId, station_id: stationId, membership_status: 'active' } as any,
+      });
+      if (!taskMember) throw new ConflictException(`工位 ${stationId} 不是任务 ${taskId} 的活动成员`);
+      const selected = Number(taskMember.bol_version) || s.version;
+      const rows = await this.ds.getRepository('t_element').find({
+        where: { tenant_id: tenantId, task_id: taskId, station_id: stationId } as any,
+      }) as any[];
+      const cnt = rows.filter((row) => Number(row.bol_version) === selected).length;
+      if (cnt === 0) throw new BadRequestException(`任务内已选依据 v${selected} 还没有任何要素，无需复测`);
+      const max = rows.reduce((m: number, row: any) => Math.max(m, Number(row.bol_version) || 0), 0);
+      const next = Math.max(selected, max) + 1;
+      const result = { ...s, version: next };
+      return result;
+    }
     /* [task-scope:compat] 工位生命周期操作：按 station_id 处理全部版本/任务要素，非任务范围枚举；删除工位/作废复测必须清干净，不能按任务过滤。 */
     const cnt = await this.ds.getRepository('t_element').count({
       where: { station_id: stationId, bol_version: s.version, tenant_id: s.tenant_id } as any,
@@ -563,14 +586,42 @@ export class StationsService {
   }
 
   /** 回写 CT（要素提交/VA 改判后调用；tenant 过滤防跨租户串算） */
-  async recalcCt(stationId: string, operator: string) {
+  async recalcCt(stationId: string, operator: string, taskId?: string) {
     const s = await this.get(stationId);
-    /* [task-scope:compat] 工位生命周期操作：按 station_id 处理全部版本/任务要素，非任务范围枚举；删除工位/作废复测必须清干净，不能按任务过滤。 */
+    let targetVersion = s.version;
+    if (taskId) {
+      const link = await this.ds.getRepository('t_task_station').findOne({
+        where: { tenant_id: s.tenant_id, task_id: taskId, station_id: stationId } as any,
+      });
+      targetVersion = Number((link as any)?.bol_version) || s.version;
+    }
     const rows = await this.ds.getRepository('t_element').find({
-      where: { station_id: stationId, bol_version: s.version, outlier_flag: 0, tenant_id: s.tenant_id },
+      where: {
+        station_id: stationId,
+        bol_version: targetVersion,
+        outlier_flag: 0,
+        tenant_id: s.tenant_id,
+        ...(taskId ? { task_id: taskId } : {}),
+      },
     } as any) as any[];
-    const ct = round2(rows.reduce((sum, r) => sum + Number(r.std_time), 0));
+    const cycles = taskId
+      ? await this.ds.getRepository(CycleObservation).find({
+        where: {
+          tenant_id: s.tenant_id, task_id: taskId, station_id: stationId, bol_version: targetVersion,
+        },
+      })
+      : [];
+    const cycleCt = cycles.length ? computeCycleMetrics(cycles, rows).standard_ct_average : null;
+    const ct = cycles.length
+      ? Number(cycleCt ?? 0)
+      : round2(rows.reduce((sum, r) => sum + Number(r.std_time), 0));
     await this.repo.update({ station_id: stationId }, { ct, updated_by: operator, updated_at: new Date() });
+    if (taskId) {
+      await this.ds.getRepository('t_task_station').update(
+        { tenant_id: s.tenant_id, task_id: taskId, station_id: stationId } as any,
+        { ct_snapshot: ct } as any,
+      );
+    }
     return ct;
   }
 
@@ -602,6 +653,28 @@ export class StationsService {
       .orderBy('e.bol_version', 'ASC')
       .getRawMany() as any[];
     const byVer = new Map<number, any>(rows.map((r) => [Number(r.version), r]));
+    if (scopeTaskId) {
+      const cycleRows = await this.ds.getRepository(CycleObservation).find({
+        where: { tenant_id: s.tenant_id, task_id: scopeTaskId, station_id: stationId },
+      });
+      if (cycleRows.length) {
+        const cycleVersions = [...new Set(cycleRows.map((cycle) => Number(cycle.bol_version)))];
+        const elementRows = await this.ds.getRepository('t_element').find({
+          where: {
+            tenant_id: s.tenant_id,
+            task_id: scopeTaskId,
+            station_id: stationId,
+            bol_version: In(cycleVersions),
+          } as any,
+        }) as any[];
+        for (const version of cycleVersions) {
+          const versionCycles = cycleRows.filter((cycle) => Number(cycle.bol_version) === version);
+          const versionElements = elementRows.filter((element) => Number(element.bol_version) === version && Number(element.outlier_flag) === 0);
+          const row = byVer.get(version);
+          if (row) row.ct = computeCycleMetrics(versionCycles, versionElements).standard_ct_average ?? 0;
+        }
+      }
+    }
     const out: {
       version: number; element_count: number; ct: number;
       is_current: boolean; is_sealed: boolean;
@@ -635,8 +708,35 @@ export class StationsService {
    * 作废复测（MVP DELETE /stations/:id/retest 同口径）：
    * 删除当前版本（复测草稿）全部要素 + 版本指针回退一位。旧版要素不动（天然只读）。
    */
-  async cancelRetest(stationId: string, operator: string) {
+  async cancelRetest(stationId: string, operator: string, taskId?: string) {
+    await this.taskScope.assertWritable(stationId, taskId);
     const s = await this.get(stationId);
+    if (taskId) {
+      const tenantId = currentTenantId() ?? 'DEFAULT';
+      const taskMember = await this.ds.getRepository('t_task_station').findOne({
+        where: { tenant_id: tenantId, task_id: taskId, station_id: stationId, membership_status: 'active' } as any,
+      });
+      if (!taskMember) throw new ConflictException(`工位 ${stationId} 不是任务 ${taskId} 的活动成员`);
+      const selected = Number(taskMember.bol_version) || s.version;
+      const rows = await this.ds.getRepository('t_element').find({
+        where: { tenant_id: tenantId, task_id: taskId, station_id: stationId } as any,
+      }) as any[];
+      const max = rows.reduce((m: number, row: any) => Math.max(m, Number(row.bol_version) || 0), 0);
+      const candidate = max > selected ? max : null;
+      if (!candidate) throw new BadRequestException('当前任务没有可作废的候选修订');
+      const aiCount = rows.filter((row: any) => Number(row.bol_version) === candidate && row.source === 'ai_assisted').length;
+      if (aiCount > 0) {
+        throw new ConflictException(`当前候选修订 v${candidate} 含 AI 要素，作废前需人工确认保留或改为手工修订`);
+      }
+      await this.ds.getRepository('t_element').delete({
+        tenant_id: tenantId, task_id: taskId, station_id: stationId, bol_version: candidate,
+      } as any);
+      await this.ds.getRepository(CycleObservation).delete({
+        tenant_id: tenantId, task_id: taskId, station_id: stationId, bol_version: candidate,
+      });
+      const result = { ...s, version: selected };
+      return result;
+    }
     if (s.version <= 1) throw new BadRequestException('v1 为首个版本，无复测可作废');
     /* v3.47 跨线销毁守卫（P0-B5）：作废复测会物理删除当前版本全部要素且无软删/无回收站，
        若该版本是 AI 自动分解写入的成果，一次点击即永久丢失。此处先盘 AI 要素，非空即拒绝。 */
@@ -654,6 +754,9 @@ export class StationsService {
     await this.ds.getRepository('t_element').delete({
       station_id: stationId, bol_version: s.version, tenant_id: s.tenant_id,
     } as any);
+    await this.ds.getRepository(CycleObservation).delete({
+      station_id: stationId, bol_version: s.version, tenant_id: s.tenant_id,
+    });
     await this.repo.update({ station_id: stationId }, {
       version: s.version - 1, updated_by: operator, updated_at: new Date(),
     });
@@ -674,6 +777,24 @@ export class StationsService {
       this.ds.getRepository('t_improvement').countBy({ station_id: stationId } as any),
     ]);
     await this.repo.transaction(async (m) => {
+      const templates = await m.getRepository(CycleTemplate).find({ where: { station_id: stationId } });
+      const templateIds = templates.map((template) => template.cycle_template_id);
+      if (templateIds.length) {
+        const templateElements = await m.getRepository(CycleTemplateElement).find({
+          where: { cycle_template_id: In(templateIds) },
+        });
+        const templateElementIds = templateElements.map((element) => element.template_element_id);
+        const externalCycleUse = (await m.getRepository(CycleObservation).findBy({
+          cycle_template_id: In(templateIds),
+        })).some((cycle) => cycle.station_id !== stationId);
+        const externalElements = templateElementIds.length
+          ? await m.getRepository(Element).findBy({ template_element_id: In(templateElementIds) })
+          : [];
+        const externalElementUse = externalElements.some((element) => element.station_id !== stationId);
+        if (externalCycleUse || externalElementUse) {
+          throw new ConflictException('该工位的动作模板已被其他工位引用。请先处理引用，再删除此工位；系统未删除任何数据。');
+        }
+      }
       // AI 派生数据一并级联（v3.30）：t_ai_suggestion_batch.station_id 有 FK 指向 t_station，
       // 不清会顶爆 FK_ai_batch_station 使删除 500；建议永远待审=派生分析产物，工位删除即失去意义。
       // 顺序（先子表后主表）：建议 → 批次；t_improvement.ai_suggestion_id 无 FK，且本工位改善记录随下行删除。
@@ -686,6 +807,11 @@ export class StationsService {
       await m.getRepository('t_ai_waste_batch').delete({ station_id: stationId } as any);
       /* [task-scope:compat] 工位生命周期操作：按 station_id 处理全部版本/任务要素，非任务范围枚举；删除工位/作废复测必须清干净，不能按任务过滤。 */
     await m.getRepository('t_element').delete({ station_id: stationId } as any);
+      await m.getRepository(CycleObservation).delete({ station_id: stationId });
+      if (templateIds.length) {
+        await m.getRepository(CycleTemplateElement).delete({ cycle_template_id: In(templateIds) });
+        await m.getRepository(CycleTemplate).delete({ station_id: stationId });
+      }
       await m.getRepository('t_improvement').delete({ station_id: stationId } as any);
       // v3.42 协作者授权随工位删除（铁律：引用 t_station 的子表先进级联）
       await m.getRepository('t_station_collaborator').delete({ station_id: stationId } as any);

@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError, type Station } from '../api';
 import SelectMenu, { type SelectOption } from './SelectMenu';
-import { getCurrentTaskId } from '../taskContext';
 
 interface Props {
   open: boolean;
@@ -11,6 +10,8 @@ interface Props {
   region: string | null;
   /** 预选产线（左侧树当前选中的本地 line_id，即 CMC 产线码） */
   defaultLineId: string;
+  /** 仅在用户明确选择纳入时使用 */
+  taskId?: string;
   /** v3.42 编辑模式：传入则只改名称/TT（PATCH，产线与编码不可改——工位编码是全链引用键） */
   editStation?: Station | null;
   onClose: () => void;
@@ -48,7 +49,7 @@ function nextStationCode(stations: Station[], lineCode: string): string {
  * 本地不再提供新建产线/项目入口（那是产能系统的职责），保证多系统数据一致。
  * 下拉全部用 SelectMenu 自绘（v3.21：根治原生 popup 漂移）。
  */
-export default function CreateStationWizard({ open, stations, company, region, defaultLineId, editStation = null, onClose, onCreated }: Props) {
+export default function CreateStationWizard({ open, stations, company, region, defaultLineId, taskId, editStation = null, onClose, onCreated }: Props) {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -64,10 +65,15 @@ export default function CreateStationWizard({ open, stations, company, region, d
   const [cmcLineId, setCmcLineId] = useState<number | null>(null);
   const [programNumber, setProgramNumber] = useState('');     /* '' = 未关联项目 */
   const [station, setStation] = useState({ name: '', tt: '' });
+  const [associateWithTask, setAssociateWithTask] = useState(false);
   const [ttEdited, setTtEdited] = useState(false);
   /** 工位编码（v3.23）：默认留空由用户自己写（现场习称如 PA10）；留空提交 = 后端按产线码自动生成。
       v3.22 曾预填建议值——现场习称不符时须先删后写，多一个删除动作，已废弃 */
   const [codeInput, setCodeInput] = useState('');
+
+  useEffect(() => {
+    if (open) setAssociateWithTask(false);
+  }, [open, taskId]);
 
   /* 打开时一次拉全量：工厂清单 + 全量产线（切工厂只做本地过滤，零网络等待）
      v3.42：编辑模式跳过 CMC 拉取（产线/编码不可改，仅名称/TT 可编辑） */
@@ -183,14 +189,14 @@ export default function CreateStationWizard({ open, stations, company, region, d
         onCreated(patched, patched.line_id);
         return;
       }
-      // A-103-6：新建工位继承当前任务（服务端写 t_task_station）；前端零必填步骤
+      // 任务关联必须由用户明确选择；未选择时只创建工位主数据。
       const created = await api.createStationFromCmc({
         cmc_line_id: cmcLineId!,
         station_id: codeInput.trim() || undefined,
         program_number: programNumber || undefined,
         name: station.name.trim(),
         tt: station.tt === '' ? undefined : Number(station.tt),
-      }, getCurrentTaskId() || undefined);
+      }, associateWithTask ? taskId : null);
       onCreated(created, created.line_id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : (err as Error).message);
@@ -215,7 +221,7 @@ export default function CreateStationWizard({ open, stations, company, region, d
             <h3>{editStation ? `编辑工位 · ${editStation.station_id}` : '新建分析对象'}</h3>
             <p className="muted">{editStation
               ? '仅工位名称与 TT 可修改；工位编码是全部链路的引用键、产线与项目来自产能系统，均不可改。'
-              : '公司/产线/项目实时取自产能系统（CMC），本地零维护。您只需填写工位名称。'}</p>
+              : '公司/产线/项目实时取自产能系统（CMC）；创建后可选择是否纳入当前改善任务。'}</p>
           </div>
           <button className="wz-x" onClick={onClose} aria-label="关闭">×</button>
         </div>
@@ -332,6 +338,24 @@ export default function CreateStationWizard({ open, stations, company, region, d
               </div>
             </section>
 
+            {taskId && (
+              <section className="wz-sec">
+                <div className="wz-sec-head"><span className="wz-n">5</span>任务归属</div>
+                <fieldset className="wz-task-scope">
+                  <label>
+                    <input type="radio" name="station-task-scope" checked={!associateWithTask}
+                      onChange={() => setAssociateWithTask(false)} />
+                    <span>仅创建工位主数据，不加入本次任务</span>
+                  </label>
+                  <label>
+                    <input type="radio" name="station-task-scope" checked={associateWithTask}
+                      onChange={() => setAssociateWithTask(true)} />
+                    <span>加入当前任务 <b className="mono">{taskId}</b></span>
+                  </label>
+                </fieldset>
+              </section>
+            )}
+
             {error && <div className="error-banner" style={{ margin: 0 }}>{error}</div>}
           </div>
         )}
@@ -344,7 +368,7 @@ export default function CreateStationWizard({ open, stations, company, region, d
           <div className="row">
             <button className="btn" onClick={onClose}>取消</button>
             <button className="btn primary" disabled={busy || !stepDone.factory || !stepDone.line || !stepDone.station} onClick={() => void submit()}>
-              {busy ? (editStation ? '保存中…' : '创建中…') : (editStation ? '保存修改' : '创建并打开分解')}
+              {busy ? (editStation ? '保存中…' : '创建中…') : (editStation ? '保存修改' : '创建工位')}
             </button>
           </div>
         </div>

@@ -1,5 +1,5 @@
 import {
-  ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, Min,
+  ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, MinLength,
 } from 'class-validator';
 
 /**
@@ -13,9 +13,15 @@ export type WasteSource = 'manual' | 'ai_assisted';
 /** v3.51 条目来源：ai=LLM 识别产出 / manual=人工录入 */
 export type WasteOrigin = 'ai' | 'manual';
 
-/** 浪费点状态流转（确认→t_improvement；忽略→终态） */
+/** 改善流转（已确认→t_improvement；忽略→终态） */
 export class UpdateWasteIssueDto {
   @IsIn(['已确认', '已忽略']) status!: '已确认' | '已忽略';
+}
+
+/** 人工复核待确认问题：confirmed=问题成立但不创建改善项，rejected=问题不成立并忽略。 */
+export class ReviewWasteIssueDto {
+  @IsIn(['confirmed', 'rejected']) verdict!: 'confirmed' | 'rejected';
+  @IsString() @MinLength(8) @MaxLength(256) note!: string;
 }
 
 /**
@@ -42,6 +48,22 @@ export class WasteItemsQuery {
   @IsOptional() @IsIn(['ai', 'manual', 'all']) origin?: string;
   @IsOptional() @IsIn(['latest', 'all']) scope?: string;
   @IsOptional() @IsIn(['manual', 'ai_assisted']) source?: WasteSource;
+}
+
+export class WasteAnalysisSetQuery {
+  @IsOptional() @IsIn(['manual', 'ai_assisted']) source?: WasteSource;
+}
+
+export class CreateWasteAnalysisSetDto {
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(128) title?: string;
+}
+
+export class DecideWasteAnalysisItemDto {
+  @IsIn(['include', 'exclude', 'merge']) action!: 'include' | 'exclude' | 'merge';
+  @IsIn(['finding', 'issue']) source_type!: 'finding' | 'issue';
+  @IsString() @MinLength(1) @MaxLength(36) source_id!: string;
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(36) canonical_item_id?: string;
+  @IsOptional() @IsString() @MaxLength(256) note?: string;
 }
 
 /** 人工录入·浪费点（element_seqs 可选：全局性浪费可不挂要素，此时涉及时长记 0） */

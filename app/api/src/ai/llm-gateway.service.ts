@@ -24,6 +24,8 @@ export interface LlmUsageContext {
 export interface LlmChatOptions {
   maxTokens?: number;
   temperature?: number;
+  /** 单次请求超时覆盖；默认仍使用全局 AI_TIMEOUT_MS。 */
+  timeoutMs?: number;
   /** 端点覆盖（ai-suggest 模块用 AI_LLM_* 独立端点；缺省用全局 AI_* 配置） */
   endpoint?: LlmEndpointOverride;
   /** 绕过全局 AI_ENABLED 开关（ai-suggest 有独立开关 AI_SUGGEST_ENABLED） */
@@ -36,6 +38,22 @@ export interface LlmChatOptions {
   disableThinking?: boolean;
   /** 仅正式业务生成传入；连接测试、自测及其他调用缺省不写正式用量。 */
   usage?: LlmUsageContext;
+}
+
+export interface LlmChatResponse {
+  text: string;
+  tokensUsed: number;
+  finishReason: string | null;
+}
+
+export class LlmOutputTruncatedError extends Error {
+  constructor(
+    readonly maxTokens: number,
+    readonly tokensUsed: number,
+  ) {
+    super(`LLM 输出达到 max_tokens 上限（${maxTokens}）`);
+    this.name = 'LlmOutputTruncatedError';
+  }
 }
 
 interface TokenUsage {
@@ -76,18 +94,22 @@ export class LlmGatewayService {
     private readonly usage: AiUsageService,
   ) {}
 
-  async chat(messages: LlmMessage[], opts: LlmChatOptions = {}): Promise<{ text: string; tokensUsed: number }> {
+  async chat(messages: LlmMessage[], opts: LlmChatOptions = {}): Promise<LlmChatResponse> {
     if (!this.cfg.aiEnabled && !opts.ignoreGlobalSwitch) {
       throw new ServiceUnavailableException('AI 未启用（AI_ENABLED=false），已降级为本地模板');
     }
     if (Date.now() < this.circuitOpenUntil) {
       throw new ServiceUnavailableException('AI 熔断中（连续失败），稍后自动恢复');
     }
+    const timeoutMs = opts.timeoutMs ?? this.cfg.aiTimeoutMs;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
+      throw new RangeError('LLM timeoutMs 必须是 1 到 2147483647 之间的整数');
+    }
     const baseUrl = opts.endpoint?.baseUrl ?? this.cfg.aiBaseUrl;
     const apiKey = opts.endpoint?.apiKey ?? this.cfg.aiKey;
     const model = opts.endpoint?.model ?? this.cfg.aiModel;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), this.cfg.aiTimeoutMs);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     // v3.36：推理模型思维链开关——disableThinking 时带 thinking 参数；网关不识别该参数会 400，回落重试不带
     const buildBody = (withThinking: boolean) => {
       const body: Record<string, unknown> = {
@@ -113,11 +135,16 @@ export class LlmGatewayService {
       try {
         res = await doFetch(payload);
       } catch (e: any) {
+        const timedOut = e?.name === 'AbortError';
         await this.usage.recordSafe(opts.usage, {
           provider: 'openai_compatible', model, internalRetry,
           status: 'error', httpStatus: null, latencyMs: Date.now() - started,
-          errorCode: e?.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK', usage: null,
+          errorCode: timedOut ? 'TIMEOUT' : 'NETWORK', usage: null,
         });
+        if (timedOut) {
+          const duration = timeoutMs >= 1000 ? `${Math.ceil(timeoutMs / 1000)} 秒` : `${timeoutMs} 毫秒`;
+          throw new Error(`LLM 请求超时（${duration}）`);
+        }
         throw e;
       }
       const requestId = res.headers.get('x-request-id');
@@ -158,12 +185,15 @@ export class LlmGatewayService {
       if (!result.res.ok) throw new Error(`LLM HTTP ${result.res.status}`);
       const data = result.data;
       const text = data?.choices?.[0]?.message?.content ?? '';
+      const finishReason = typeof data?.choices?.[0]?.finish_reason === 'string'
+        ? data.choices[0].finish_reason
+        : null;
       // 用量已按 HTTP 成功记录；后续输出为空、JSON 解析或业务校验失败不会抹掉已消耗 Token。
-      if (!text && data?.choices?.[0]?.finish_reason === 'length') {
-        throw new Error('LLM 输出为空（finish=length）：max_tokens 被推理思维链耗尽，建议换非推理模型或加大 token 预算');
+      if (!text && finishReason === 'length') {
+        throw new LlmOutputTruncatedError(opts.maxTokens ?? 512, result.usage?.total ?? 0);
       }
       this.failStreak = 0;
-      return { text, tokensUsed: result.usage?.total ?? 0 };
+      return { text, tokensUsed: result.usage?.total ?? 0, finishReason };
     } catch (e) {
       this.failStreak++;
       if (this.failStreak >= 5) {

@@ -73,6 +73,7 @@ p:last-child { margin-bottom: 0; }
 @media (max-width: 960px) { .grid.cols2, .grid.cols3 { grid-template-columns: 1fr; } }
 
 /* ---------------- 卡片 ---------------- */
+.waste-policy-editor { display: grid; gap: 12px; }
 .card {
   background: var(--card);
   border: 1px solid var(--line);

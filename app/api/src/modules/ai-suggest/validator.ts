@@ -12,6 +12,7 @@
  * 铁律：禁用 src/core/shared/util.ts WASTE_TYPES 常量（缺「预对」）——白名单动态计算。
  */
 import { round2 } from '../../core/shared/util';
+import { FiveW, normalizeFiveW } from '../../core/improvement/case-helpers';
 
 export const PROMPT_VERSION = 'PV1';
 
@@ -61,6 +62,8 @@ export interface RawSuggestion {
   measure: string;
   eliminate_basis?: string;
   verif?: number;
+  /** 阶段 1：LLM 产出的 5W1H（纯文本；数字仍由服务端算） */
+  five_w?: FiveW;
 }
 
 /** LLM 原始条目剥数字后的校验产物（est_save_s 等服务端字段另行计算） */
@@ -79,6 +82,8 @@ export interface ValidatedItem {
   est_save_s: number;
   risk_flags: string[];
   trace: TraceItem[];
+  /** 阶段 1：LLM 5W1H；缺失/不足为 null（R1.6 flag，不剔除） */
+  five_w: FiveW | null;
 }
 
 export interface ValidationResult {
@@ -198,10 +203,16 @@ export function validateSuggestions(
     const involvedStd = round2(targetEls.reduce((acc, el) => acc + Number(el.std_time), 0));
     const effVa = effectiveVaOf(targetEls);
     const riskFlags: string[] = [];
+    /* 阶段 1：5W1H 是「待审质量问题」而非剔除项——缺失时打 flag，Case 提升时回落草稿 */
+    const fiveW = normalizeFiveW(s.five_w);
+    if (!fiveW) {
+      t.push({ round: 'R1', rule: 'R1.6', hit: true, disposition: 'flag', reason: '5W1H 缺失或 what/why/how 不足 8 字' });
+    }
     const item: ValidatedItem = {
       raw: s, element_ids: targetEls.map((e) => e.element_id), waste_type: s.waste_type.trim(),
       method: s.method, action_class: actionClass, measure, eliminate_basis: eliminateBasis,
       difficulty: 1, factor, verif, involvedStd, est_save_s: 0, risk_flags: riskFlags, trace: t,
+      five_w: fiveW,
     };
 
     // —— R2.1 VA 边界：VA+E → 剔除（VA 禁取消，不论依据）——

@@ -9,6 +9,7 @@ import OnboardingStrip from './components/OnboardingStrip';
 import UserMenu from './components/UserMenu';
 import ErrorBoundary from './components/ErrorBoundary';
 import { api, type AiSuggestElementSource, type AiWasteElementSource, type DashboardFilters, type DashboardSummary, type LinesSummary, type Station } from './api';
+import { setRouteTaskId } from './taskContext';
 
 // 按路由拆包（报告 W3）：页面组件走 React.lazy 动态导入，避免单 chunk 过大拖累驾驶舱首屏 LCP。
 // 常驻 shell 组件（树/面包屑/页签/上下文面板）保持静态导入，路由切换时才按需加载对应页面 chunk。
@@ -20,6 +21,7 @@ const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const StandardConfigPage = lazy(() => import('./pages/StandardConfigPage'));
 const WorkbenchPage = lazy(() => import('./pages/WorkbenchPage'));
 const AnalysisPage = lazy(() => import('./pages/AnalysisPage'));
+const LineAnalysisPage = lazy(() => import('./pages/LineAnalysisPage'));
 const ComparePage = lazy(() => import('./pages/ComparePage'));
 const DiffPage = lazy(() => import('./pages/DiffPage'));
 const UserManagementPage = lazy(() => import('./pages/UserManagementPage'));
@@ -33,8 +35,12 @@ const AiConfigPage = lazy(() => import('./pages/AiConfigPage'));
 const AiSuggestionsPage = lazy(() => import('./pages/AiSuggestionsPage'));
 const AiSegmentPage = lazy(() => import('./pages/AiSegmentPage'));
 const AiWastePage = lazy(() => import('./pages/AiWastePage'));
+const CasesPage = lazy(() => import('./pages/CasesPage'));
 const AiUsagePage = lazy(() => import('./pages/AiUsagePage'));
 const HelpPage = lazy(() => import('./pages/HelpPage'));
+const TasksPage = lazy(() => import('./pages/TasksPage'));
+const TaskDetailPage = lazy(() => import('./pages/TaskDetailPage'));
+const MyWorkbenchPage = lazy(() => import('./pages/MyWorkbenchPage'));
 
 /** 路由 chunk 加载中的占位（替代整页白屏） */
 function PageFallback() {
@@ -42,16 +48,22 @@ function PageFallback() {
 }
 
 type Route =
-  | { page: 'dashboard' | 'stations' | 'improvements' | 'settings' | 'standard' | 'master' | 'ai-config' | 'ai-usage' | 'videos' }
-  | { page: 'workbench' | 'analysis' | 'compare' | 'ai-suggestions' | 'ai-segment'; id: string; source?: AiSuggestElementSource }
-  | { page: 'ai-waste'; id: string; source?: AiWasteElementSource }
-  | { page: 'diff'; id: string; vA: number; vB: number }
+  | { page: 'dashboard' | 'stations' | 'improvements' | 'settings' | 'standard' | 'master' | 'ai-config' | 'ai-usage' | 'videos' | 'tasks' | 'my-workbench' }
+  | { page: 'task-detail'; id: string }
+  | { page: 'workbench' | 'compare' | 'ai-suggestions' | 'ai-segment' | 'cases'; id: string; taskId?: string; source?: AiSuggestElementSource }
+  | { page: 'analysis'; id: string; taskId?: string; source?: 'manual' | 'ai_assisted' }
+  | { page: 'line-analysis'; lineId: string; taskId?: string; source?: 'manual' | 'ai_assisted' }
+  | { page: 'ai-waste'; id: string; taskId?: string; source?: AiWasteElementSource }
+  | { page: 'diff'; id: string; vA: number; vB: number; taskId?: string }
   | { page: 'change-password' | 'register' | 'forgot-password' | 'admin-users' | 'oidc-callback' }
   | { page: 'help' };
 
 const ROUTE_PERMISSION: Record<Route['page'], string> = {
   dashboard: 'group:read',
+  'my-workbench': 'element:read',
   stations: 'station:read',
+  tasks: 'element:read',
+  'task-detail': 'element:read',
   master: 'station:read',
   improvements: 'suggestion:generate',
   settings: 'settings:benefit-read',
@@ -59,6 +71,7 @@ const ROUTE_PERMISSION: Record<Route['page'], string> = {
   workbench: 'element:read',
   'ai-segment': 'element:write',
   analysis: 'analysis:read',
+  'line-analysis': 'analysis:read',
   compare: 'compare:read',
   diff: 'element:read',
   'change-password': 'auth:self',
@@ -67,6 +80,7 @@ const ROUTE_PERMISSION: Record<Route['page'], string> = {
   'ai-usage': 'suggestion:generate',
   'ai-suggestions': 'suggestion:generate',
   'ai-waste': 'suggestion:generate',
+  cases: 'suggestion:generate',
   help: '',
   register: '',
   'forgot-password': '',
@@ -90,48 +104,86 @@ function parseHash(): Route {
   if (page === 'admin-users') return { page };
   if (page === 'help') return { page: 'help' };
   if (page === 'dashboard') return { page: 'dashboard' };
+  if (page === 'my-workbench') return { page: 'my-workbench' };
   if (page === 'improvements') return { page: 'improvements' };
+  if (page === 'tasks') {
+    return id ? { page: 'task-detail', id: decodeURIComponent(id) } : { page: 'tasks' };
+  }
   if (page === 'settings') return { page: 'settings' };
   if (page === 'standard') return { page: 'standard' };
   if (page === 'master') return { page: 'master' };
   if (page === 'ai-config') return { page: 'ai-config' };
   if (page === 'ai-usage') return { page: 'ai-usage' };
   if (page === 'diff' && id && p3 && p4) {
+    const [rawVersionB, query] = p4.split('?');
     const vA = Number(p3);
-    const vB = Number(p4);
+    const vB = Number(rawVersionB);
     if (Number.isFinite(vA) && Number.isFinite(vB) && vA !== vB) {
-      return { page: 'diff', id: decodeURIComponent(id), vA, vB };
+      const taskId = new URLSearchParams(query ?? '').get('task_id') || undefined;
+      return { page: 'diff', id: decodeURIComponent(id), vA, vB, ...(taskId ? { taskId } : {}) };
     }
   }
-  if ((page === 'workbench' || page === 'analysis' || page === 'compare' || page === 'ai-suggestions' || page === 'ai-segment') && id) {
-    /* v3.46：hash 不支持 query 的既定事实的修补——ai-suggestions 分支拆 ?source=
-       （完全复用 ai-waste 拆分写法：先取 ? 前 sid，仅 manual/ai_assisted 才带 source；
-       mixed/缺省不带——保证 legacy hash 解析结果逐字节不变） */
-    if (page === 'ai-suggestions') {
-      const [sid, query] = id.split('?');
-      const src = new URLSearchParams(query ?? '').get('source');
+  if ((page === 'analysis' || page === 'line-analysis') && id) {
+    const [contextId, query] = id.split('?');
+    const params = new URLSearchParams(query ?? '');
+    const taskId = params.get('task_id') || undefined;
+    const source = params.get('source');
+    const parsedSource = source === 'manual' || source === 'ai_assisted' ? source : undefined;
+    if (page === 'line-analysis') {
       return {
-        page: 'ai-suggestions', id: decodeURIComponent(sid),
-        ...(src === 'manual' || src === 'ai_assisted' ? { source: src as AiSuggestElementSource } : {}),
+        page,
+        lineId: decodeURIComponent(contextId),
+        ...(taskId ? { taskId } : {}),
+        ...(parsedSource ? { source: parsedSource } : {}),
       };
     }
-    return { page, id: decodeURIComponent(id) };
+    return {
+      page,
+      id: decodeURIComponent(contextId),
+      ...(taskId ? { taskId } : {}),
+      ...(parsedSource ? { source: parsedSource } : {}),
+    };
+  }
+  if ((page === 'workbench' || page === 'compare' || page === 'ai-suggestions' || page === 'ai-segment' || page === 'cases') && id) {
+    const [contextId, query] = id.split('?');
+    const params = new URLSearchParams(query ?? '');
+    const taskId = params.get('task_id') || undefined;
+    const source = params.get('source');
+    return {
+      page,
+      id: decodeURIComponent(contextId),
+      ...(taskId ? { taskId } : {}),
+      ...(page === 'ai-suggestions' && (source === 'manual' || source === 'ai_assisted')
+        ? { source: source as AiSuggestElementSource }
+        : {}),
+    };
   }
   /* v3.45：hash 不支持 query 的既定事实的修补——仅 ai-waste 分支拆 ?source=
      （工作台「前往浪费识别 →」链接带 source=manual 直达手工分解线页签）。
      source 缺省/非法值回落 'ai_assisted'；其余路由分支行为逐字节不变。 */
   if (page === 'ai-waste' && id) {
     const [sid, query] = id.split('?');
-    const src = new URLSearchParams(query ?? '').get('source');
+    const params = new URLSearchParams(query ?? '');
+    const src = params.get('source');
+    const taskId = params.get('task_id') || undefined;
     const source: AiWasteElementSource = src === 'manual' ? 'manual' : 'ai_assisted';
-    return { page: 'ai-waste', id: decodeURIComponent(sid), source };
+    return { page: 'ai-waste', id: decodeURIComponent(sid), source, ...(taskId ? { taskId } : {}) };
   }
   return { page: 'stations' };
 }
 
+function readRoute(): Route {
+  const route = parseHash();
+  const taskId = route.page === 'task-detail'
+    ? route.id
+    : ('taskId' in route ? route.taskId : '');
+  setRouteTaskId(taskId ?? '');
+  return route;
+}
+
 function Shell() {
   const { user, booting, can } = useAuth();
-  const [route, setRoute] = useState<Route>(parseHash);
+  const [route, setRoute] = useState<Route>(readRoute);
   const [stations, setStations] = useState<Station[]>([]);
   /** 产线概览（导航层：名称/平衡率/待办；随工位变化刷新） */
   const [linesSummary, setLinesSummary] = useState<LinesSummary | null>(null);
@@ -145,6 +197,8 @@ function Shell() {
 
   /* 集团驾驶舱状态（v3.3）：筛选 + 聚合结果 + 无筛选维度字典；树/面包屑/关注面板共用 */
   const canGroup = can('group:read');
+  const homeHash = can('element:read') ? '#/my-workbench' : canGroup ? '#/dashboard' : '#/stations';
+  const homeLabel = can('element:read') ? '我的工作台' : canGroup ? '综合看板' : '产线总览';
   const [dashFilters, setDashFilters] = useState<DashboardFilters>({});
   const [dashSummary, setDashSummary] = useState<DashboardSummary | null>(null);
   const [dashDim, setDashDim] = useState<DashboardSummary | null>(null);
@@ -153,18 +207,18 @@ function Shell() {
 
   /* hash 路由 */
   useEffect(() => {
-    const onHash = () => setRoute(parseHash());
+    const onHash = () => setRoute(readRoute());
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  /* 登录落地页按权限分流：有 group:read → 集团驾驶舱；否则产线驾驶舱（仅无 hash 时设置） */
+  /* 登录落地优先进入我的工作台；无任务读取权限时回退到可访问驾驶舱。 */
   useEffect(() => {
     if (booting || !user) return;
     if (!window.location.hash) {
-      window.location.hash = canGroup ? '#/dashboard' : '#/stations';
+      window.location.hash = homeHash;
     }
-  }, [booting, user, canGroup]);
+  }, [booting, user, homeHash]);
 
   /* 全量工位（对象树数据源）；工位增删/复测后由 'stations:changed' 事件触发刷新。
      依赖 user：登录前请求会 401（无 access token），登录成功后必须重新拉取，
@@ -217,9 +271,17 @@ function Shell() {
   /* 当前工位详情（面包屑/摘要面板/页签共用）
    * v3.55：服务端按可见范围收口后，普通用户直接输入他人工位 URL 会拿到 403。
    * 此处给出明确提示（而不是静默置空 → 页面空白无解释），并把左侧树选中项拉回自己的范围。 */
-  const routeStationId = 'id' in route ? route.id : '';
+  const routeStationId = route.page === 'workbench' || route.page === 'analysis' || route.page === 'compare'
+    || route.page === 'diff' || route.page === 'ai-suggestions' || route.page === 'ai-segment'
+    || route.page === 'ai-waste' || route.page === 'cases'
+    ? route.id
+    : '';
   /** 页面级错误边界的复位键：切页即清错（顶栏/侧栏保留，用户可直接切走） */
-  const routeKey = `${route.page}:${routeStationId}`;
+  const routeContextId = route.page === 'line-analysis' ? route.lineId
+    : route.page === 'task-detail' ? route.id : routeStationId;
+  const routeTaskId = route.page === 'task-detail' ? route.id : ('taskId' in route ? route.taskId ?? '' : '');
+  const routeSource = 'source' in route ? route.source ?? '' : '';
+  const routeKey = `${route.page}:${routeContextId}:${routeTaskId}:${routeSource}`;
   const [deniedStation, setDeniedStation] = useState<string | null>(null);
   useEffect(() => {
     if (!routeStationId) { setStationDetail(null); setDeniedStation(null); return; }
@@ -235,6 +297,10 @@ function Shell() {
       });
     return () => { alive = false; };
   }, [routeStationId]);
+
+  useEffect(() => {
+    if (route.page === 'line-analysis') setSelectedLine(route.lineId);
+  }, [route]);
 
   const toggleCollapse = () => {
     setTreeCollapsed((v) => {
@@ -280,7 +346,7 @@ function Shell() {
   }
   if (user.mustChangePwd) return <Suspense fallback={<PageFallback />}><ChangePasswordPage forced /></Suspense>;
   if (PUBLIC_PAGES.includes(route.page)) {
-    window.location.hash = canGroup ? '#/dashboard' : '#/stations';
+    window.location.hash = homeHash;
     return null;
   }
 
@@ -289,17 +355,23 @@ function Shell() {
     : route.page === 'settings'
       ? !can('settings:benefit-read') && !can('rule:read')
       : !can(ROUTE_PERMISSION[route.page]);
-  const onStationRoute = route.page === 'workbench' || route.page === 'analysis' || route.page === 'compare' || route.page === 'diff' || route.page === 'ai-suggestions' || route.page === 'ai-segment' || route.page === 'ai-waste';
-  const lineForPanel = stationDetail?.line_id ?? selectedLine;
+  const onStationRoute = route.page === 'workbench' || route.page === 'analysis' || route.page === 'compare' || route.page === 'diff' || route.page === 'ai-suggestions' || route.page === 'ai-segment' || route.page === 'ai-waste' || route.page === 'cases';
+  const lineForPanel = route.page === 'line-analysis' ? route.lineId : stationDetail?.line_id ?? selectedLine;
   const sameLineStations = stations.filter((s) => s.line_id === lineForPanel);
   const sampleStationId = sameLineStations[0]?.station_id ?? '';
-  const homeHash = canGroup ? '#/dashboard' : '#/stations';
-  const homeLabel = canGroup ? '综合看板' : '产线总览';
   const sysActive = route.page === 'settings' || route.page === 'admin-users' || route.page === 'change-password' || route.page === 'ai-config' || route.page === 'ai-usage';
 
   const switchStation = (id: string) => {
+    if (!routeTaskId) {
+      window.location.hash = '#/tasks';
+      return;
+    }
     const keep = onStationRoute ? route.page : 'workbench';
-    window.location.hash = `#/${keep}/${id}`;
+    const params = new URLSearchParams();
+    params.set('task_id', routeTaskId);
+    if (routeSource) params.set('source', routeSource);
+    const query = params.toString();
+    window.location.hash = `#/${keep}/${id}${query ? `?${query}` : ''}`;
   };
 
   const requestCreate = () => {
@@ -318,13 +390,19 @@ function Shell() {
             业务区（看板/产线/改善）｜ 配置区（主数据/标准）｜ 系统区（下拉归口）——
             三区分隔线替代 7 项平铺，低频配置收进「系统管理」下拉 */}
         <nav className="nav">
+          {can('element:read') && (
+            <a className={route.page === 'my-workbench' ? 'active' : ''} href="#/my-workbench">我的工作台</a>
+          )}
           {/* v3.42 决策 #1：综合看板全角色可见（原「集团看板」改名） */}
           {canGroup && (
             <a className={route.page === 'dashboard' ? 'active' : ''} href="#/dashboard">综合看板</a>
           )}
-          <a className={route.page === 'stations' || onStationRoute ? 'active' : ''} href="#/stations">产线总览</a>
+          <a className={route.page === 'stations' || route.page === 'line-analysis' || onStationRoute ? 'active' : ''} href="#/stations">产线总览</a>
+          {can('element:read') && (
+            <a className={route.page === 'tasks' || route.page === 'task-detail' ? 'active' : ''} href="#/tasks">改善任务</a>
+          )}
           {can('suggestion:generate') && (
-            <a className={route.page === 'improvements' ? 'active' : ''} href="#/improvements">改善任务</a>
+            <a className={route.page === 'improvements' ? 'active' : ''} href="#/improvements">改善建议</a>
           )}
           {can('station:read') && (
             <a className={route.page === 'videos' ? 'active' : ''} href="#/videos">视频库</a>
@@ -393,7 +471,13 @@ function Shell() {
             collapsed={treeCollapsed}
             onToggleCollapse={toggleCollapse}
             onSelectLine={(l) => { setSelectedLine(l); if (route.page !== 'stations') window.location.hash = '#/stations'; }}
-            onOpenStation={(id) => { window.location.hash = `#/workbench/${id}`; }}
+            onOpenStation={(id) => {
+              if (!onStationRoute || !routeTaskId) {
+                window.location.hash = '#/tasks';
+                return;
+              }
+              window.location.hash = `#/workbench/${encodeURIComponent(id)}?task_id=${encodeURIComponent(routeTaskId)}`;
+            }}
             canWrite={can('station:write')}
             onCreateStation={requestCreate}
           />
@@ -413,7 +497,9 @@ function Shell() {
                 homeHash={homeHash}
                 homeLabel={homeLabel}
               />
-              <StationTabs stationId={routeStationId} active={route.page === 'diff' ? 'workbench' : route.page} />
+              <StationTabs stationId={routeStationId} active={route.page === 'diff' ? 'workbench' : route.page}
+                taskId={routeTaskId || undefined}
+                source={routeSource === 'manual' || routeSource === 'ai_assisted' ? routeSource : undefined} />
             </div>
           ) : route.page === 'help' ? null : (
             <Breadcrumb
@@ -444,6 +530,12 @@ function Shell() {
               <div className="help-banner no-print">
                 <p>📖 首次使用或想了解各模块操作？打开《系统使用帮助》，含核心概念、功能指引与常见问题。</p>
                 <a className="btn sm primary" href="#/help">打开帮助中心</a>
+              </div>
+            )}
+            {onStationRoute && !routeTaskId && (
+              <div className="task-context-banner no-print" role="note">
+                当前为历史兼容只读视图，不绑定改善任务。要继续分解或改善，请先
+                <a href="#/my-workbench">选择或创建任务</a>。
               </div>
             )}
             {/* 页面级兜底：单页渲染异常时顶栏/侧栏保留，可直接切走（v3.60） */}
@@ -495,8 +587,22 @@ function Shell() {
                 company={linesSummary?.company ?? ''}
                 region={linesSummary?.region ?? null}
               />
+            ) : route.page === 'line-analysis' ? (
+              <LineAnalysisPage
+                lineId={route.lineId}
+                stations={stations}
+                initialTaskId={route.taskId}
+                initialSource={route.source}
+              />
             ) : route.page === 'improvements' ? (
               <ImprovementsPage />
+            ) : route.page === 'my-workbench' ? (
+              <MyWorkbenchPage lines={linesSummary?.lines ?? []} stations={stations} />
+            ) : route.page === 'tasks' ? (
+              <TasksPage lines={linesSummary?.lines ?? []} />
+            ) : route.page === 'task-detail' ? (
+              <TaskDetailPage taskId={route.id} stations={stations}
+                company={linesSummary?.company ?? ''} region={linesSummary?.region ?? null} />
             ) : route.page === 'videos' ? (
               <VideoLibraryPage />
             ) : route.page === 'master' ? (
@@ -506,13 +612,14 @@ function Shell() {
             ) : route.page === 'standard' ? (
               <StandardConfigPage />
             ) : route.page === 'workbench' ? (
-              <WorkbenchPage stationId={route.id} />
+              <WorkbenchPage key={`${route.id}:${routeTaskId}`} stationId={route.id} taskId={routeTaskId || undefined} />
             ) : route.page === 'analysis' ? (
-              <AnalysisPage stationId={route.id} />
+              <AnalysisPage key={`${route.id}:${routeTaskId}:${routeSource}`}
+                stationId={route.id} taskId={route.taskId} initialSource={route.source} />
             ) : route.page === 'compare' ? (
-              <ComparePage stationId={route.id} />
+              <ComparePage stationId={route.id} taskId={route.taskId} />
             ) : route.page === 'diff' ? (
-              <DiffPage stationId={route.id} vA={route.vA} vB={route.vB} />
+              <DiffPage stationId={route.id} vA={route.vA} vB={route.vB} taskId={route.taskId} />
             ) : route.page === 'admin-users' ? (
               <UserManagementPage />
             ) : route.page === 'ai-config' ? (
@@ -525,6 +632,8 @@ function Shell() {
               <AiSegmentPage stationId={route.id} />
             ) : route.page === 'ai-waste' ? (
               <AiWastePage stationId={route.id} initialSource={route.source} />
+            ) : route.page === 'cases' ? (
+              <CasesPage stationId={route.id} />
             ) : route.page === 'help' ? (
               <HelpPage />
             ) : (
@@ -536,14 +645,28 @@ function Shell() {
         </div>
 
         {/* 工作台收起右侧面板：把横向空间让给视频（分解时看画面优先） */}
-        {(route.page === 'dashboard' || route.page === 'stations' || route.page === 'analysis' || route.page === 'compare') && (
+        {(route.page === 'dashboard' || route.page === 'stations' || route.page === 'analysis' || route.page === 'line-analysis' || route.page === 'compare'
+          || route.page === 'ai-waste' || route.page === 'ai-suggestions' || route.page === 'cases') && (
           <ContextPanel
             mode={route.page === 'dashboard' ? 'group' : onStationRoute && stationDetail ? 'station' : 'line'}
+            activeStage={
+              route.page === 'analysis' ? 'analysis'
+                : route.page === 'ai-waste' ? 'waste'
+                  : route.page === 'ai-suggestions' ? 'suggestions'
+                    : route.page === 'cases' ? 'cases'
+                      : route.page === 'compare' ? 'compare' : undefined
+            }
             lineId={lineForPanel}
             station={stationDetail}
             dash={route.page === 'dashboard' ? dashSummary : null}
             onOpenLine={openLine}
-            onOpenStation={(id) => { window.location.hash = `#/workbench/${id}`; }}
+            onOpenStation={(id) => {
+              if (!routeTaskId) {
+                window.location.hash = '#/tasks';
+                return;
+              }
+              window.location.hash = `#/workbench/${encodeURIComponent(id)}?task_id=${encodeURIComponent(routeTaskId)}`;
+            }}
             lineRow={(linesSummary?.lines ?? []).find((l) => l.line_id === lineForPanel) ?? null}
             company={linesSummary?.company}
             region={linesSummary?.region ?? null}

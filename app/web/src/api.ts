@@ -11,10 +11,10 @@ export const BASE: string = (import.meta.env.VITE_API_BASE as string | undefined
 const REFRESH_KEY = 'ie_refresh_token';
 import { captureTaskScope, captureTaskScopeBody, getCurrentTaskId } from './taskContext';
 
-/** Phase 3 / D1：task_id 一律可选；只有调用方显式传入才附加，未选择当前任务时请求逐字不变 */
-const taskQuery = (path: string, taskId?: string | null): string =>
+/** Task routes are the source of API scope; recent-task storage is navigation-only. */
+const taskQuery = (path: string, taskId: string | null | undefined = getCurrentTaskId()): string =>
   taskId ? `${path}${path.includes('?') ? '&' : '?'}task_id=${encodeURIComponent(taskId)}` : path;
-const taskBody = <T extends object>(body: T, taskId?: string | null): T =>
+const taskBody = <T extends object>(body: T, taskId: string | null | undefined = getCurrentTaskId()): T =>
   taskId ? { ...body, task_id: taskId } : body;
 
 /** 来源线参数：与分析/对比端点共用 */
@@ -295,12 +295,52 @@ export interface DecompositionTask {
   round_type: string; round_no: number; period_start: string; period_end: string;
   status: string; baseline_task_id: string | null; project_id: string | null;
   project_no_snapshot: string | null; rule_versions: string | null;
-  created_by: string | null; created_at: string;
+  created_by: string | null; created_at: string; owner_user_id?: string | null;
   station_count: number; is_legacy: boolean;
+  is_owner?: boolean; is_creator?: boolean; member_role?: 'viewer' | 'operator' | null;
+  can_manage_task?: boolean; can_operate_task?: boolean; can_transfer_owner?: boolean;
+}
+export interface TaskMember {
+  user_id: string; username: string; display_name: string;
+  member_role: 'viewer' | 'operator'; added_at: string;
+}
+export interface TaskMemberCandidate { user_id: string; username: string; display_name: string }
+export interface WorkbenchTodo {
+  kind: string; label: string; count?: number; due_date?: string | null; href: string;
+}
+export interface WorkbenchTask extends DecompositionTask {
+  decomposed_station_count: number;
+  pending_case_count: number;
+  earliest_case_due: string | null;
+  todo_items: WorkbenchTodo[];
+}
+export interface WorkbenchResponse {
+  items: WorkbenchTask[];
+  total: number;
+  page: number;
+  limit: number;
+  summary: {
+    task_count: number;
+    active_count_on_page: number;
+    draft_count_on_page: number;
+    todo_count_on_page: number;
+  };
+}
+export interface WorkbenchDigestPreference {
+  enabled: boolean;
+  email_configured: boolean;
+  delivery_ready: boolean;
 }
 export interface TaskStationLink {
   station_id: string; station_code_snapshot: string; station_name_snapshot: string;
-  bol_version: number; seq_no: number;
+  bol_version: number; seq_no: number; membership_status: 'active' | 'withdrawn';
+  withdrawn_at: string | null; withdrawn_by: string | null; withdrawal_reason: string | null;
+  analysis_revisions?: {
+    bol_version: number;
+    element_source: 'manual' | 'ai_assisted' | 'mixed';
+    element_count: number;
+    ct: number;
+  }[];
 }
 export interface TaskDetail extends DecompositionTask { stations: TaskStationLink[] }
 export interface CreateTaskPayload {
@@ -352,14 +392,41 @@ export interface Element {
   /** v3.47 双线隔离：要素来源溯源。AI 自动分解写入='ai_assisted'，手工分解='manual'。
    *  工作台回写必须原样带回，否则后端会兜底为 manual，导致 AI 成果静默降级。 */
   source?: 'manual' | 'ai_assisted';
+  cycle_id?: string | null;
+  template_element_id?: string | null;
+}
+export interface CycleObservation {
+  cycle_id: string; tenant_id?: string; task_id: string; station_id: string;
+  bol_version: number; cycle_no: number; start_ms: number; end_ms: number;
+  status: 'normal' | 'abnormal' | 'incomplete' | 'variant';
+  include_in_stats: number; reason: string | null; cycle_template_id: string | null;
+}
+export interface CycleTemplateElement {
+  template_element_id: string; cycle_template_id: string; step_no: number;
+  offset_ms: number; dur_s: number;
+  hand: string; type: string; desc: string; va_class: string;
+  rating: number; allowance: number;
+}
+export interface CycleTemplate {
+  cycle_template_id: string; task_id: string; station_id: string; source_bol_version: number;
+  template_name: string; template_kind: 'normal' | 'variant'; revision: number;
+  same_task: boolean; same_station: boolean; elements: CycleTemplateElement[];
+}
+export interface CycleMetrics {
+  sample_count: number; observed_ct_average: number | null; standard_ct_average: number | null;
+  sample_stdev: number | null; cv: number | null;
 }
 export interface ValidationIssue {
   code: string; element_seq?: number | null; line?: number; message: string;
 }
 export interface SubmitResult {
   station_id: string; version: number; ct: number; element_count: number; warnings: ValidationIssue[];
+  cycle_metrics?: CycleMetrics | null;
 }
-export interface ValidateResult { ok: boolean; errors: ValidationIssue[]; warnings: ValidationIssue[] }
+export interface ValidateResult {
+  ok: boolean; errors: ValidationIssue[]; warnings: ValidationIssue[];
+  cycle_metrics?: CycleMetrics | null;
+}
 
 export interface Metrics {
   ct: number; tt: number; tt_gap: number; element_count: number; va: number; rnva: number; nva: number;
@@ -385,6 +452,7 @@ export interface StationAnalysis {
   /** v3.67 来源线：all=未过滤（legacy 只读）/ manual / ai_assisted */
   element_source?: 'all' | 'manual' | 'ai_assisted';
   source_counts?: { manual: number; ai_assisted: number };
+  task_scope?: { task_id: string | null; task_no: string | null; source: 'explicit' | 'inherited' | 'legacy-fallback' | 'none'; fallback: boolean };
   /**
    * v3.48 动作分析明细（与「Motion analysis_改善建议.xlsx · 动作分析-VA」同构）：
    * 每个生效要素一行——分类/浪费类型/改善方向全部规则口径（waste_triggers + ecrsa_map），
@@ -403,7 +471,7 @@ export interface MotionDetailRow {
   directions: string[];
 }
 export interface LineRow {
-  station_id: string; name: string; version: number;
+  seq_no: number; station_id: string; name: string; version: number;
   ct_s: number; tt_s: number; va_s: number; rnva_s: number; nva_s: number; va_pct: number;
   element_count: number; outlier_count: number; waste_count: number; is_bottleneck: boolean;
 }
@@ -412,6 +480,11 @@ export interface LineAnalysis {
   bottleneck: { station_id: string; name: string; ct_s: number; tt_s: number; gap_s: number; va_pct: number; waste_count: number }[];
   totals: { ct_s: number; va_s: number; rnva_s: number; nva_s: number; outlier_count: number };
   element_source?: 'all' | 'manual' | 'ai_assisted';
+  task_scope?: { task_id: string | null; task_no: string | null; source: 'explicit' | 'inherited' | 'legacy-fallback' | 'none'; fallback: boolean };
+  expected_station_count?: number;
+  missing_station_ids?: string[];
+  source_station_counts?: { manual: number; ai_assisted: number };
+  source_missing_station_ids?: { manual: string[]; ai_assisted: string[] };
   rule_versions: { va_rules: number; waste_triggers: number };
   /** v3.3 产线元数据（t_line + t_tenant enrich；无记录时降级为 lineId/null） */
   line_name?: string; process_type?: string | null; product_type?: string | null;
@@ -484,7 +557,7 @@ export interface SuggestResult {
   note: string | null; rule_versions: { ecrsa_map: number };
 }
 export interface Improvement {
-  imp_id: string; station_id: string; task_id?: string | null; element_ids: string; waste_type: string; method: string; measure: string;
+  imp_id: string; station_id: string; task_id?: string | null; case_id?: string | null; element_ids: string; waste_type: string; method: string; measure: string;
   /** 建议来源：rule / ai / manual */
   source?: string | null;
   /** 涉及要素的来源线（按 element_ids 反查；混合/缺失为 null） */
@@ -492,7 +565,8 @@ export interface Improvement {
   bol_version?: number | null;
   est_save_s: number; priority: number; status: string; owner: string | null; due: string | null;
   /** v3.66 P2：闭环管理新增列 */
-  actual_measure?: string | null; actual_completed_at?: string | null; status_changed_at?: string | null; overdue_notified_at?: string | null;
+  actual_measure?: string | null; actual_completed_at?: string | null; actual_save_s?: number | null;
+  status_changed_at?: string | null; overdue_notified_at?: string | null;
   before_ct: number | null; after_ct: number | null; created_at: string;
   station_name?: string; line_id?: string;
   /** v3.3 维度字段（/improvements 与 /dashboard/improvements 统一返回） */
@@ -551,6 +625,31 @@ export interface RuleSetMeta {
 export interface RuleContent {
   code: string; version: string; source: 'db' | 'file'; content: Record<string, unknown>;
 }
+export type WasteValidationDisposition = 'reject' | 'review';
+export type WasteEcrsAction = 'E' | 'C' | 'R' | 'S';
+export interface AiWasteValidationPolicy {
+  rv: string;
+  thresholds: {
+    findingEvidenceMinChars: number;
+    anchorMinChars: number;
+    issueTextMinChars: number;
+    findingsPerTypeMax: number;
+    findingsTotalMax: number;
+    issuesPerElementMax: number;
+    issuesTotalMax: number;
+    issueElementsPerProblemRecommendedMax: number;
+  };
+  issueGranularity: {
+    splitDimensions: string[];
+  };
+  va: {
+    allowedEcrs: WasteEcrsAction[];
+    actionTerms: Record<'E' | 'C' | 'R', string[]>;
+    negationTerms: string[];
+    negationWindowChars: number;
+  };
+  dispositions: Record<'W1.4' | 'W1.5' | 'W1.6' | 'W2.1' | 'W2.2' | 'W3.1' | 'W3.2' | 'W3.4' | 'W3.5', WasteValidationDisposition>;
+}
 /** 规则代码 → 中文名与用途（前端展示用，与后端 RULE_CODES 对齐） */
 export const RULE_META: Record<string, { name: string; desc: string }> = {
   va_rules: { name: 'VA 归类规则', desc: '10 类要素默认 VA/RNVA/NVA + 例外条件（首个命中生效）' },
@@ -559,6 +658,9 @@ export const RULE_META: Record<string, { name: string; desc: string }> = {
   redline_keywords: { name: '红线关键词', desc: '质量/人因红线识别，采纳建议前须人工确认' },
   benefit_params: { name: '收益参数', desc: '按线费率/日产量/落地率（建议在「收益参数」页签维护）' },
   motion_standard: { name: '动作分解标准', desc: '一级/二级动作类型 + 描述格式 + 分界标准（起止点）+ 默认增值判定（「动作标准」配置页维护）' },
+  motion_economy: { name: '动作经济原则', desc: 'ME1–ME10 编码与措施关键词（用于措施生成与审核必填）' },
+  cycle_sample_policy: { name: '循环样本规则', desc: '有效循环数、CV 阈值与样本不足覆盖权限（仅系统管理员可发布）' },
+  ai_waste_validation: { name: 'AI 浪费识别校验策略', desc: '证据阈值、VA/ECRS 口径、数量上限与拒绝/人工复核处置' },
 };
 export interface AdminUserVo {
   userId: string; username: string; displayName: string; email: string | null;
@@ -656,6 +758,46 @@ export interface AiUsageSummary {
   page: number; page_size: number; total_rows: number; notes: string[];
 }
 
+/* ---------------- 改善闭环 Case（阶段 1）类型 ---------------- */
+export interface CaseFiveW {
+  what?: string; why?: string; where?: string; when?: string; who?: string; how?: string; how_much?: string;
+  assessment_status?: 'supported' | 'needs_confirmation';
+  evidence?: string;
+  action_economy?: { quantity?: string; distance?: string; ease?: string; both_hands?: string };
+  improvement_dimensions?: { workplace?: string; body?: string; tools?: string };
+  feasibility?: 'A' | 'B' | 'C' | 'D' | 'NA';
+  feasibility_basis?: string;
+  measure_status?: string;
+  _draft?: boolean;
+}
+export interface ImprovementCaseVo {
+  case_id: string; tenant_id: string; task_id: string | null; station_id: string; line_id: string;
+  bol_version: number; selected_bol_version: number | null; needs_review: boolean;
+  element_source: 'manual' | 'ai_assisted';
+  producer: 'rule' | 'ai_suggest' | 'ai_waste' | 'manual';
+  source_ref: string | null; rule_versions: string | null; prompt_version: string | null;
+  element_ids: string[]; element_seqs: number[]; va_classes: Record<string, string>;
+  waste_type: string | null; waste_evidence: string | null; trigger_ids: string | null;
+  five_w: CaseFiveW | null;
+  ecrs: string | null; motion_economy: string[]; measure: string;
+  est_save_s: number; priority: number; tier: string | null; difficulty: number;
+  risk_flags: string[]; validation_trace: unknown; scoring_model: string | null;
+  status: 'pending' | 'accepted' | 'rejected' | 'ignored';
+  reviewed_by: string | null; reviewed_at: string | null;
+  reject_code: string | null; reject_reason: string | null; decision_reason: string | null;
+  imp_id: string | null; owner: string | null; due: string | null;
+  actual_measure: string | null; actual_completed_at: string | null; actual_save_s: number | null;
+  verified_by: string | null; verified_at: string | null;
+  before_ct: number | null; after_ct: number | null;
+  effect_gap: number | null; effect_ratio: number | null;
+  created_at: string; updated_at: string;
+}
+export interface CaseListResult { station_id: string; items: ImprovementCaseVo[] }
+export interface CaseRejectSummary {
+  total: number;
+  rows: { reject_code: string; waste_type: string | null; ecrs: string | null; count: number }[];
+}
+
 /* ---------------- 端点 ---------------- */
 
 export const api = {
@@ -690,8 +832,10 @@ export const api = {
   deleteStation: (id: string) =>
     del<{ station_id: string; deleted: boolean; cascaded: { elements: number; improvements: number } }>(
       `/stations/${encodeURIComponent(id)}`),
-  startRetest: (id: string) => post<Station>(`/stations/${encodeURIComponent(id)}/retest`),
-  cancelRetest: (id: string) => del<Station>(`/stations/${encodeURIComponent(id)}/retest`),
+  startRetest: (id: string, taskId?: string | null) =>
+    post<Station>(taskQuery(`/stations/${encodeURIComponent(id)}/retest`, taskId), {}),
+  cancelRetest: (id: string, taskId?: string | null) =>
+    del<Station>(taskQuery(`/stations/${encodeURIComponent(id)}/retest`, taskId)),
   /* v3.42 共享与协作 */
   collaborators: (id: string) => get<StationCollaborator[]>(`/stations/${encodeURIComponent(id)}/collaborators`),
   shareStation: (id: string, userId: string, aclRole: 'editor' | 'viewer') =>
@@ -712,12 +856,15 @@ export const api = {
   /** 取要素：version 省略=当前版本；指定则取历史版本（跨循环复用） */
   elements: (id: string, version?: number, taskId?: string | null) => get<{
     station_id: string; version: number; current_version: number; elements: Element[];
+    cycles?: CycleObservation[];
     /** 当前版本的线（ai/manual）与线内编号（前端显示 M-01 / A-01） */
     version_line: 'manual' | 'ai'; line_version: number; versions: StationVersion[];
   }>(
     taskQuery(`/stations/${encodeURIComponent(id)}/elements${version ? `?version=${version}` : ''}`, taskId)),
-  validateElements: (id: string, payload: SubmitPayload) =>
-    post<ValidateResult>(`/stations/${encodeURIComponent(id)}/elements/validate`, payload),
+  cycleTemplates: (id: string, taskId?: string | null) =>
+    get<CycleTemplate[]>(taskQuery(`/stations/${encodeURIComponent(id)}/elements/templates`, taskId)),
+  validateElements: (id: string, payload: SubmitPayload, taskId?: string | null) =>
+    post<ValidateResult>(`/stations/${encodeURIComponent(id)}/elements/validate`, taskBody(payload, taskId)),
   submitElements: (id: string, payload: SubmitPayload, taskId?: string | null) =>
     post<SubmitResult>(`/stations/${encodeURIComponent(id)}/elements/submit`, taskBody(payload, taskId)),
   importCsv: (id: string, csv: string, taskId?: string | null) =>
@@ -726,19 +873,67 @@ export const api = {
   exportElementsCsv: (id: string, taskId?: string | null) =>
     downloadFile(taskQuery(`/stations/${encodeURIComponent(id)}/elements/export`, taskId), `elements-${id}.csv`),
   /* Phase 2 · 分解任务：一个工作簿 = 一个任务，产线只是任务下拉的筛选器 */
-  listTasks: (p: { line_id?: string; project_id?: string; station_id?: string; limit?: number } = {}) => {
+  listTasks: (p: {
+    line_id?: string; project_id?: string; station_id?: string; status?: string;
+    scope?: 'owned' | 'participating' | 'all'; q?: string; limit?: number; page?: number;
+  } = {}) => {
     const qs = new URLSearchParams();
     if (p.line_id) qs.set('line_id', p.line_id);
     if (p.project_id) qs.set('project_id', p.project_id);
     if (p.station_id) qs.set('station_id', p.station_id);
+    if (p.status) qs.set('status', p.status);
+    if (p.scope) qs.set('scope', p.scope);
+    if (p.q) qs.set('q', p.q);
     if (p.limit) qs.set('limit', String(p.limit));
+    if (p.page) qs.set('page', String(p.page));
     return get<{ items: DecompositionTask[] }>(`/tasks${qs.size ? `?${qs}` : ''}`);
   },
+  myWorkbench: (p: { scope: 'owned' | 'participating' | 'all'; q?: string; page?: number; limit?: number }) => {
+    const qs = new URLSearchParams({ scope: p.scope });
+    if (p.q?.trim()) qs.set('q', p.q.trim());
+    if (p.page) qs.set('page', String(p.page));
+    if (p.limit) qs.set('limit', String(p.limit));
+    return get<WorkbenchResponse>(`/tasks/workbench?${qs.toString()}`);
+  },
+  workbenchDigestPreference: () => get<WorkbenchDigestPreference>('/me/workbench/digest'),
+  setWorkbenchDigestPreference: (enabled: boolean) =>
+    patch<WorkbenchDigestPreference>('/me/workbench/digest', { enabled }),
   taskDetail: (id: string) => get<TaskDetail>(`/tasks/${encodeURIComponent(id)}`),
+  taskMembers: (id: string) => get<{ items: TaskMember[] }>(`/tasks/${encodeURIComponent(id)}/members`),
+  taskMemberCandidates: (id: string, q?: string) => {
+    const qs = q?.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
+    return get<{ items: TaskMemberCandidate[] }>(`/tasks/${encodeURIComponent(id)}/members/candidates${qs}`);
+  },
+  addTaskMember: (id: string, user_id: string, member_role: 'viewer' | 'operator') =>
+    post<{ task_id: string; user_id: string; member_role: string; status: string }>(
+      `/tasks/${encodeURIComponent(id)}/members`, { user_id, member_role }),
+  updateTaskMemberRole: (id: string, userId: string, member_role: 'viewer' | 'operator') =>
+    patch<{ task_id: string; user_id: string; member_role: string }>(
+      `/tasks/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`, { member_role }),
+  removeTaskMember: (id: string, userId: string) =>
+    del<{ task_id: string; user_id: string; status: string }>(
+      `/tasks/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`),
+  transferTaskOwner: (id: string, owner_user_id: string) =>
+    patch<TaskDetail>(`/tasks/${encodeURIComponent(id)}/owner`, { owner_user_id }),
   createTask: (p: CreateTaskPayload) => post<TaskDetail>('/tasks', p),
+  startTask: (id: string) => post<TaskDetail>(`/tasks/${encodeURIComponent(id)}/start`, {}),
+  completeTask: (id: string) => post<TaskDetail>(`/tasks/${encodeURIComponent(id)}/complete`, {}),
+  archiveTask: (id: string) => post<TaskDetail>(`/tasks/${encodeURIComponent(id)}/archive`, {}),
+  addTaskStations: (id: string, station_ids: string[]) =>
+    post<{ added: number; total: number }>(`/tasks/${encodeURIComponent(id)}/stations`, { station_ids }),
+  removeTaskStation: (id: string, stationId: string) =>
+    del<{ task_id: string; station_id: string; removed: boolean }>(
+      `/tasks/${encodeURIComponent(id)}/stations/${encodeURIComponent(stationId)}`),
+  withdrawTaskStation: (id: string, stationId: string, reason: string) =>
+    post<{ task_id: string; station_id: string; membership_status: 'withdrawn'; withdrawn_at: string }>(
+      `/tasks/${encodeURIComponent(id)}/stations/${encodeURIComponent(stationId)}/withdraw`, { reason }),
   cloneTaskElements: (id: string, from_task_id: string) =>
     post<{ copied: number; skipped: number; task_id: string }>(
       `/tasks/${encodeURIComponent(id)}/clone-elements`, { from_task_id }),
+  selectTaskAnalysisVersion: (taskId: string, stationId: string, bolVersion: number, elementSource?: 'manual' | 'ai_assisted') =>
+    post<{ task_id: string; station_id: string; bol_version: number; element_source: string; ct: number }>(
+      `/tasks/${encodeURIComponent(taskId)}/stations/${encodeURIComponent(stationId)}/analysis-version`,
+      { bol_version: bolVersion, ...(elementSource ? { element_source: elementSource } : {}) }),
 
   /**
    * 批量导出 XLSX（v3.61 → Phase 2）：指定 task_id 时按任务锁定版本导出，
@@ -768,12 +963,12 @@ export const api = {
   /** v3.62 留档：复下载当时的快照文件（不重新计算；文件被清理时服务端 404） */
   downloadBatchExportRecord: (id: string, filename: string) =>
     downloadFile(`/export/batch/records/${encodeURIComponent(id)}/file`, filename),
-  vaOverride: (stationId: string, elementId: string, payload: { va_class: string; reason: string }) =>
+  vaOverride: (stationId: string, elementId: string, payload: { va_class: string; reason: string }, taskId?: string | null) =>
     patch<{ element_id: string; va_class: string; desc: string; ct: number }>(
-      `/stations/${encodeURIComponent(stationId)}/elements/${encodeURIComponent(elementId)}/va-class`, payload),
-  vaConfirm: (stationId: string, elementId: string, payload: { va_class?: string }) =>
+      `/stations/${encodeURIComponent(stationId)}/elements/${encodeURIComponent(elementId)}/va-class`, taskBody(payload, taskId)),
+  vaConfirm: (stationId: string, elementId: string, payload: { va_class?: string }, taskId?: string | null) =>
     post<{ element_id: string; va_class: string; desc: string; ct: number }>(
-      `/stations/${encodeURIComponent(stationId)}/elements/${encodeURIComponent(elementId)}/va-confirm`, payload),
+      `/stations/${encodeURIComponent(stationId)}/elements/${encodeURIComponent(elementId)}/va-confirm`, taskBody(payload, taskId)),
 
   /* 分析 */
   analysis: (id: string, taskId?: string | null, source?: 'manual' | 'ai_assisted') =>
@@ -935,15 +1130,19 @@ export const api = {
     batches: (stationId: string, source?: AiWasteElementSource) =>
       get<AiWasteBatchesResult>(taskQuery(
         `/stations/${encodeURIComponent(stationId)}/ai-waste/batches${source ? `?source=${source}` : ''}`, getCurrentTaskId())),
-    /** 识别生成·AI 分解线：done/done_empty 幂等 200（idempotent_hit=true）；running→409；无 AI 要素→400；服务关→503 */
-    generate: (stationId: string) =>
+    /** 识别生成·AI 分解线：默认幂等；force=true 显式新建分析批次 */
+    generate: (stationId: string, force = false) =>
       post<AiWasteLatestResult>(taskQuery(
-        `/stations/${encodeURIComponent(stationId)}/ai-waste/generate`, getCurrentTaskId())),
-    /** 识别生成·手工分解线（v3.45）：基于已提交 manual 要素；幂等/409/503 与 generate 对称且按 source 隔离 */
-    generateManual: (stationId: string) =>
+        `/stations/${encodeURIComponent(stationId)}/ai-waste/generate${force ? '?force=true' : ''}`, getCurrentTaskId())),
+    /** 识别生成·手工分解线（v3.45）：基于已提交 manual 要素；force=true 显式新建分析批次 */
+    generateManual: (stationId: string, force = false) =>
       post<AiWasteLatestResult>(taskQuery(
-        `/stations/${encodeURIComponent(stationId)}/ai-waste/generate-manual`, getCurrentTaskId())),
-    /** 问题条目状态流转：已确认→复制进 t_improvement（source=ai）；已忽略→终态 */
+        `/stations/${encodeURIComponent(stationId)}/ai-waste/generate-manual${force ? '?force=true' : ''}`, getCurrentTaskId())),
+    /** 人工复核：确认问题成立只记录“已复核”，不创建改善项；不成立则忽略 */
+    review: (issueId: string, verdict: 'confirmed' | 'rejected', note: string) =>
+      post<AiWasteIssue>(taskQuery(
+        `/ai-waste/issues/${encodeURIComponent(issueId)}/review`, getCurrentTaskId()), { verdict, note }),
+    /** 问题条目转入改善：单独复制进 t_improvement（source=ai）或忽略 */
     settle: (issueId: string, status: '已确认' | '已忽略') =>
       post<AiWasteIssue>(taskQuery(
         `/ai-waste/issues/${encodeURIComponent(issueId)}/settle`, getCurrentTaskId()), { status }),
@@ -960,26 +1159,55 @@ export const api = {
       return get<AiWasteItemsResult>(taskQuery(
         `/stations/${encodeURIComponent(stationId)}/ai-waste/items${suffix}`, getCurrentTaskId()));
     },
+    analysisSets: (stationId: string, source?: AiWasteElementSource) =>
+      get<AiWasteAnalysisSetsResult>(taskQuery(
+        `/stations/${encodeURIComponent(stationId)}/ai-waste/analysis-sets${source ? `?source=${source}` : ''}`,
+        getCurrentTaskId())),
+    createAnalysisSet: (stationId: string, source: AiWasteElementSource, title?: string) =>
+      post<AiWasteAnalysisSet>(taskQuery(
+        `/stations/${encodeURIComponent(stationId)}/ai-waste/analysis-sets${source ? `?source=${source}` : ''}`,
+        getCurrentTaskId()), title ? { title } : {}),
+    analysisSetDetails: (stationId: string, setId: string) =>
+      get<AiWasteAnalysisSetDetails>(taskQuery(
+        `/stations/${encodeURIComponent(stationId)}/ai-waste/analysis-sets/${encodeURIComponent(setId)}`,
+        getCurrentTaskId())),
+    decideAnalysisSetItem: (
+      stationId: string,
+      setId: string,
+      payload: {
+        action: 'include' | 'exclude' | 'merge';
+        source_type: 'finding' | 'issue';
+        source_id: string;
+        canonical_item_id?: string;
+        note?: string;
+      },
+    ) => post<AiWasteAnalysisSetDetails>(taskQuery(
+      `/stations/${encodeURIComponent(stationId)}/ai-waste/analysis-sets/${encodeURIComponent(setId)}/items`,
+      getCurrentTaskId()), payload),
+    finalizeAnalysisSet: (stationId: string, setId: string) =>
+      post<AiWasteAnalysisSetDetails>(taskQuery(
+        `/stations/${encodeURIComponent(stationId)}/ai-waste/analysis-sets/${encodeURIComponent(setId)}/finalize`,
+        getCurrentTaskId()), {}),
     /** 人工录入·浪费点（数字服务端算） */
     createFinding: (stationId: string, payload: { waste_type: string; evidence: string; element_seqs?: number[] }) =>
-      post<AiWasteFinding>(`/stations/${encodeURIComponent(stationId)}/ai-waste/manual/findings`, payload),
+      post<AiWasteFinding>(taskQuery(`/stations/${encodeURIComponent(stationId)}/ai-waste/manual/findings`), payload),
     updateFinding: (id: string, payload: { waste_type?: string; evidence?: string; element_seqs?: number[] }) =>
-      patch<AiWasteFinding>(`/ai-waste/findings/${encodeURIComponent(id)}`, payload),
-    deleteFinding: (id: string) => del<{ finding_id: string; deleted: boolean }>(`/ai-waste/findings/${encodeURIComponent(id)}`),
+      patch<AiWasteFinding>(taskQuery(`/ai-waste/findings/${encodeURIComponent(id)}`), payload),
+    deleteFinding: (id: string) => del<{ finding_id: string; deleted: boolean }>(taskQuery(`/ai-waste/findings/${encodeURIComponent(id)}`)),
     /** 人工录入·改善措施 */
     createIssue: (stationId: string, payload: {
       waste_type: string; problem: string; ecrs: string; suggestion: string;
       element_seqs?: number[]; est_save_s?: number;
-    }) => post<AiWasteIssue>(`/stations/${encodeURIComponent(stationId)}/ai-waste/manual/issues`, payload),
+    }) => post<AiWasteIssue>(taskQuery(`/stations/${encodeURIComponent(stationId)}/ai-waste/manual/issues`), payload),
     updateIssue: (id: string, payload: {
       waste_type?: string; problem?: string; ecrs?: string; suggestion?: string;
       element_seqs?: number[]; est_save_s?: number;
-    }) => patch<AiWasteIssue>(`/ai-waste/issues/${encodeURIComponent(id)}`, payload),
-    deleteIssue: (id: string) => del<{ issue_id: string; deleted: boolean }>(`/ai-waste/issues/${encodeURIComponent(id)}`),
+    }) => patch<AiWasteIssue>(taskQuery(`/ai-waste/issues/${encodeURIComponent(id)}`), payload),
+    deleteIssue: (id: string) => del<{ issue_id: string; deleted: boolean }>(taskQuery(`/ai-waste/issues/${encodeURIComponent(id)}`)),
     /** 手动整理进知识库（幂等） */
     archiveKb: (stationId: string, payload?: { kinds?: string[]; include_ai_confirmed?: boolean; general?: boolean }) =>
       post<{ station_id: string; created: number; updated: number; skipped: number }>(
-        `/stations/${encodeURIComponent(stationId)}/ai-waste/kb/archive`, payload ?? {}),
+        taskQuery(`/stations/${encodeURIComponent(stationId)}/ai-waste/kb/archive`), payload ?? {}),
     /** 知识库查询（?station_id= 时含跨工位通用条目） */
     listKb: (opts?: { station_id?: string; waste_type?: string; kind?: string; status?: string; q?: string; limit?: number }) => {
       const qs = new URLSearchParams(
@@ -990,6 +1218,44 @@ export const api = {
     updateKb: (id: string, payload: { status?: 'active' | 'archived'; waste_type?: string; problem?: string; suggestion?: string; evidence?: string; ecrs?: string; general?: boolean }) =>
       patch<AiWasteKbItem>(`/ai-waste/kb/${encodeURIComponent(id)}`, payload),
     deleteKb: (id: string) => del<{ kb_id: string; deleted: boolean }>(`/ai-waste/kb/${encodeURIComponent(id)}`),
+  },
+
+  /* 改善闭环 Case（阶段 1）：三条生产者 → 统一 Case → 审核/实施/实际节省 */
+  cases: {
+    list: (stationId: string, q: { element_source?: string; status?: string; producer?: string; limit?: number } = {}) => {
+      const qs = new URLSearchParams(
+        Object.entries(q).filter(([, v]) => v !== undefined && v !== '').map(([k, v]) => [k, String(v)]),
+      ).toString();
+      return get<CaseListResult>(taskQuery(
+        `/stations/${encodeURIComponent(stationId)}/cases${qs ? `?${qs}` : ''}`, getCurrentTaskId()));
+    },
+    detail: (caseId: string) => get<ImprovementCaseVo>(`/improvement-cases/${encodeURIComponent(caseId)}`),
+    create: (stationId: string, payload: Record<string, unknown>) =>
+      post<ImprovementCaseVo>(taskQuery(`/stations/${encodeURIComponent(stationId)}/cases`, getCurrentTaskId()), payload),
+    fromRule: (stationId: string, source: 'manual' | 'ai_assisted') =>
+      post<{ created: number; skipped: number; items: ImprovementCaseVo[] }>(taskQuery(
+        `/stations/${encodeURIComponent(stationId)}/cases/from-rule?source=${encodeURIComponent(source)}`,
+        getCurrentTaskId())),
+    promote: (stationId: string, payload: { producer: 'ai_suggest' | 'ai_waste'; element_source: 'manual' | 'ai_assisted' }) =>
+      post<{ created: number; skipped: number; awaiting_confirmation?: number; items: ImprovementCaseVo[] }>(taskQuery(
+        `/stations/${encodeURIComponent(stationId)}/cases/promote`, getCurrentTaskId()), payload),
+    rescore: (stationId: string, source?: 'manual' | 'ai_assisted') =>
+      post<{ updated: number }>(taskQuery(
+        `/stations/${encodeURIComponent(stationId)}/cases/rescore${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+        getCurrentTaskId())),
+    update: (caseId: string, payload: Record<string, unknown>) =>
+      patch<ImprovementCaseVo>(`/improvement-cases/${encodeURIComponent(caseId)}`, payload),
+    review: (caseId: string, payload: {
+      decision: 'accepted' | 'rejected' | 'ignored'; reject_code?: string; reject_reason?: string; decision_reason?: string;
+    }) =>
+      post<ImprovementCaseVo>(`/improvement-cases/${encodeURIComponent(caseId)}/review`, payload),
+    actuals: (caseId: string, payload: {
+      owner?: string; due?: string; actual_measure?: string; actual_completed_at?: string; actual_save_s?: number;
+    }) => patch<ImprovementCaseVo>(`/improvement-cases/${encodeURIComponent(caseId)}/actuals`, payload),
+    verify: (caseId: string, payload: { after_ct?: number; note?: string }) =>
+      post<ImprovementCaseVo>(`/improvement-cases/${encodeURIComponent(caseId)}/verify`, payload),
+    rejectSummary: (stationId?: string) =>
+      get<CaseRejectSummary>(`/improvement-cases/reject-summary${stationId ? `?station_id=${encodeURIComponent(stationId)}` : ''}`),
   },
 
   /* 集团综合驾驶舱（v3.3；group:read，仅聚合指标） */
@@ -1015,21 +1281,20 @@ export const api = {
     const qs = new URLSearchParams();
     if (v1) qs.set('v1', String(v1));
     if (v2) qs.set('v2', String(v2));
-    if (taskId) qs.set('task_id', taskId);
+    const scopedTaskId = taskId === undefined ? getCurrentTaskId() : taskId;
+    if (scopedTaskId) qs.set('task_id', scopedTaskId);
     if (source) qs.set('source', source);
     const suffix = qs.toString() ? `?${qs}` : '';
     return get<CompareResult>(`/stations/${encodeURIComponent(id)}/compare${suffix}`);
   },
   /** v3.53 AI 差异解读：前后版本对比的自然语言解读 + 倒退预警（纯文案，待审态）。
    *  v3.67：与 compare 保持同一任务/来源线/版本，避免解读对象与展示对象不一致。 */
-  interpret: (id: string, v1?: number, v2?: number, taskId?: string | null, source?: 'manual' | 'ai_assisted') =>
-    post<{ interpretation: string; regressionWarnings: string[]; status: string; generated_by: string; model: string }>(
+  interpret: (id: string, v1?: number, v2?: number, taskId?: string | null, source?: 'manual' | 'ai_assisted') => {
+    const scopedTaskId = taskId === undefined ? getCurrentTaskId() : taskId;
+    return post<{ interpretation: string; regressionWarnings: string[]; status: string; generated_by: string; model: string }>(
       `/stations/${encodeURIComponent(id)}/compare/interpret`,
-      {
-        v1, v2,
-        ...(taskId ? { task_id: taskId } : {}),
-        ...(source ? { source } : {}),
-      }),
+      { v1, v2, ...(scopedTaskId ? { task_id: scopedTaskId } : {}), ...(source ? { source } : {}) });
+  },
   /** v3.53 视频场景切分：基于已上传视频文件名返回候选片段起止点（零 LLM） */
   sceneDetect: (name: string) =>
     post<{ scenes: { start_ms: number; end_ms: number; score: number }[]; durationS: number | null }>(
@@ -1045,6 +1310,10 @@ export const api = {
   rules: {
     snapshot: () => get<Record<string, RuleSnapshotEntry>>('/rules'),
     sets: () => get<RuleSetMeta[]>('/rules/sets'),
+    versionContent: (ruleSetId: string) =>
+      get<{ rule_set_id: string; code: string; version: string; content: Record<string, unknown> }>(
+        `/rules/sets/${encodeURIComponent(ruleSetId)}`,
+      ),
     /** 生效规则完整内容（GET /rules/:code；未知码 404） */
     content: (code: string) => get<RuleContent>(`/rules/${encodeURIComponent(code)}`),
     /** 发布新版本（内容 rv 字段即版本号；发布立即全站生效。
@@ -1052,6 +1321,10 @@ export const api = {
      *  实际发布版本以 version 返回（bumped=true 表示填写的版本号已发布过） */
     publish: (code: string, content: Record<string, unknown>, operator?: string) =>
       post<{ rule_set_id: string; code: string; version?: string; bumped?: boolean }>(`/rules/${encodeURIComponent(code)}/publish`, { content, operator }),
+    rollback: (ruleSetId: string, operator?: string) =>
+      post<{ rule_set_id: string; code: string; version: string; bumped: boolean }>(
+        `/rules/sets/${encodeURIComponent(ruleSetId)}/rollback`, { operator },
+      ),
   },
 
   /* 注册 / 找回密码（公开端点） */
@@ -1515,14 +1788,13 @@ export interface AiGenerateResult {
   suggestions: AiSuggestion[];
 }
 
-/** 采纳响应（写 t_improvement source='ai'） */
+/** AI 建议转入改善闭环后的 Case 响应；执行任务待 Case 审核通过后创建 */
 export interface AiAdoptResult {
-  imp_id: string;
+  case_id: string;
   suggestion_id: string;
   station_id: string;
-  /** params 未配置时为 null（永无假金额）；note 带解释文案 */
-  annual_yuan: number | null;
-  note: string | null;
+  status: string;
+  idempotent: boolean;
 }
 
 /** 自定义浪费/措施类型（t_ai_custom_dict） */
@@ -1562,25 +1834,62 @@ export function parseValidationTrace(t: AiSuggestion['validation_trace']): unkno
 export interface SubmitPayload {
   /** Phase 3 / D1：可选任务上下文；不传由服务端自动继承 / legacy 回落 */
   task_id?: string;
-  bol_version?: number; cycle_count: number; cv: number; video_id?: string;
+  bol_version?: number; cycle_count: number; cv: number; video_id?: string | null;
+  sample_override_reason?: string;
+  cycles?: {
+    cycle_id: string; cycle_no: number; start_ms: number; end_ms: number;
+    status: 'normal' | 'abnormal' | 'incomplete' | 'variant';
+    include_in_stats: boolean; reason?: string; cycle_template_id?: string;
+    template_name?: string; template_kind?: 'normal' | 'variant';
+  }[];
   elements: {
     seq: number; start_ms: number; dur_s: number; hand: string; type: string; desc: string;
     va_class: string; outlier_flag: number; outlier_reason: string; rating: number; allowance: number;
     /** v3.33 来源溯源：'ai_assisted' = AI 候选接受而来；缺省视为 manual */
     source?: 'manual' | 'ai_assisted';
+    cycle_id?: string;
+    template_element_id?: string;
   }[];
 }
 
 /* ───────────────── P3-9 浪费识别+改善问题清单（AI 自动分解线专用） ───────────────── */
 
-export type AiWasteBatchStatus = 'running' | 'done' | 'done_empty' | 'failed';
-export type AiWasteIssueStatus = '待处理' | '已确认' | '已忽略';
+export type AiWasteBatchStatus = 'running' | 'done' | 'done_empty' | 'done_review' | 'failed';
+export type AiWasteIssueStatus = '待处理' | '已复核' | '已确认' | '已忽略';
 export type AiWasteTier = 'P1' | 'P2' | 'P3';
 /** 要素来源线（v3.45 手工分解线）：manual=手工分解写入 / ai_assisted=AI 自动分解写入 */
 export type AiWasteElementSource = 'manual' | 'ai_assisted';
 
 /** v3.51 条目来源：ai=AI 识别产出 / manual=人工录入 */
 export type AiWasteOrigin = 'ai' | 'manual';
+
+export interface AiWasteConfidence {
+  level: 'high' | 'medium' | 'low';
+  label: '高置信' | '中置信' | '低置信';
+  reasons: string[];
+  calibration_status: 'not_calibrated' | 'insufficient_samples' | 'calibrating';
+  calibration_sample_count: number;
+  accepted_count: number;
+  rejected_count: number;
+  calibration_hint: string;
+}
+
+export interface AiWasteCalibrationSummary {
+  minimum_samples: number;
+  by_waste_type: Record<string, {
+    sample_count: number;
+    accepted_count: number;
+    rejected_count: number;
+    status: 'insufficient_samples' | 'calibrating';
+  }>;
+  note: string;
+}
+
+export interface AiWasteCycleConfidenceContext {
+  sample_count: number | null;
+  required_count: number | null;
+  cv: number | null;
+}
 
 /** 浪费点（W1-W3 校验后落库；involved_s/pct_of_ct/severity 全服务端算——铁律②） */
 export interface AiWasteFinding {
@@ -1602,6 +1911,7 @@ export interface AiWasteFinding {
   updated_at?: string | null;
   /** v3.57：路由——finding=确定性命中计收益 / pool=待标定观察项仍进清单、est 不计值 */
   route?: AiWasteRoute;
+  confidence?: AiWasteConfidence;
 }
 
 /** v3.57 浪费点路由（两轴规则落地）：finding 确定性 / pool 待标定观察 */
@@ -1619,6 +1929,8 @@ export interface AiWasteIssue {
   problem: string;
   ecrs: 'E' | 'C' | 'R' | 'S';
   suggestion: string;
+  /** 阶段 1：LLM 5W2H（what/why/where/when/who/how/how_much） */
+  five_w?: CaseFiveW | null;
   est_save_s: number;
   priority: number;
   tier: AiWasteTier;
@@ -1632,6 +1944,7 @@ export interface AiWasteIssue {
   origin?: AiWasteOrigin;
   created_by?: string | null;
   updated_at?: string | null;
+  confidence?: AiWasteConfidence;
 }
 
 /** v3.51 合并清单查询响应（AI 批次条目 + 人工条目；AI 关停亦可查） */
@@ -1644,6 +1957,8 @@ export interface AiWasteItemsResult {
   batch_ids: string[];
   /** 动态浪费白名单（人工录入下拉用） */
   waste_types: string[];
+  cycle_confidence_context?: AiWasteCycleConfidenceContext;
+  calibration_summary?: AiWasteCalibrationSummary;
   summary: AiWasteSummary;
   findings: AiWasteFinding[];
   issues: AiWasteIssue[];
@@ -1695,6 +2010,8 @@ export interface AiWasteLatestResult extends AiWasteBatchVo {
   station_id: string;
   version: number;
   batch: null | true;
+  /** 本次生成唯一送入模型的循环（生成响应有；历史 latest 可缺省）。 */
+  analysis_cycle?: { cycle_no: number; available_cycles: number } | null;
   /** 要素来源线（v3.45：latest/batches 按 source 隔离，两线清单不混淆） */
   element_source: AiWasteElementSource;
   /** 当前版本该来源子集 CT（服务端现场复算的只读值；无批时缺省） */
@@ -1707,8 +2024,63 @@ export interface AiWasteLatestResult extends AiWasteBatchVo {
   source_availability?: { manual: number; ai_assisted: number };
   /** 识别结果摘要（P1-3：数字全部服务端口径汇总，前端零计算） */
   summary?: AiWasteSummary;
+  cycle_confidence_context?: AiWasteCycleConfidenceContext;
+  calibration_summary?: AiWasteCalibrationSummary;
   findings: AiWasteFinding[];
   issues: AiWasteIssue[];
+  analysis_set_id?: string;
+}
+
+export interface AiWasteAnalysisSet {
+  set_id: string;
+  tenant_id: string;
+  task_id: string | null;
+  station_id: string;
+  version: number;
+  element_source: AiWasteElementSource;
+  title: string;
+  status: 'open' | 'finalized';
+  created_by: string;
+  finalized_by: string | null;
+  finalized_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AiWasteAnalysisSetsResult {
+  current_version: number;
+  sets: AiWasteAnalysisSet[];
+}
+
+export interface AiWasteAnalysisCandidate {
+  source_type: 'finding' | 'issue';
+  source_id: string;
+  batch_id: string;
+  batch_created_at: string | null;
+  model: string | null;
+  prompt_version: string | null;
+  data: AiWasteFinding | AiWasteIssue;
+  decision: 'pending' | 'included' | 'excluded' | 'merged';
+  analysis_item_id: string | null;
+  canonical_item_id: string | null;
+  decision_note: string | null;
+}
+
+export interface AiWasteAnalysisFinalItem {
+  item_id: string;
+  source_type: 'finding' | 'issue';
+  source_id: string;
+  batch_id: string;
+  data: AiWasteFinding | AiWasteIssue | null;
+  source_count: number;
+  merged_sources: Array<{ source_type: 'finding' | 'issue'; source_id: string; batch_id: string }>;
+}
+
+export interface AiWasteAnalysisSetDetails {
+  set: AiWasteAnalysisSet;
+  batches: Array<Pick<AiWasteBatchVo, 'batch_id' | 'version' | 'status' | 'element_source' | 'model' | 'prompt_version' | 'created_at' | 'completed_at'>>;
+  candidates: AiWasteAnalysisCandidate[];
+  final_items: AiWasteAnalysisFinalItem[];
 }
 
 /** 识别结果摘要（P1-3：by_type 分布 + 预计总节省 + 占 CT 比，服务端算） */

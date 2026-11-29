@@ -1,0 +1,37 @@
+{
+  "rv": "WVR1.2",
+  "thresholds": {
+    "findingEvidenceMinChars": 6,
+    "anchorMinChars": 6,
+    "issueTextMinChars": 8,
+    "findingsPerTypeMax": 10,
+    "findingsTotalMax": 30,
+    "issuesPerElementMax": 2,
+    "issuesTotalMax": 24,
+    "issueElementsPerProblemRecommendedMax": 3
+  },
+  "issueGranularity": {
+    "splitDimensions": ["物料对象", "起止位置", "方向/角度", "工序阶段", "作业条件", "改善措施"]
+  },
+  "va": {
+    "allowedEcrs": ["S"],
+    "actionTerms": {
+      "E": ["取消", "删除", "免除", "省略", "免掉"],
+      "C": ["合并", "整合", "一次多件", "兼并"],
+      "R": ["重排", "调序", "移位", "并行", "调整顺序", "重新安排"]
+    },
+    "negationTerms": ["不", "未", "无", "非", "禁止", "不得", "避免", "无需", "不能", "不可", "切勿", "拒绝", "不允许", "不要"],
+    "negationWindowChars": 12
+  },
+  "dispositions": {
+    "W1.4": "reject",
+    "W1.5": "review",
+    "W1.6": "review",
+    "W2.1": "review",
+    "W2.2": "review",
+    "W3.1": "review",
+    "W3.2": "review",
+    "W3.4": "review",
+    "W3.5": "review"
+  }
+}

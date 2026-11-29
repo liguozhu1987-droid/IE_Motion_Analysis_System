@@ -13,7 +13,7 @@ class CreateStationDto {
   line_id!: string;
   @IsString() @MaxLength(64) name!: string;
   @IsOptional() @IsNumber() @Min(0) @Max(600) tt?: number;
-  /** Phase 3 / D1：可选任务上下文；不传则自动继承唯一生效任务 / legacy 回落 */
+  /** 任务上下文必须由用户明确选择；仅创建工位主数据时可不传 */
   @IsOptional() @IsString() @MaxLength(32) task_id?: string;
 }
 
@@ -28,7 +28,7 @@ class CreateStationFromCmcDto {
   @IsOptional() @IsString() @MaxLength(32) program_number?: string;
   @IsString() @MaxLength(64) name!: string;
   @IsOptional() @IsNumber() @Min(0) @Max(600) tt?: number;
-  /** Phase 3 / D1：同上，CMC 向导也不新增前端必填步骤 */
+  /** 仅用户明确选择纳入当前任务时传入 */
   @IsOptional() @IsString() @MaxLength(32) task_id?: string;
 }
 
@@ -108,13 +108,14 @@ export class StationsController {
   @Post()
   @RequirePermission('station:write')
   async create(@Body() dto: CreateStationDto, @Req() req: AuthedRequest) {
+    if (dto.task_id) await this.scope.assertCanAddStation(req.user!, dto.task_id, dto.line_id);
     const station = await this.stations.create({
       ...dto, operator: req.user!.username, tenantId: req.user!.tenantId,
       ownerUserId: req.user!.userId,
     });
     // A-103-6：新建工位自动关联当前任务（写 t_task_station，锁 bol_version）；前端零必填步骤
     const link = await this.scope.linkNewStation(
-      { tenantId: req.user!.tenantId } as AuthUser,
+      req.user!,
       { station_id: station.station_id, line_id: station.line_id, name: station.name,
         version: Number(station.version) || 1, ct: station.ct ?? null, tt: station.tt ?? null },
       dto.task_id,
@@ -130,6 +131,7 @@ export class StationsController {
   @Post('from-cmc')
   @RequirePermission('station:write')
   async createFromCmc(@Body() dto: CreateStationFromCmcDto, @Req() req: AuthedRequest) {
+    if (dto.task_id) await this.scope.assertCanAddStation(req.user!, dto.task_id);
     const station = await this.stations.createFromCmc({
       cmc_line_id: dto.cmc_line_id,
       station_id: dto.station_id?.trim() || undefined,
@@ -142,7 +144,7 @@ export class StationsController {
     });
     // A-103-6：CMC 向导路径同样自动关联，口径与 /stations 一致
     const link = await this.scope.linkNewStation(
-      { tenantId: req.user!.tenantId } as AuthUser,
+      req.user!,
       { station_id: station.station_id, line_id: station.line_id, name: station.name,
         version: Number(station.version) || 1, ct: station.ct ?? null, tt: station.tt ?? null },
       dto.task_id,
@@ -159,19 +161,19 @@ export class StationsController {
 
   @Post(':id/retest')
   @RequirePermission('station:retest')
-  async startRetest(@Param('id') id: string, @Req() req: AuthedRequest) {
+  async startRetest(@Param('id') id: string, @Req() req: AuthedRequest, @Query('task_id') taskId?: string) {
     // v3.47 P0-B6：开复测会产生新版本并改写工位指针，属写操作，须过资源级校验
     await this.stations.assertWritable(id, req.user!.userId, req.user!.roles);
-    return this.stations.startRetest(id, req.user!.username);
+    return this.stations.startRetest(id, req.user!.username, taskId);
   }
 
   /** 作废复测：删当前版本草稿 + 版本指针回退（旧版天然只读不受影响） */
   @Delete(':id/retest')
   @RequirePermission('station:retest')
-  async cancelRetest(@Param('id') id: string, @Req() req: AuthedRequest) {
+  async cancelRetest(@Param('id') id: string, @Req() req: AuthedRequest, @Query('task_id') taskId?: string) {
     // v3.47 P0-B6：作废复测会物理删除当前版本全部要素，是全系统破坏性最强的操作之一
     await this.stations.assertWritable(id, req.user!.userId, req.user!.roles);
-    return this.stations.cancelRetest(id, req.user!.username);
+    return this.stations.cancelRetest(id, req.user!.username, taskId);
   }
 
   /** 版本清单（工作台"已封存版本"；版本自 t_element.bol_version 聚合推导）。

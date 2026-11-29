@@ -1,12 +1,7 @@
 /**
- * Phase 3 / D1 · 前端「当前分解任务」上下文。
- *
- * 设计约束（§3.7 硬约束）：**不新增任何前端必填步骤**。
- * 当前任务只在用户于批量导出弹窗里显式选择/新建任务时记录；
- * 未选择时一律不传 task_id，由服务端 resolveTaskId 自动继承或回落 legacy。
- * 因此本模块不是权限来源，只是「把用户已表达的意图带到其它链路」的载体。
+ * 任务路由提供唯一的当前任务上下文；localStorage 只记最近访问任务用于导航。
  */
-const STORAGE_KEY = 'ie.currentTaskId';
+const STORAGE_KEY = 'ie.recentTaskId';
 
 export interface TaskScopeEcho {
   task_id: string | null;
@@ -15,25 +10,41 @@ export interface TaskScopeEcho {
   fallback: boolean;
 }
 
-let currentTaskId = '';
+let routeTaskId = '';
+let recentTaskId = '';
 let lastScope: TaskScopeEcho | null = null;
 
 try {
-  currentTaskId = localStorage.getItem(STORAGE_KEY) ?? '';
+  recentTaskId = localStorage.getItem(STORAGE_KEY)
+    ?? localStorage.getItem('ie.currentTaskId')
+    ?? '';
 } catch { /* 隐私模式 / SSR：仅内存态，不影响功能 */ }
 
 export function getCurrentTaskId(): string {
-  return currentTaskId;
+  return routeTaskId;
+}
+
+export function taskRouteHref(path: string, taskId: string | null | undefined = routeTaskId): string {
+  if (!taskId) return path;
+  return `${path}${path.includes('?') ? '&' : '?'}task_id=${encodeURIComponent(taskId)}`;
 }
 
 export function setCurrentTaskId(taskId: string | null): void {
-  currentTaskId = taskId ?? '';
+  recentTaskId = taskId ?? '';
   try {
-    if (currentTaskId) localStorage.setItem(STORAGE_KEY, currentTaskId);
+    if (recentTaskId) localStorage.setItem(STORAGE_KEY, recentTaskId);
     else localStorage.removeItem(STORAGE_KEY);
   } catch { /* 同上 */ }
+}
+
+export function getRecentTaskId(): string {
+  return recentTaskId;
+}
+
+export function setRouteTaskId(taskId: string | null): void {
+  routeTaskId = taskId ?? '';
   try {
-    window.dispatchEvent(new CustomEvent('ie:task-change', { detail: currentTaskId }));
+    window.dispatchEvent(new CustomEvent('ie:task-change', { detail: routeTaskId }));
   } catch { /* 非浏览器环境 */ }
 }
 

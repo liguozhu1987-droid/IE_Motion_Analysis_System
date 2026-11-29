@@ -2,11 +2,16 @@ import { useEffect, useState } from 'react';
 import { api, type DashboardSummary, type LineAnalysis, type LineSummaryRow, type Station } from '../api';
 import { useAuth } from '../auth';
 import { VA_CLASS_LABEL } from '../constants';
+import { getCurrentTaskId, taskRouteHref } from '../taskContext';
+
+type WorkflowStage = 'analysis' | 'waste' | 'suggestions' | 'cases' | 'compare';
 
 interface Props {
   mode: 'line' | 'station' | 'group';
   lineId: string;
   station: Station | null;
+  /** 当前页面处于改善工作流的哪一步（右侧面板高亮） */
+  activeStage?: WorkflowStage;
   /** L1 集团看板的当前聚合结果（group 模式数据源，由外壳统一下发） */
   dash?: DashboardSummary | null;
   /** group 模式：点击关注清单产线行进产线总览 */
@@ -29,7 +34,15 @@ interface StationTodo { pending: number; done: number; verified: number; }
  *  · 管理层：+ 最近更新（谁在什么时候动过）+ 集团视图入口
  * group 模式：集团关注清单（平衡率最差 Top5 + 临期任务）。
  */
-export default function ContextPanel({ mode, lineId, station, dash, onOpenLine, onOpenStation, lineRow, company, region }: Props) {
+const WORKFLOW: { key: WorkflowStage; route: string; n: string; label: string; desc: string }[] = [
+  { key: 'analysis', route: 'analysis', n: '1', label: '分析结果', desc: '事实基线：CT / VA / 规则浪费' },
+  { key: 'waste', route: 'ai-waste', n: '2', label: '浪费识别', desc: '深挖浪费点与问题清单' },
+  { key: 'suggestions', route: 'ai-suggestions', n: '3', label: 'AI 建议', desc: 'LLM 待审改善措施' },
+  { key: 'cases', route: 'cases', n: '4', label: '改善闭环', desc: '5W1H / 审核 / 实施 / 实际节省' },
+  { key: 'compare', route: 'compare', n: '5', label: '改善对比', desc: '同来源线前后验证与收益' },
+];
+
+export default function ContextPanel({ mode, lineId, station, activeStage, dash, onOpenLine, onOpenStation, lineRow, company, region }: Props) {
   const { can } = useAuth();
   const [la, setLa] = useState<LineAnalysis | null>(null);
   const [todo, setTodo] = useState<StationTodo | null>(null);
@@ -38,9 +51,7 @@ export default function ContextPanel({ mode, lineId, station, dash, onOpenLine, 
   const isManager = can('group:read');
   const canPlan = can('suggestion:generate');
   const canDecompose = can('element:read');
-  const canAnalyze = can('analysis:read');
-  const canCompare = can('compare:read');
-
+  
   useEffect(() => {
     let alive = true;
     setLa(null); setTodo(null); setError(false);
@@ -151,6 +162,21 @@ export default function ContextPanel({ mode, lineId, station, dash, onOpenLine, 
             <a href="#/stations" title="回到产线总览">{lineRow?.line_name ?? lineId}</a>
           </div>
 
+          {/* 改善工作流：按先后顺序展示 5 个阶段，当前页高亮 */}
+          <div className="panel-sec">
+            <div className="panel-sec-t">改善工作流</div>
+            <div className="wf-list">
+              {WORKFLOW.map((s) => (
+                <a key={s.key} href={`#/${s.route}/${station.station_id}`}
+                  className={`wf-item${activeStage === s.key ? ' on' : ''}`}
+                  title={`${s.label}：${s.desc}`}>
+                  <span className="wf-n">{s.n}</span>
+                  <span className="wf-t">{s.label}<span className="wf-d">{s.desc}</span></span>
+                </a>
+              ))}
+            </div>
+          </div>
+
           <div className="panel-kpis">
             <div className="pk"><div className={`v${ct != null && tt != null && ct > tt ? ' bad' : ''}`}>{ct ?? '—'}</div><div className="l">CT (s)</div></div>
             <div className="pk"><div className="v">{tt ?? '—'}</div><div className="l">TT (s)</div></div>
@@ -171,14 +197,19 @@ export default function ContextPanel({ mode, lineId, station, dash, onOpenLine, 
             </div>
           )}
 
-          <div className="panel-sec">
-            <div className="panel-sec-t">前往</div>
-            <div className="panel-actions">
-              {canDecompose && <a className="btn sm" href={`#/workbench/${station.station_id}`}>分解工作台</a>}
-              {canAnalyze && <a className="btn sm" href={`#/analysis/${station.station_id}`}>分析结果</a>}
-              {canCompare && <a className="btn sm" href={`#/compare/${station.station_id}`}>改善对比</a>}
+          {canDecompose && (
+            <div className="panel-sec">
+              <div className="panel-sec-t">返回准备</div>
+              <div className="panel-actions">
+                <a className="btn sm" href={getCurrentTaskId()
+                  ? taskRouteHref(`#/workbench/${encodeURIComponent(station.station_id)}`)
+                  : '#/tasks'}>分解工作台</a>
+                <a className="btn sm" href={getCurrentTaskId()
+                  ? taskRouteHref(`#/ai-segment/${encodeURIComponent(station.station_id)}`)
+                  : '#/tasks'}>AI 自动分解</a>
+              </div>
             </div>
-          </div>
+          )}
 
           {isManager && station.updated_by && (
             <div className="panel-sec">

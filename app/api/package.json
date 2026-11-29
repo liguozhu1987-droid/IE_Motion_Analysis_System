@@ -41,7 +41,11 @@
     "test:ai-usage:isolated": "node test/ai-usage-isolated.cjs --browser",
     "test:gate": "node ../../scripts/gates/run-gates.cjs",
     "test:gate:full": "node ../../scripts/gates/run-gates.cjs --profile full",
-    "test:eval": "node ../../scripts/gates/run-eval-gate.cjs"
+    "test:eval": "node ../../scripts/gates/run-eval-gate.cjs",
+    "test:improvement-scoring": "npm run build && node test/improvement-scoring.cjs",
+    "test:ai-waste-analysis": "npm run build && node test/ai-waste-analysis.cjs && node test/ai-waste-analysis-set.cjs",
+    "test:improvement-eval": "npm run build && node test/improvement-eval.cjs",
+    "test:cycle-metrics": "npm run build && node test/cycle-metrics.cjs"
   },
   "dependencies": {
     "@nestjs/common": "^10.4.15",

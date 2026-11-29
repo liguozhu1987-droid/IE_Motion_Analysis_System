@@ -140,9 +140,9 @@
 | ID | 事项 | 状态 | 验收判据 | 前置 / 风险 |
 |---|---|---|---|---|
 | **AIS-P0-1** | 人工独立标注 ≥20 段真值 → `npm run test:eval` 首次基线 | 🚧 工具就绪（2026-11-20），待人工标注 | 产出 `ground-truth.json` 非空 + 可对比上一版的查全/查准/边界误差；**SKIPPED(78) 不得冒充 PASS** | 唯一解禁卡点；真值不得参考候选反向生成。标注器 `app/web/tools/label-ai-segment.html`（不加载候选）+ 自检 `app/web/test-labeler.cjs` 21/0 |
-| **AIS-P0-2** | 落库保留候选 `start_ms` + 真实 `video_id` | ⛔ 待决策 | 写入后要素可回指源帧；审计链可追溯 | **改前须定重叠处理策略**（触发 `validation.ts:116-131` V2，不得放宽校验）；R19 |
-| **AIS-P0-3** | motion 分类阈值配置化（读规则集） | 🔲 未开始 | 阈值来自 `motion_standard` 发布版；改 JSON 后必须 `POST /rules/motion_standard/publish` 才生效 | 单一来源纪律；失败回退文件兜底须可观测 |
-| **AIS-P0-4** | 机位漂移 / 光照突变护栏 | 🔲 未开始 | 异常段显式提示「疑似机位变动，建议重拍/重标」，不继续输出误导候选 | R08；补三类素材对照（换工位/光照/漂移） |
+| **AIS-P0-2** | 落库保留候选 `start_ms` + 真实 `video_id` | ✅ 完成（代码侧，2026-11-28；未部署） | 写入后要素可回指源帧；审计链可追溯；同手重叠整批拦截并保留草稿 | 本地零上传写 `video_id=NULL`，服务器视频用真实资产 ID；不放宽 V2。隔离 task-lifecycle 2/2、Web 定向测试 8/0；部署已授权但按用户决定暂停，等待发布范围审查 |
+| **AIS-P0-3** | motion 分类阈值配置化（读规则集） | ✅ 完成（代码侧，2026-11-28；未部署） | 用户确认采用完整配置流程：7 项阈值纳入 `motion_standard` 配置页并随发布生效；分析时使用规则阈值并显示发布版/内置默认来源，配置缺失或读取失败显式回退 | 单一来源纪律；仅代码与隔离测试，未发布规则或执行生产数据库操作；阈值回归测试 12/0，Web typecheck/build/CSS 检查通过，本地模拟浏览器验证编辑/校验/取消流程 |
+| **AIS-P0-4** | 机位漂移 / 光照突变护栏 | 🚧 进行中（临时护栏已实现，实拍验证待补） | 异常段显式提示「疑似机位变动，建议重拍/重标」，不继续输出误导候选 | 用户确认仅覆盖 motion 模式并允许先做临时实现；合成帧测试 7/0。换工位/光照/漂移真实素材暂无，阈值未经现场校准，不可据此发布 |
 
 ### P1 — 体验与工程效率
 
@@ -170,4 +170,30 @@
 3. conf：仅 hand 用 `median(confs)`；默认 motion 是 0.9 起规则扣分。
 4. `AiBatchConfirm` 未接入、AI 页未走分片上传、`confAdj` 为死字段。
 5. 候选层有 `start_ms/end_ms`，但落库被 cursor 重排丢弃（R13）。
+
+## 八、统一身份认证与 Keycloak 服务器接入准备
+
+> 状态基准：2026-11-29。应用侧已有 OIDC 实现；仓库 `app/api/.env` 中 OIDC 关闭。目标服务器运行时开关及 Keycloak client/组是否已配置，本轮无法现场核验。参考外部《ie-platform 接入 Keycloak 配置指南》，执行前先对齐本节差异与授权边界。
+
+| 项目 | 实际状态 / 待确认 |
+|---|---|
+| 应用能力 | 授权码 + PKCE S256、Discovery/JWKS RS256 验签、准入组校验、OIDC 成功后签发本地 JWT 已实现；仓库 `app/api/.env` 中 `AUTH_OIDC_ENABLED=false`，目标服务器运行时值未核验。 |
+| 页面入口 / OIDC 回调 | 当前目标统一为页面 `https://iame.ap.inalfa.local:8092` 与回调 `https://iame.ap.inalfa.local:8092/api/auth/oidc/callback`；该目标尚未在服务器验证，不代表已切换。8092 尚未检查占用或配置 IIS/ARR；确认可用后，Keycloak redirect URI 与 `AUTH_OIDC_REDIRECT_URI` 必须逐字一致。详细步骤见 [`docs/identity/KEYCLOAK-SERVER-SETUP.md`](../../../docs/identity/KEYCLOAK-SERVER-SETUP.md)。 |
+| issuer / API 监听 | 指南给定 issuer `https://sso.ap.inalfa.local/realms/inalfa`。API 默认监听 `127.0.0.1:3001`；外部 8092 应由 IIS/ARR 转发到实际 API 监听端口，指南中的内部 18092 仅为建议值。项目显式关闭 Express `trust proxy`，不要为 OIDC 擅自开启；生产使用固定回调地址。 |
+| client / group 命名 | 配置指南保持现有 D8 默认 `ie-platform` / `app-ie`；参考指南的 `iep-prod` / `app-iep` 仅为备选，若切换须由平台/用户确认并同步调整 client 与准入组。 |
+| 身份映射 | 代码先用 ID Token 的 `preferred_username` 查只读 `CN_AME_SSO_User.login_name`，再按中央 employee_no / `system_code=ie` 映射本地用户；需与身份平台确认 claim 与目录字段的对应关系。`CN_AME_SSO_User`、`CN_AME_SSO_UserMap` 仍严格只读。 |
+| 自动建档与权限 | 当前 `AUTH_OIDC_AUTO_PROVISION` 默认开启；中央目录有、本地无时会写入 `t_user`、`t_user_role` 并赋 `viewer`。是否自动建档、首批准入成员及默认权限需确认；运行期写入必须限于白名单且另行取得所需授权。 |
+| 实例数 / 登录模式 | OIDC state 与一次性 OTK 目前存于进程内存，仅支持单 API 实例；多实例需先设计共享状态存储。建议试点阶段保留本地登录双轨（`AUTH_LOCAL_LOGIN_ENABLED=true`），关闭本地登录需另行确认。 |
+| 尚未执行 / 待现场核验 | 本轮未访问或修改 Keycloak，未读取/配置 client secret，未改生产服务器环境，未启用 OIDC，未操作数据库；现有 Keycloak group/client/mapper 是否已创建须由平台侧回读确认。 |
+
+### 配置文档已就绪；服务器实施仍待确认与授权
+
+已创建 [`docs/identity/KEYCLOAK-SERVER-SETUP.md`](../../../docs/identity/KEYCLOAK-SERVER-SETUP.md)，包括 Keycloak/IIS/ARR 设置步骤和 `.env` 相关配置清单。以下步骤仍是待执行项，不代表生产环境已配置：
+
+1. 确认 client/group 命名、`preferred_username` 对照关系、准入成员、自动建档策略及是否保持本地登录。
+2. 在目标服务器确认外部端口 8092 空闲后配置 HTTPS IIS 绑定与 ARR 转发；若端口被占用，重新确认候选端口再修改登记值。页面入口与 OIDC 回调共用该 HTTPS 端口。
+3. 在 Keycloak `inalfa` realm 建立顶层准入组与 confidential client；仅启用 Standard Flow，关闭 Implicit / Direct Access Grants / Frontchannel Logout，启用 PKCE S256；groups mapper 写入 ID Token，`full.path=false`。
+4. 按已确认值配置部署环境：`AUTH_OIDC_ISSUER=https://sso.ap.inalfa.local/realms/inalfa`、client ID/secret、`AUTH_OIDC_REDIRECT_URI=https://iame.ap.inalfa.local:8092/api/auth/oidc/callback`、准入组、`AUTH_OIDC_SYSTEM_CODE=ie`；secret 由受 ACL 保护的运行环境注入，禁止写入仓库、日志或聊天。
+5. 先完成 Keycloak discovery、回调匹配、组内/组外用户、身份映射、权限和退出验证；启用生产 OIDC 前须取得单独书面授权。保持 HTTPS 证书链正常验证，不使用关闭 TLS 证书校验的测试代码。
+6. 不执行数据库迁移；如选择自动建档，明确其仅写 `CN_AME` 白名单内的 `t_user`、`t_user_role`，并按项目授权流程处理。
 

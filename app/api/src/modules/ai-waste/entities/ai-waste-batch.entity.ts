@@ -3,7 +3,7 @@ import { Station } from '../../../entities/station.entity';
 
 /**
  * P3-9 浪费识别批次（AI 自动分解线专用；与 ai-suggest 批次完全独立的表与状态机）。
- * status：running|done|done_empty|failed。
+ * status：running|done|done_empty|done_review|failed。
  * element_source 固定 'ai_assisted'——本模块只识别 AI 自动分解写入的要素（边界铁律：
  * 手工分解工位走分解工作台 AI 建议，不进本模块）。
  */

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>IE Motion Analysis · 改善闭环架构 v2</title>
+  <title>IE Motion Analysis · 改善闭环架构 v3</title>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js" integrity="sha384-ZZ1pncU3bQe8y31yfZdMFdSpttDoPmOZg2wguVK9almUodir1PghgT0eY7Mrty8H" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js" integrity="sha384-en/ztfPSRkGfME4KIm05joYXynqzUgbsG5nMrj/xEFAHXkeZfO3yMK8QQ+mP7p1/" crossorigin="anonymous"></script>
@@ -110,7 +110,7 @@
     <div class="header">
       <div class="header-row">
         <div class="pulse-dot"></div>
-        <h1>IE Motion Analysis · 改善闭环架构 v2</h1>
+        <h1>IE Motion Analysis · 改善闭环架构 v3</h1>
         <div class="toolbar">
           <div class="toolbar-actions">
             <button onclick="copyAsImage(this)">📋 Copy</button>
@@ -120,7 +120,7 @@
           <button class="toolbar-toggle" onclick="this.parentElement.classList.toggle('expanded')" title="Export options" aria-label="Export options">⋯</button>
         </div>
       </div>
-      <p class="subtitle">双来源线 · 要素快照 · VA → 浪费 → 5W1H → ECRS/动作经济 → Case → 审核 → 实施 → 实际节省 · 2026-11-23</p>
+      <p class="subtitle">双来源线 · 确定性内核（VA 三级判定 + 规则浪费）· 5W1H → ECRS/动作经济 → Case → 审核 → 实施 → 实际节省 · 实测校准 factor/basis · 2026-11-23</p>
     </div>
 
     <div class="diagram-container">
@@ -144,7 +144,7 @@
 
         <!-- Status strip -->
         <text x="18" y="26" fill="#34d399" font-size="9" font-weight="600">S0 已落地：来源线隔离 · 分析/对比带 source · R1–R8 拒绝原因</text>
-        <text x="640" y="26" fill="#fbbf24" font-size="9" font-weight="600">S1 待落地：5W1H · 动作经济 · ImprovementCase · actual_save_s · 反馈汇总</text>
+        <text x="640" y="26" fill="#fbbf24" font-size="9" font-weight="600">S1 进行中：Case 表/生产者/闭环页已落；LLM 5W1H、动作经济规则集、eval 待补</text>
 
         <!-- ================= arrows first ================= -->
         <!-- top pipeline -->
@@ -204,9 +204,9 @@
         <rect x="365" y="70" width="150" height="100" rx="6" fill="#0f172a"/>
         <rect x="365" y="70" width="150" height="100" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
         <text x="440" y="92" fill="white" font-size="11" font-weight="600" text-anchor="middle">Analysis Kernel</text>
-        <text x="440" y="111" fill="#94a3b8" font-size="8" text-anchor="middle">VA / RNVA / NVA</text>
-        <text x="440" y="126" fill="#94a3b8" font-size="8" text-anchor="middle">规则浪费 + CT</text>
-        <text x="440" y="148" fill="#34d399" font-size="7" text-anchor="middle">纯函数 · 唯一计算内核</text>
+        <text x="440" y="111" fill="#94a3b8" font-size="8" text-anchor="middle">VA 三级判定 · 改判留痕</text>
+        <text x="440" y="126" fill="#94a3b8" font-size="8" text-anchor="middle">规则浪费 · trigger + basis</text>
+        <text x="440" y="148" fill="#34d399" font-size="7" text-anchor="middle">纯函数 · 唯一确定性事实源</text>
         <rect x="487" y="76" width="22" height="14" rx="7" fill="rgba(6,78,59,0.85)" stroke="#34d399" stroke-width="0.8"/>
         <text x="498" y="86" fill="#a7f3d0" font-size="7" text-anchor="middle">S0</text>
 
@@ -280,6 +280,10 @@
         <text x="423" y="266" fill="#fde68a" font-size="7" text-anchor="middle">S1</text>
 
         <!-- K verify -->
+        <!-- calibration feedback: actual ΔCT / actual_save_s --> factor/basis/阈值 -->
+        <path d="M 120 250 L 120 40 L 440 40 L 440 74" fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrow-amber)"/>
+        <text x="280" y="36" fill="#fbbf24" font-size="7">实测 ΔCT / actual_save_s → 校准 factor · basis · 阈值</text>
+
         <rect x="25" y="250" width="190" height="80" rx="6" fill="#0f172a"/>
         <rect x="25" y="250" width="190" height="80" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
         <text x="120" y="274" fill="white" font-size="11" font-weight="600" text-anchor="middle">效果验证</text>
@@ -337,7 +341,7 @@
         <text x="658" y="510" fill="#94a3b8" font-size="8">阶段 0 已落地（无 DDL）</text>
         <rect x="790" y="502" width="22" height="14" rx="7" fill="rgba(120,53,15,0.85)" stroke="#fbbf24" stroke-width="0.8"/>
         <text x="801" y="512" fill="#fde68a" font-size="7" text-anchor="middle">S1</text>
-        <text x="818" y="510" fill="#94a3b8" font-size="8">阶段 1 待落地（Case 表 + 方法链）</text>
+        <text x="818" y="510" fill="#94a3b8" font-size="8">阶段 1 进行中（基础已落）</text>
 
         <text x="18" y="540" fill="#475569" font-size="8">读法：上排左→右是分析链；下排右→左是决策与执行回流。AI 与手工是两条并行基线，只在同一来源线内做前后对比。</text>
       </svg>
@@ -392,13 +396,13 @@
           <li class="old">旧：输入 → 事实 → 计算 → 机会生产 → 决策执行 → 验证/反馈</li>
           <li class="new"><b>新：</b>双来源 → 快照 → 计算 → 5W1H → 措施 → Case → 审核 →（采纳）Writer → 清单 → 回填 → 验证 /（拒绝）汇总 → Skills</li>
           <li><b>不变：</b>唯一事实源、唯一计算内核、唯一写入口、单向主链、下游不回写事实。</li>
-          <li><b>新增：</b>方法链（5W1H/动作经济）、Case 状态机、实际节省、结构化拒绝反馈。</li>
+          <li><b>新增：</b>方法链（5W1H/动作经济）、Case 状态机、实际节省、结构化拒绝反馈、实测校准 factor/basis/阈值。</li>
         </ul>
       </div>
     </div>
 
     <p class="footer">
-      IE Motion Analysis System · 改善闭环架构 v2 · 2026-11-23 · S0 已落地，S1 待用户排期
+      IE Motion Analysis System · 改善闭环架构 v3 · 2026-11-23 · S0 已落地，S1 进行中
     </p>
   </div>
 

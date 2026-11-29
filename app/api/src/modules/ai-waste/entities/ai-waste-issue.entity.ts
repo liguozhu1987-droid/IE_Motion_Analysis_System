@@ -2,9 +2,9 @@ import { Entity, PrimaryColumn, Column, CreateDateColumn, ManyToOne, JoinColumn 
 import { AiWasteBatch } from './ai-waste-batch.entity';
 
 /**
- * P3-9 改善问题清单条目（审前态；铁律① AI 产出永远「待处理」，确认才进 t_improvement）。
+ * P3-9 改善问题清单条目（AI 产出默认「待处理」；「已复核」仅记录问题成立，不创建改善项）。
  * est_save_s/priority/tier 全服务端计算（铁律②）。
- * status：待处理|已确认|已忽略；imp_id 回写 t_improvement 主键溯源。
+ * status：待处理|已复核|已确认|已忽略；已确认才回写 t_improvement 主键 imp_id。
  */
 @Entity({ name: 't_ai_waste_issue' })
 export class AiWasteIssue {
@@ -28,6 +28,8 @@ export class AiWasteIssue {
   @Column({ length: 16, default: '待处理' }) status: string;
   /** 校验处置轨迹 JSON（独立校验引擎 W1-W3） */
   @Column({ type: 'text', nullable: true }) validation_trace: string | null;
+  /** 阶段 1：LLM 5W1H（JSON；缺失/不足为 NULL，Case 提升时回落草稿） */
+  @Column({ type: 'text', nullable: true }) five_w: string | null;
   @Column({ length: 64, nullable: true }) imp_id: string | null;
   @Column({ length: 32, nullable: true }) reviewed_by: string | null;
   @Column({ type: 'datetime', nullable: true }) reviewed_at: Date | null;

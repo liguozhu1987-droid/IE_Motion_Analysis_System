@@ -35,11 +35,15 @@ module.exports = {
   profiles: {
     fast: [
       'api:typecheck',
+      'api:improvement-scoring',
+      'api:cases-isolated',
+      'api:improvement-eval',
       'web:typecheck',
       'web:css-classes',
       'web:desc-hints',
       'web:ms15',
       'web:ms16',
+      'web:ai-segment-thresholds',
       'web:no-native-select',
       'api:batch-export-contract',
       'api:smoke-isolated',
@@ -48,11 +52,15 @@ module.exports = {
     ],
     full: [
       'api:typecheck',
+      'api:improvement-scoring',
+      'api:cases-isolated',
+      'api:improvement-eval',
       'web:typecheck',
       'web:css-classes',
       'web:desc-hints',
       'web:ms15',
       'web:ms16',
+      'web:ai-segment-thresholds',
       'web:no-native-select',
       'api:batch-export-contract',
       'api:smoke-isolated',
@@ -72,6 +80,35 @@ module.exports = {
       parse: (out) => {
         const errors = [...out.matchAll(/error TS\d+/g)].length;
         return { pass: errors === 0 ? 1 : 0, fail: errors, unit: '编译错误' };
+      },
+    },
+    {
+      id: 'api:improvement-scoring',
+      title: '改善闭环评分内核（统一 ScoringService 纯函数）',
+      command: { kind: 'npm', script: 'test:improvement-scoring', cwd: 'app/api' },
+      blocking: true,
+      timeoutMs: 300000,
+      parse: (out) => {
+        const r = lastMatch(out, /(\d+)\s*通过\s*\/\s*\d+\s*失败/, /通过\s*\/\s*(\d+)\s*失败/);
+        return r ? { ...r, unit: '用例' } : null;
+      },
+    },
+    {
+      id: 'api:cases-isolated',
+      title: '改善闭环 Case 契约（隔离 SQLite：生成/5W1H/审核/回填/幂等/权限）',
+      command: { kind: 'node', script: 'test/isolated-run.cjs', args: ['improvement-cases', '--repeat', '1'], cwd: 'app/api' },
+      blocking: true,
+      timeoutMs: 300000,
+    },
+    {
+      id: 'api:improvement-eval',
+      title: '改善闭环规则黄金样本（VA/浪费/ECRSA）',
+      command: { kind: 'npm', script: 'test:improvement-eval', cwd: 'app/api' },
+      blocking: true,
+      timeoutMs: 300000,
+      parse: (out) => {
+        const r = lastMatch(out, /(\d+)\s*通过\s*\/\s*\d+\s*失败/, /通过\s*\/\s*(\d+)\s*失败/);
+        return r ? { ...r, unit: '用例' } : null;
       },
     },
     {
@@ -123,6 +160,17 @@ module.exports = {
       id: 'web:ms16',
       title: '动作标准 MS1.6 离线回归',
       command: { kind: 'npm', script: 'test:ms16', cwd: 'app/web' },
+      blocking: true,
+      timeoutMs: 120000,
+      parse: (out) => {
+        const r = lastMatch(out, /(\d+)\s*通过\s*\/\s*\d+\s*失败/, /通过\s*\/\s*(\d+)\s*失败/);
+        return r ? { ...r, unit: '用例' } : null;
+      },
+    },
+    {
+      id: 'web:ai-segment-thresholds',
+      title: 'AI 分解分类阈值规则配置离线回归',
+      command: { kind: 'npm', script: 'test:ai-segment-thresholds', cwd: 'app/web' },
       blocking: true,
       timeoutMs: 120000,
       parse: (out) => {

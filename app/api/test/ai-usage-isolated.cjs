@@ -17,7 +17,7 @@ process.env.NO_PROXY = '127.0.0.1,localhost';
 
 const API_DIR = path.resolve(__dirname, '..');
 const ROOT = path.resolve(API_DIR, '../..');
-const OUT = path.resolve(ROOT, 'deliverables/AI-usage-isolated-report.json');
+const OUT = path.resolve(process.env.AI_USAGE_REPORT_PATH || path.resolve(ROOT, 'deliverables/AI-usage-isolated-report.json'));
 const BASE = 'http://127.0.0.1:3103/api';
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ie-ai-usage-gate-'));
 const dbPath = path.join(tempDir, 'gate-ai-usage.db');
@@ -118,13 +118,28 @@ function json(res, body, status = 200) {
   res.writeHead(status, { 'content-type': 'application/json', 'x-request-id': 'mock-request' });
   res.end(JSON.stringify(body));
 }
-function completion(text, usage) {
-  return { id: 'mock-completion', choices: [{ message: { content: text }, finish_reason: 'stop' }], ...(usage === undefined ? {} : { usage }) };
+function completion(text, usage, finishReason = 'stop') {
+  return { id: 'mock-completion', choices: [{ message: { content: text }, finish_reason: finishReason }], ...(usage === undefined ? {} : { usage }) };
 }
 async function gatewayContract() {
   const { AiUsageEvent } = require('../dist/src/entities/ai-usage-event.entity.js');
   const { AiUsageService } = require('../dist/src/ai/ai-usage.service.js');
-  const { LlmGatewayService } = require('../dist/src/ai/llm-gateway.service.js');
+  const { LlmGatewayService, LlmOutputTruncatedError } = require('../dist/src/ai/llm-gateway.service.js');
+  const { loadConfig } = require('../dist/src/core/config/configuration.js');
+  const defaultConfig = loadConfig({ DB_TYPE: 'sqlite', AI_TIMEOUT_MS: '30000' });
+  const customConfig = loadConfig({
+    DB_TYPE: 'sqlite', AI_WASTE_TIMEOUT_MS: '120000', AI_SUGGEST_TIMEOUT_MS: '90000',
+  });
+  let invalidTimeoutRejected = false;
+  try { loadConfig({ DB_TYPE: 'sqlite', AI_WASTE_TIMEOUT_MS: 'invalid' }); }
+  catch { invalidTimeoutRejected = true; }
+  let invalidSuggestTimeoutRejected = false;
+  try { loadConfig({ DB_TYPE: 'sqlite', AI_SUGGEST_TIMEOUT_MS: 'invalid' }); }
+  catch { invalidSuggestTimeoutRejected = true; }
+  check('浪费识别/AI 建议超时独立默认 180 秒、可配置并拒绝非法值',
+    defaultConfig.aiWasteTimeoutMs === 180000 && defaultConfig.aiSuggestTimeoutMs === 180000
+    && customConfig.aiWasteTimeoutMs === 120000 && customConfig.aiSuggestTimeoutMs === 90000
+    && invalidTimeoutRejected && invalidSuggestTimeoutRejected);
   fixtureDs = new DataSource({ type: 'sqlite', database: dbPath, entities: [AiUsageEvent], synchronize: false });
   await fixtureDs.initialize();
   const usage = new AiUsageService(fixtureDs, {});
@@ -171,6 +186,17 @@ async function gatewayContract() {
   check('后续业务 JSON 校验失败前的成功调用已保存 Token', invalidBusiness.text === 'not-business-json'
     && validationRows.length === 1 && validationRows[0].total_tokens === 10 && validationRows[0].status === 'success', validationRows);
 
+  mock.state.handler = (_req, res) => json(res, completion('', {
+    prompt_tokens: 500, completion_tokens: 4000, total_tokens: 4500,
+  }, 'length'));
+  let truncationError;
+  await gateway().chat([], opts('gw-output-truncated', { maxTokens: 4000 }))
+    .catch((error) => { truncationError = error; });
+  const truncatedRows = await rows('gw-output-truncated');
+  check('finish_reason=length 抛出可处理截断信号并保留用量',
+    truncationError instanceof LlmOutputTruncatedError && truncationError.maxTokens === 4000
+      && truncationError.tokensUsed === 4500 && truncatedRows[0]?.completion_tokens === 4000, truncatedRows);
+
   mock.state.handler = (_req, res) => json(res, completion('derived-total', { prompt_tokens: 4, completion_tokens: 6 }));
   const derived = await gateway().chat([], opts('gw-derived-total'));
   const derivedRows = await rows('gw-derived-total');
@@ -187,6 +213,27 @@ async function gatewayContract() {
   const httpRows = await rows('gw-http-error');
   check('HTTP 失败记录真实调用与错误码，Token 保持未知', httpRows.length === 1 && httpRows[0].status === 'error'
     && httpRows[0].error_code === 'HTTP_500' && httpRows[0].total_tokens === null, httpRows);
+
+  mock.state.handler = (_req, res) => setTimeout(() => {
+    if (!res.destroyed) json(res, completion('slow-but-ok'));
+  }, 160);
+  const extendedGateway = new LlmGatewayService({ ...cfg, aiTimeoutMs: 40 }, usage);
+  const extended = await extendedGateway.chat([], opts('gw-timeout-override', { timeoutMs: 1000 }));
+  const extendedRows = await rows('gw-timeout-override');
+  check('单次 timeoutMs 覆盖全局超时，允许较慢模型响应完成',
+    extended.text === 'slow-but-ok' && extendedRows.length === 1 && extendedRows[0].status === 'success'
+      && extendedRows[0].latency_ms >= 120, extendedRows);
+
+  mock.state.handler = (_req, res) => setTimeout(() => {
+    if (!res.destroyed) json(res, completion('too-late'));
+  }, 500);
+  const shortGateway = new LlmGatewayService({ ...cfg, aiTimeoutMs: 40 }, usage);
+  let timeoutMessage = '';
+  await shortGateway.chat([], opts('gw-timeout-normalized')).catch((error) => { timeoutMessage = error.message; });
+  const timeoutRows = await rows('gw-timeout-normalized');
+  check('真实 AbortError 记录 TIMEOUT 并转成可读错误',
+    timeoutMessage.includes('LLM 请求超时') && timeoutRows.length === 1
+      && timeoutRows[0].error_code === 'TIMEOUT' && timeoutRows[0].latency_ms < 300, timeoutRows);
 
   mock.state.handler = (_req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{broken'); };
   await gateway().chat([], opts('gw-invalid-json')).catch(() => {});

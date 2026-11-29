@@ -23,4 +23,8 @@ export class TaskStation {
   @Column({ type: 'decimal', precision: 10, scale: 2, nullable: true }) tt_snapshot: number | null;
   /** 任务内展示顺序（导出按此排序，回落 station_id ASC） */
   @Column({ type: 'int', default: 0 }) seq_no: number;
+  @Column({ length: 16, default: 'active' }) membership_status: string;
+  @Column({ type: 'datetime', nullable: true }) withdrawn_at: Date | null;
+  @Column({ length: 32, nullable: true }) withdrawn_by: string | null;
+  @Column({ length: 256, nullable: true }) withdrawal_reason: string | null;
 }

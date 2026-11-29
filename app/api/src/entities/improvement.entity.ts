@@ -8,6 +8,8 @@ import { Station } from './station.entity';
 export class Improvement {
   @PrimaryColumn({ length: 36 }) imp_id: string;
   @Column({ length: 32, nullable: true }) task_id: string | null;
+  /** v3.67：来源改善闭环 Case（Case → 采纳 → 执行任务） */
+  @Column({ length: 36, nullable: true }) case_id: string | null;
   @Column({ length: 32 }) tenant_id: string;
   @ManyToOne(() => Station) @JoinColumn({ name: 'station_id' }) station: Station;
   @Column({ length: 32 }) station_id: string;

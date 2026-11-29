@@ -4,7 +4,7 @@ import { Entity, PrimaryColumn, Column, CreateDateColumn } from 'typeorm';
  * AI 否决反馈模式聚合（v3.66 P3）。
  * 每次用户否决 AI 建议时提取 reject_reason 关键词 → 按 tenant + type + key 去重累加。
  * 生成建议时查询 TOP-N 高权重模式注入 prompt 负样本段，减少同类低质建议。
- * pattern_type：waste_type | measure_type | station_type
+ * pattern_type：AI 建议侧包含 waste_type / reject_reason；waste_reject 专供 ai-waste，读写相互隔离。
  */
 @Entity({ name: 't_ai_feedback_pattern' })
 export class AiFeedbackPattern {

@@ -19,6 +19,7 @@ interface Props {
 const PAGE_LABEL: Record<string, string> = {
   dashboard: '综合看板',
   stations: '产线总览',
+  'line-analysis': '产线分析',
   workbench: '分解工作台',
   analysis: '分析结果',
   compare: '改善对比',
@@ -40,7 +41,7 @@ const PAGE_LABEL: Record<string, string> = {
 export default function Breadcrumb({ page, lineId, station, sameLineStations, onSwitchStation, dashFilters, onDashFilter, homeHash, homeLabel }: Props) {
   const onStationPage = Boolean(station);
   /* 与产线相关的页面才串「产线驾驶舱 › 产线」层级（设置/任务/用户管理是全局页） */
-  const lineLinked = page === 'stations' || page === 'workbench' || page === 'analysis' || page === 'compare' || page === 'diff' || page === 'ai-suggestions' || page === 'ai-segment' || page === 'ai-waste';
+  const lineLinked = page === 'stations' || page === 'line-analysis' || page === 'workbench' || page === 'analysis' || page === 'compare' || page === 'diff' || page === 'ai-suggestions' || page === 'ai-segment' || page === 'ai-waste';
 
   if (page === 'dashboard') {
     return (

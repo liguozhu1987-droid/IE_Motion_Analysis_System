@@ -17,6 +17,12 @@ import SelectMenu from '../components/SelectMenu';
 import { api, RULE_META } from '../api';
 import { parseMotionStandard, type MotionStandard } from '../motionStandard';
 import { MOTION_STANDARD_DEFAULT } from '../motionStandardDefault';
+import {
+  DEFAULT_MOTION_CLASSIFICATION_THRESHOLDS,
+  MOTION_CLASSIFICATION_THRESHOLD_FIELDS,
+  parseMotionClassificationThresholds,
+} from '../ai-segment/classification-thresholds';
+import type { MotionClassificationThresholds } from '../ai-segment/types';
 
 type EditGroup = MotionStandard['groups'][number];
 type EditEntry = MotionStandard['entries'][number];
@@ -46,6 +52,9 @@ export default function StandardConfigPage() {
   const [std, setStd] = useState<MotionStandard | null>(null);
   const [version, setVersion] = useState('');
   const [source, setSource] = useState('');
+  const [classificationThresholds, setClassificationThresholds] =
+    useState<MotionClassificationThresholds>({ ...DEFAULT_MOTION_CLASSIFICATION_THRESHOLDS });
+  const [classificationThresholdSource, setClassificationThresholdSource] = useState('');
   const [dirty, setDirty] = useState(false);
   const [editing, setEditing] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -55,13 +64,27 @@ export default function StandardConfigPage() {
     try {
       const res = await api.rules.content('motion_standard');
       const parsed = parseMotionStandard((res as any)?.content);
-      if (parsed) { setStd(parsed); setVersion(res.version); setSource(parsed.source); setEditing(false); setDirty(false); return; }
+      if (parsed) {
+        const thresholds = parseMotionClassificationThresholds(res.content.ai_segment);
+        setStd(parsed);
+        setVersion(res.version);
+        setSource(parsed.source);
+        setClassificationThresholds(thresholds ?? { ...DEFAULT_MOTION_CLASSIFICATION_THRESHOLDS });
+        setClassificationThresholdSource(thresholds
+          ? `${res.source === 'db' ? '数据库发布版' : '规则文件'} ${res.version}`
+          : '内置默认值（发布规则缺失或含无效配置）');
+        setEditing(false);
+        setDirty(false);
+        return;
+      }
       throw new Error('内容结构非法');
-    } catch {
+    } catch (e) {
       const fallback = parseMotionStandard(MOTION_STANDARD_DEFAULT);
       setStd(fallback);
       setVersion('内置默认（DB 未发布）');
       setSource(fallback?.source ?? '');
+      setClassificationThresholds({ ...DEFAULT_MOTION_CLASSIFICATION_THRESHOLDS });
+      setClassificationThresholdSource(`内置默认值（规则读取失败：${(e as Error).message}）`);
       setEditing(false);
       setDirty(false);
     }
@@ -77,8 +100,20 @@ export default function StandardConfigPage() {
     setDirty(true);
   };
 
+  const updateClassificationThreshold = (key: keyof MotionClassificationThresholds, value: number) => {
+    setClassificationThresholds((current) => ({ ...current, [key]: value }));
+    setClassificationThresholdSource('待发布的编辑值');
+    setDirty(true);
+  };
+
+  const validClassificationThresholds = parseMotionClassificationThresholds(classificationThresholds);
+
   const publish = async () => {
     if (!std || !canWrite || !editing) return;
+    if (!validClassificationThresholds) {
+      setMsg({ ok: false, text: '运动分类阈值无效：请检查数值范围及整数项后再发布。' });
+      return;
+    }
     setSaving(true);
     setMsg(null);
     try {
@@ -90,6 +125,7 @@ export default function StandardConfigPage() {
         note: std.note ?? '',
         source: source || '动作分解标准.xlsx；VA N-VA Defination v00 20190429.xlsx',
         groups: std.groups,
+        ai_segment: validClassificationThresholds,
       };
       const res = await api.rules.publish('motion_standard', content as Record<string, unknown>, user?.username ?? 'unknown');
       setMsg({ ok: true, text: `已发布 ${res.version ?? rv}：分解工作台即时生效（类型下拉/描述格式/分界标准/VA 默认全部更新）` });
@@ -124,7 +160,7 @@ export default function StandardConfigPage() {
             editing ? (
               <>
                 <button className="btn" onClick={() => { setEditing(false); setDirty(false); void load(); }}>取消编辑</button>
-                <button className="btn primary" disabled={!dirty || saving} onClick={() => void publish()}>
+                <button className="btn primary" disabled={!dirty || saving || !validClassificationThresholds} onClick={() => void publish()}>
                   {saving ? '发布中…' : '保存并发布'}
                 </button>
               </>
@@ -152,6 +188,44 @@ export default function StandardConfigPage() {
         操作族（按/压/推/拉/插/拔）按对象条件判定：工具/按钮/工装=RNVA，直接作用于装入产品的物料或借助工具压装配零部件=VA，不能一概当作非增值。
         修改默认判定（va）时请同步维护「设置 → VA 归类规则（va_rules）」中对应类型的 default。
       </div>
+
+      <section className="std-ai-config card" aria-label="AI 自动分解分类阈值">
+        <div className="std-ai-config-head">
+          <div>
+            <b>AI 自动分解分类阈值</b>
+            <span>运动学类型仅为候选建议；阈值随 motion_standard 发布生效。</span>
+          </div>
+          <small>配置来源：{classificationThresholdSource || '正在读取'}</small>
+        </div>
+        <div className="std-ai-config-grid">
+          {MOTION_CLASSIFICATION_THRESHOLD_FIELDS.map((field) => (
+            <label className="std-ai-field" key={field.key}>
+              <span>{field.label}</span>
+              {editing && canWrite ? (
+                <input
+                  type="number"
+                  className="std-cell-input"
+                  min={field.min}
+                  max={field.max}
+                  step={field.step}
+                  value={Number.isFinite(classificationThresholds[field.key]) ? classificationThresholds[field.key] : ''}
+                  onChange={(e) => updateClassificationThreshold(
+                    field.key,
+                    e.target.value === '' ? Number.NaN : Number(e.target.value),
+                  )}
+                  aria-label={field.label}
+                />
+              ) : (
+                <b>{Number.isFinite(classificationThresholds[field.key]) ? classificationThresholds[field.key] : '无效'}</b>
+              )}
+              <small>范围 {field.min}–{field.max}{field.step < 1 ? `，步长 ${field.step}` : ''}</small>
+            </label>
+          ))}
+        </div>
+        {editing && !validClassificationThresholds && (
+          <div className="error-banner" role="alert">存在超范围或非整数配置，修正后才能发布。</div>
+        )}
+      </section>
 
       <div className="std-table-wrap card">
         <table className="std-table">
