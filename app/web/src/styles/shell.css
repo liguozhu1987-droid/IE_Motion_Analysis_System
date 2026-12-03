@@ -247,6 +247,8 @@
   border-radius: var(--r-sm); border: 1px solid var(--line2); background: var(--card-solid);
   transition: color var(--dur) var(--ease), background-color var(--dur) var(--ease), border-color var(--dur) var(--ease), opacity var(--dur) var(--ease), box-shadow var(--dur) var(--ease), transform var(--dur) var(--ease);
 }
+.station-tabs-group { display: inline-flex; align-items: center; gap: 6px; }
+.station-tabs-sep { width: 1px; align-self: stretch; margin: 4px 2px; background: var(--line2); }
 .station-tabs a:hover { border-color: var(--steel-400); color: var(--steel); }
 .station-tabs a.on {
   background: var(--steel); border-color: var(--steel-600); color: #fff; font-weight: 500;
@@ -270,6 +272,22 @@
 .pk .v { font-size: 16px; font-weight: 600; line-height: 1.3; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .pk .l { font-size: 11px; color: var(--ink3); }
 .panel-sec { margin-bottom: 12px; }
+.wf-list { display: flex; flex-direction: column; gap: 2px; }
+.wf-item {
+  display: flex; align-items: flex-start; gap: 8px; padding: 6px 8px;
+  border-radius: var(--r-sm); color: var(--ink2); text-decoration: none;
+}
+.wf-item:hover { background: var(--stone-100); }
+.wf-item.on { background: var(--steel); color: #fff; }
+.wf-n {
+  flex: 0 0 18px; height: 18px; line-height: 18px; text-align: center;
+  border-radius: 50%; background: var(--stone-100); color: var(--ink2);
+  font-family: var(--font-mono); font-size: 10.5px; font-weight: 700;
+}
+.wf-item.on .wf-n { background: rgba(255, 255, 255, 0.2); color: #fff; }
+.wf-t { display: flex; flex-direction: column; font-size: 12.5px; line-height: 1.35; }
+.wf-d { font-size: 10.5px; color: var(--ink3); }
+.wf-item.on .wf-d { color: rgba(255, 255, 255, 0.75); }
 .panel-sec-t {
   font-family: var(--font-mono); font-size: 10.5px; font-weight: 600;
   letter-spacing: 0.12em; text-transform: uppercase; color: var(--ink3);

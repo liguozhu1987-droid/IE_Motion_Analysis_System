@@ -81,7 +81,10 @@ ${MEASURE_LIBRARY}
 ${TIMING_RULES}
 
 【输出格式】严格 JSON 数组，每条：
-{"element_seqs":[序号],"waste_type":"白名单中文名","method":"E|C|R|S","factor":档位,"measure":"10-200字中文措施文案","eliminate_basis":"E类必填≥8字：消除的产生条件（引SOP/品质文件/供料方式等）","verif":1|2|3,"timing_level":"A|B|C|D|—（重复操作必填，非重复填—）"}
+{"element_seqs":[序号],"waste_type":"白名单中文名","method":"E|C|R|S","factor":档位,"measure":"10-200字中文措施文案","eliminate_basis":"E类必填≥8字：消除的产生条件（引SOP/品质文件/供料方式等）","verif":1|2|3,"timing_level":"A|B|C|D|—","five_w":{"what":"问题是什么","why":"为什么存在（根因）","where":"发生在哪里","when":"何时发生","who":"谁执行/影响谁","how":"如何发生（机制/条件）","how_much":"定性量化（如单循环一次；禁止数字）"}}
+- five_w 必填：what / why / how 各 ≥8 字；where / when / who / how_much 给上下文
+- five_w 只写定性描述，禁止出现具体秒数、百分比、金额（定量由服务端计算）
+- what=哪个动作/现象；why=根因；how=发生机制；how_much=定性频次/范围（如「单循环一次」）
 - factor 只能取给定档位集合中的值（仅 S/C/R 需要，E 类可省略；涉及 B/C 级重复操作时按折算系数填写，非全额）
 - element_seqs 只能引用输入表中存在的序号；每个序号最多出现在 2 条建议中
 - timing_level 涉及重复操作（同工种≥2次）时必填 A/B/C/D，并在 measure 中说明折算依据；非重复操作填 —

@@ -15,6 +15,7 @@ import { StationsService } from '../stations/stations.service';
 import { DataScope } from '../../auth/auth-user.interface';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 import { currentTenantId } from '../../tenant/tenant-context';
+import { ImprovementCase } from '../../entities/improvement-case.entity';
 
 /** 四态流转合法迁移表（v3.66 P2：新增「进行中」——待实施→进行中→已完成→已验证） */
 const ALLOWED_TRANSITIONS: Record<string, string[]> = {
@@ -62,7 +63,9 @@ export class SuggestionsService {
     const station = await this.stationRepo.findOne({ station_id: stationId });
     if (!station) throw new NotFoundException(`工位 ${stationId} 不存在`);
 
-    const analysis = await this.analysis.analyzeStationAtVersion(station, station.version, taskId, source);
+    const scope = await this.scope.resolveCurrent(stationId, taskId);
+    const version = await this.scope.selectedStationVersion(stationId, scope.task_id, station.version);
+    const analysis = await this.analysis.analyzeStationAtVersion(station, version, scope.task_id, source);
     const ecrsa = this.rules.getActive('ecrsa_map');
     const params = getLineParams(this.rules.getActive('benefit_params').json, station.line_id);
     const candidates = buildCandidates(analysis, ecrsa.json, params?.daily_output ?? null);
@@ -70,7 +73,7 @@ export class SuggestionsService {
     return {
       station_id: station.station_id,
       station_name: station.name,
-      version: station.version,
+      version,
       ct: analysis.metrics.ct,
       candidates,
       freq_configured: Boolean(params),
@@ -85,7 +88,8 @@ export class SuggestionsService {
     const station = await this.stationRepo.findOne({ station_id: stationId });
     if (!station) throw new NotFoundException(`工位 ${stationId} 不存在`);
     // Wave2 / #106：采纳产生的改善任务写入当前分解任务（显式校验 / 自动继承 / legacy 回落）
-    const taskId = (await this.scope.resolveCurrent(stationId, explicitTaskId)).task_id;
+    const scope = await this.scope.assertWritable(stationId, explicitTaskId);
+    const taskId = scope.task_id;
 
     const list = Array.isArray(payload.candidates) ? payload.candidates : [];
     if (list.length === 0) throw new BadRequestException('没有选中任何建议');
@@ -184,6 +188,14 @@ export class SuggestionsService {
     const dims = new Map((await this.lineRepo.find({})).map((l) => [l.line_id, l]));
     if (query.process) rows = rows.filter((r) => dims.get(r.station?.line_id ?? '')?.process_type === query.process);
     if (query.product_type) rows = rows.filter((r) => dims.get(r.station?.line_id ?? '')?.product_type === query.product_type);
+    const caseIds = [...new Set(rows.map((r) => r.case_id).filter((id): id is string => Boolean(id)))];
+    const cases = caseIds.length > 0
+      ? await this.ds.getRepository(ImprovementCase).find({ where: { case_id: In(caseIds) } as any })
+      : [];
+    const actualSaveByCase = new Map(cases.map((c) => [
+      c.case_id,
+      c.actual_save_s === null || c.actual_save_s === undefined ? null : Number(c.actual_save_s),
+    ]));
     // 公司/区域元数据（显式 In 限定返回行涉及的租户，无上下文时也安全）
     const tenantIds = [...new Set(rows.map((r) => r.tenant_id))];
     const tenantRows = tenantIds.length > 0
@@ -191,7 +203,13 @@ export class SuggestionsService {
       : [];
     const tenants = new Map(tenantRows.map((t) => [t.tenant_id as string, t]));
     const elementMeta = await this.loadElementMeta(rows);
-    return { improvements: rows.map((r) => this.toVo(r, dims, tenants, elementMeta)) };
+    return {
+      improvements: rows.map((r) => ({
+        ...this.toVo(r, dims, tenants, elementMeta),
+        actual_measure: r.actual_measure ?? null,
+        actual_save_s: r.case_id ? actualSaveByCase.get(r.case_id) ?? null : null,
+      })),
+    };
   }
 
   /** 改善任务 → 涉及要素的来源线/版本（不新增列：按 element_ids 反查 t_element） */
@@ -384,6 +402,8 @@ export class SuggestionsService {
       station_id: r.station_id,
       /** Wave2 / #106：归属分解任务（兼容模式为 null，不冒充任务号） */
       task_id: r.task_id ?? null,
+      /** v3.67：来源 Case（新闭环）；存量任务为 null */
+      case_id: r.case_id ?? null,
       /** 建议来源（rule / ai / manual）；元素级来源线见 element_source */
       source: r.source ?? null,
       element_source: meta.element_source,

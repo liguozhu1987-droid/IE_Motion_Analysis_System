@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { api, type DecompositionTask, type Element, type Station, type StationVersion } from '../api';
 import { computeDiff, normalizeDesc, type DiffResult } from '../diff';
 import SelectMenu from '../components/SelectMenu';
+import { taskRouteHref } from '../taskContext';
 
 /**
  * 版本 Diff 视图（三堂会审 P1，作业专家苏定标设计）。
@@ -21,12 +22,12 @@ const STATE_META: Record<string, { label: string; cls: string }> = {
 const fmtS = (n: number) => (Math.round(n * 100) / 100).toFixed(2);
 const sign = (n: number) => (n > 0 ? `+${fmtS(n)}` : fmtS(n));
 
-export default function DiffPage({ stationId, vA, vB }: { stationId: string; vA: number; vB: number }) {
+export default function DiffPage({ stationId, vA, vB, taskId }: { stationId: string; vA: number; vB: number; taskId?: string }) {
   const [station, setStation] = useState<Station | null>(null);
   /* Phase 3 #107：跨任务对比——A/B 侧各带可选任务上下文；'' = 默认（兼容模式：产线 legacy 回落，旧路由行为不变） */
   const [tasks, setTasks] = useState<DecompositionTask[]>([]);
-  const [taskA, setTaskA] = useState('');
-  const [taskB, setTaskB] = useState('');
+  const [taskA, setTaskA] = useState(taskId ?? '');
+  const [taskB, setTaskB] = useState(taskId ?? '');
   const [versionsA, setVersionsA] = useState<StationVersion[]>([]);
   const [versionsB, setVersionsB] = useState<StationVersion[]>([]);
   const [elsA, setElsA] = useState<Element[] | null>(null);
@@ -37,7 +38,7 @@ export default function DiffPage({ stationId, vA, vB }: { stationId: string; vA:
   /* 工位元数据 + 本工位可参与的任务（t_task_station 成员过滤） */
   useEffect(() => {
     let alive = true;
-    setStation(null); setTasks([]); setTaskA(''); setTaskB(''); setError(null);
+    setStation(null); setTasks([]); setTaskA(taskId ?? ''); setTaskB(taskId ?? ''); setError(null);
     (async () => {
       try {
         const st = await api.station(stationId);
@@ -51,19 +52,19 @@ export default function DiffPage({ stationId, vA, vB }: { stationId: string; vA:
       }
     })();
     return () => { alive = false; };
-  }, [stationId]);
+  }, [stationId, taskId]);
 
   /* 各侧版本清单（随任务上下文取数；后端 versions?task_id= 按任务过滤） */
   useEffect(() => {
     let alive = true;
     (async () => {
       try {
-        const vs = await api.stationVersions(stationId, taskA || undefined);
+        const vs = await api.stationVersions(stationId, taskA || null);
         if (!alive) return;
         setVersionsA(vs);
         /* 切任务后若当前 vA 不属于该任务 → 自动落该任务最新版（hash 驱动，路由不变式保持） */
         if (taskA && vs.length > 0 && !vs.some((v) => v.version === vA)) {
-          window.location.hash = `#/diff/${stationId}/${vs[vs.length - 1].version}/${vB}`;
+          window.location.hash = taskRouteHref(`#/diff/${stationId}/${vs[vs.length - 1].version}/${vB}`, taskId);
         }
       } catch (err) {
         if (alive) setError((err as Error).message);
@@ -76,11 +77,11 @@ export default function DiffPage({ stationId, vA, vB }: { stationId: string; vA:
     let alive = true;
     (async () => {
       try {
-        const vs = await api.stationVersions(stationId, taskB || undefined);
+        const vs = await api.stationVersions(stationId, taskB || null);
         if (!alive) return;
         setVersionsB(vs);
         if (taskB && vs.length > 0 && !vs.some((v) => v.version === vB)) {
-          window.location.hash = `#/diff/${stationId}/${vA}/${vs[vs.length - 1].version}`;
+          window.location.hash = taskRouteHref(`#/diff/${stationId}/${vA}/${vs[vs.length - 1].version}`, taskId);
         }
       } catch (err) {
         if (alive) setError((err as Error).message);
@@ -95,7 +96,7 @@ export default function DiffPage({ stationId, vA, vB }: { stationId: string; vA:
     setElsA(null);
     (async () => {
       try {
-        const ea = await api.elements(stationId, vA, taskA || undefined);
+        const ea = await api.elements(stationId, vA, taskA || null);
         if (alive) setElsA(ea.elements ?? []);
       } catch (err) {
         if (alive) setError((err as Error).message);
@@ -109,7 +110,7 @@ export default function DiffPage({ stationId, vA, vB }: { stationId: string; vA:
     setElsB(null);
     (async () => {
       try {
-        const eb = await api.elements(stationId, vB, taskB || undefined);
+        const eb = await api.elements(stationId, vB, taskB || null);
         if (alive) setElsB(eb.elements ?? []);
       } catch (err) {
         if (alive) setError((err as Error).message);
@@ -152,7 +153,7 @@ export default function DiffPage({ stationId, vA, vB }: { stationId: string; vA:
   const switchVersion = (side: 'a' | 'b', v: number) => {
     const na = side === 'a' ? v : vA;
     const nb = side === 'b' ? v : vB;
-    window.location.hash = `#/diff/${stationId}/${na}/${nb}`;
+    window.location.hash = taskRouteHref(`#/diff/${stationId}/${na}/${nb}`, taskId);
   };
 
   const copyText = async (key: string, text: string) => {
@@ -225,7 +226,7 @@ export default function DiffPage({ stationId, vA, vB }: { stationId: string; vA:
   };
 
   if (error) {
-    return <div className="container"><div className="card empty">加载失败：{error}<br /><a href={`#/workbench/${stationId}`}>← 返回分解工作台</a></div></div>;
+    return <div className="container"><div className="card empty">加载失败：{error}<br /><a href={taskRouteHref(`#/workbench/${stationId}`, taskId)}>← 返回分解工作台</a></div></div>;
   }
   if (crossLine) {
     return (
@@ -238,7 +239,7 @@ export default function DiffPage({ stationId, vA, vB }: { stationId: string; vA:
           </p>
           <p className="muted">请在同一条来源线内选择两个版本，或回到工作台查看版本线（M-xx / A-xx）。</p>
           <div style={{ marginTop: 12 }}>
-            <a className="btn" href={`#/workbench/${stationId}`}>← 返回分解工作台</a>
+            <a className="btn" href={taskRouteHref(`#/workbench/${stationId}`, taskId)}>← 返回分解工作台</a>
           </div>
         </div>
       </div>
@@ -256,7 +257,7 @@ export default function DiffPage({ stationId, vA, vB }: { stationId: string; vA:
     <div className="container diffp">
       <div className="diffp-head">
         <div className="diffp-title">
-          <a href={`#/workbench/${stationId}`} className="diffp-back">← 工作台</a>
+          <a href={taskRouteHref(`#/workbench/${stationId}`, taskId)} className="diffp-back">← 工作台</a>
           <h1>版本 Diff</h1>
           <span className="sub mono">{station.station_id} · {station.name}</span>
         </div>

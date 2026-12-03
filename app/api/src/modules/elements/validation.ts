@@ -20,6 +20,9 @@ export interface ValidateInput {
   elements: any[];
   cycle_count?: number | string | null;
   cv?: number | string | null;
+  min_cycles?: number;
+  cv_threshold?: number;
+  high_cv_min_cycles?: number;
 }
 
 /** 类型 → 描述格式模板（如「拿取 +对象于 +位置 +距离」）；用于判定该类型是否要求「对象」字段。
@@ -93,9 +96,9 @@ export function validateSubmission(input: ValidateInput, defaults: Record<string
       errors.push({ code: 'V1', element_seq: seq, message: `${label}：标记为异常要素时必须填写异常原因` });
     }
     const rating = Number(el.rating);
-    if (!(rating >= 0.7 && rating <= 1.25)) errors.push({ code: 'V1', element_seq: seq, message: `${label}：评比系数须在 0.70~1.25` });
+    if (!Number.isFinite(rating) || rating <= 0) errors.push({ code: 'V1', element_seq: seq, message: `${label}：评比系数须为大于 0 的有效数值` });
     const allowance = Number(el.allowance);
-    if (!(allowance >= 0.05 && allowance <= 0.3)) errors.push({ code: 'V1', element_seq: seq, message: `${label}：宽放率须在 0.05~0.30` });
+    if (!Number.isFinite(allowance) || allowance < 0) errors.push({ code: 'V1', element_seq: seq, message: `${label}：宽放率须为大于等于 0 的有效数值` });
 
     // VA 类别与类型默认值不一致时，必须带人工裁决标记（规则默认值不允许静默覆盖）
     const def = defaults[el.type];
@@ -137,10 +140,13 @@ export function validateSubmission(input: ValidateInput, defaults: Record<string
   // V3 循环数（有效样本量，CT 可信度前提）
   const cycles = Number(cycleCount);
   const cvValue = Number(cv ?? 0);
-  if (!Number.isInteger(cycles) || cycles < 15) {
-    errors.push({ code: 'V3', message: `有效循环${Number.isFinite(cycles) ? cycles : 0}个，不足15个，不能提交；CV>0.15时须加测至25` });
-  } else if (cvValue > 0.15 && cycles < 25) {
-    errors.push({ code: 'V3', message: `CV=${round2(cvValue)}>0.15，循环数须加测至25（当前${cycles}）` });
+  const minCycles = Number(input.min_cycles ?? 15);
+  const cvThreshold = Number(input.cv_threshold ?? 0.15);
+  const highCvMinCycles = Number(input.high_cv_min_cycles ?? 25);
+  if (!Number.isInteger(cycles) || cycles < minCycles) {
+    errors.push({ code: 'V3', message: `有效循环${Number.isFinite(cycles) ? cycles : 0}个，不足${minCycles}个，不能提交；CV>${cvThreshold}时须加测至${highCvMinCycles}` });
+  } else if (cvValue > cvThreshold && cycles < highCvMinCycles) {
+    errors.push({ code: 'V3', message: `CV=${round2(cvValue)}>${cvThreshold}，循环数须加测至${highCvMinCycles}（当前${cycles}）` });
   }
 
   return { errors, warnings };

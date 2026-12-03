@@ -258,9 +258,9 @@ async function main() {
 
   // —— 7. 规则库 ——
   const rules = await api(base, 'GET', '/api/rules', { token: admin.data.accessToken });
-  check('规则快照 6 组（含 motion_standard 动作标准）', rules.status === 200 && Object.keys(rules.data ?? {}).length === 6, rules.data);
+  check('规则快照 7 组（含 motion_standard + motion_economy）', rules.status === 200 && Object.keys(rules.data ?? {}).length === 7, rules.data);
   // 版本号随规则迭代变化（RNVA 改名即 RV1.1、动作标准 MS1.0），断言语义化格式而非写死值
-  check('规则版本齐备（RVx.y/MSx.y 语义化）', Object.values(rules.data ?? {}).every((r: any) => /^(RV|MS)\d+\.\d+$/.test(String(r.version))), rules.data);
+  check('规则版本齐备（RVx.y/MSx.y/MEx.y 语义化）', Object.values(rules.data ?? {}).every((r: any) => /^(RV|MS|ME)\d+\.\d+$/.test(String(r.version))), rules.data);
 
   // v3.19 版本号治理：同 code 版本号撞车自动顺延次版本（历史 56 条同名 RV1.0 的修复）
   const curVa = (rules.data as any)?.va_rules?.version ?? 'RV1.0';
@@ -332,14 +332,27 @@ async function main() {
   });
   const submitEl = (body: Record<string, unknown>, token = admin.data.accessToken) =>
     api(base, 'POST', `/api/stations/${elStationId}/elements/submit`, { token, body });
+  const validateEl = (element: Record<string, unknown>) =>
+    api(base, 'POST', `/api/stations/${elStationId}/elements/validate`, {
+      token: admin.data.accessToken,
+      body: { cycle_count: 15, cv: 0.05, elements: [baseEl(element)] },
+    });
 
   // V1 必填完整性（每条一个拦截点）
   const v1Desc = await submitEl({ cycle_count: 15, cv: 0.05, elements: [baseEl({ desc: '   ' })] });
   checkR('V1 拦截：描述为空', v1Desc, v1Desc.status === 400 && (v1Desc.data?.errors ?? []).some((e: any) => e.code === 'V1' && /描述/.test(e.message)));
   const v1Type = await submitEl({ cycle_count: 15, cv: 0.05, elements: [baseEl({ type: '玄学' })] });
   checkR('V1 拦截：类型不在动素词表', v1Type, v1Type.status === 400 && (v1Type.data?.errors ?? []).some((e: any) => e.code === 'V1' && /不在动作词表/.test(e.message)));
-  const v1Rating = await submitEl({ cycle_count: 15, cv: 0.05, elements: [baseEl({ rating: 1.5 })] });
-  checkR('V1 拦截：评比越界(0.70~1.25)', v1Rating, v1Rating.status === 400 && (v1Rating.data?.errors ?? []).some((e: any) => e.code === 'V1' && /评比/.test(e.message)));
+  const customLow = await validateEl({ rating: 0.69, allowance: 0.04 });
+  checkR('自定义评定允许低于旧下限', customLow, (customLow.status === 200 || customLow.status === 201) && customLow.data?.ok === true);
+  const zeroAllowance = await validateEl({ allowance: 0 });
+  checkR('自定义宽放率允许设置为 0%', zeroAllowance, (zeroAllowance.status === 200 || zeroAllowance.status === 201) && zeroAllowance.data?.ok === true);
+  const customHigh = await validateEl({ rating: 1.26, allowance: 0.31 });
+  checkR('自定义评定允许高于旧上限', customHigh, (customHigh.status === 200 || customHigh.status === 201) && customHigh.data?.ok === true);
+  const invalidRating = await validateEl({ rating: 0 });
+  checkR('V1 拦截：评比系数必须大于 0', invalidRating, (invalidRating.data?.errors ?? []).some((e: any) => e.code === 'V1' && /评比/.test(e.message)));
+  const invalidAllowance = await validateEl({ allowance: -0.01 });
+  checkR('V1 拦截：宽放率不能为负数', invalidAllowance, (invalidAllowance.data?.errors ?? []).some((e: any) => e.code === 'V1' && /宽放率/.test(e.message)));
   const v1Hand = await submitEl({ cycle_count: 15, cv: 0.05, elements: [baseEl({ hand: 'X' })] });
   checkR('V1 拦截：手别非法', v1Hand, v1Hand.status === 400 && (v1Hand.data?.errors ?? []).some((e: any) => e.code === 'V1' && /手别/.test(e.message)));
   const v1Va = await submitEl({ cycle_count: 15, cv: 0.05, elements: [baseEl({ type: '持住', va_class: 'VA' })] });

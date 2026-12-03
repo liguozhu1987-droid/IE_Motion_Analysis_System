@@ -9,9 +9,7 @@ import { AuthUser } from '../../auth/auth-user.interface';
  * 要素分解接口（MVP features/elements 平移）。
  * 权限契约：读 element:read / 写 element:write / VA 改判 element:va-override。
  *
- * Phase 3 / D1：task_id 一律**可选**。写入走 body.task_id，读取走 query.task_id；
- * 不传时由 ElementsService → TaskScopeService 自动继承唯一生效任务 / 回落 legacy，
- * 前端不新增任何必填步骤（§3.7 硬约束）。
+ * 任务读写必须由显式 task_id 确定归属；历史兼容视图只读。
  */
 @Controller('stations/:id/elements')
 export class ElementsController {
@@ -34,12 +32,23 @@ export class ElementsController {
     return this.elements.list(id, version ? Number(version) : undefined, taskId);
   }
 
+  @Get('templates')
+  @RequirePermission('element:read')
+  async listTemplates(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId?: string,
+  ) {
+    await this.elements.assertReadable(id, user.userId, user.roles, user.dataScope);
+    return this.elements.listTemplates(id, user, taskId);
+  }
+
   @Post('validate')
   @RequirePermission('element:write')
   async validate(@Param('id') id: string, @Body() body: SubmitElementsDto, @CurrentUser() user: AuthUser) {
     // v3.55：纯校验（不落库）但会暴露工位存在性并返回该工位的校验规则 → 按读权限收口
     await this.elements.assertReadable(id, user.userId, user.roles, user.dataScope);
-    return this.elements.validate(id, body);
+    return this.elements.validate(id, body, user);
   }
 
   @Post('submit')
@@ -47,7 +56,7 @@ export class ElementsController {
   async submit(@Param('id') id: string, @Body() body: SubmitElementsDto, @CurrentUser() user: AuthUser) {
     // v3.47 P0-B6：RBAC 之上补资源级校验（这个工位归不归你管）
     await this.elements.assertWritable(id, user.userId, user.roles);
-    return this.elements.submit(id, body, user.username, body.task_id);
+    return this.elements.submit(id, body, user.username, body.task_id, user);
   }
 
   @Post('import')
@@ -76,15 +85,15 @@ export class ElementsController {
   @Patch(':elementId/va-class')
   @RequirePermission('element:va-override')
   async updateVAClass(@Param('elementId') elementId: string, @Body() body: UpdateVaClassDto, @CurrentUser() user: AuthUser) {
-    await this.elements.assertElementWritable(elementId, user.userId, user.roles);
-    return this.elements.updateVAClass(elementId, body, user.username);
+    await this.elements.assertElementWritable(elementId, user.userId, user.roles, body.task_id);
+    return this.elements.updateVAClass(elementId, body, user.username, body.task_id);
   }
 
   /** VA 确认（v3.55：同 va-class，按要素反查工位判写权） */
   @Post(':elementId/va-confirm')
   @RequirePermission('element:va-override')
   async confirmVAClass(@Param('elementId') elementId: string, @Body() body: ConfirmVaClassDto, @CurrentUser() user: AuthUser) {
-    await this.elements.assertElementWritable(elementId, user.userId, user.roles);
-    return this.elements.confirmVAClass(elementId, body, user.username);
+    await this.elements.assertElementWritable(elementId, user.userId, user.roles, body.task_id);
+    return this.elements.confirmVAClass(elementId, body, user.username, body.task_id);
   }
 }

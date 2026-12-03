@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { IsArray, IsNumber, IsOptional, IsString, MaxLength, ValidateNested } from 'class-validator';
+import { IsArray, IsBoolean, IsIn, IsNumber, IsOptional, IsString, MaxLength, ValidateNested } from 'class-validator';
 
 /**
  * 要素提交 DTO。
@@ -21,6 +21,21 @@ export class ElementItemDto {
   @IsOptional() @IsNumber() allowance?: number;
   /** 来源：manual（默认）/ ai_assisted（AI 切分接受）。逐条透传，统计采纳率 */
   @IsOptional() @IsString() source?: 'manual' | 'ai_assisted';
+  @IsOptional() @IsString() @MaxLength(36) cycle_id?: string;
+  @IsOptional() @IsString() @MaxLength(36) template_element_id?: string;
+}
+
+export class CycleObservationDto {
+  @IsString() @MaxLength(36) cycle_id!: string;
+  @IsNumber() cycle_no!: number;
+  @IsNumber() start_ms!: number;
+  @IsNumber() end_ms!: number;
+  @IsIn(['normal', 'abnormal', 'incomplete', 'variant']) status!: string;
+  @IsBoolean() include_in_stats!: boolean;
+  @IsOptional() @IsString() @MaxLength(256) reason?: string;
+  @IsOptional() @IsString() @MaxLength(36) cycle_template_id?: string;
+  @IsOptional() @IsString() @MaxLength(128) template_name?: string;
+  @IsOptional() @IsIn(['normal', 'variant']) template_kind?: string;
 }
 
 /** Phase 3 / D1：可选任务上下文。不传 → 服务端 resolveTaskId 自动继承 / legacy 回落 */
@@ -34,7 +49,14 @@ export class SubmitElementsDto extends TaskScopedDto {
   /** 有效循环数（V3 规则的服务端裁决字段，缺失由 V3 报"不足15个"，与 MVP 口径一致） */
   @IsOptional() @IsNumber() cycle_count?: number;
   @IsOptional() @IsNumber() cv?: number;
-  @IsOptional() @IsString() video_id?: string;
+  /** Explicit null means no persistent source asset; omission keeps the legacy manual sentinel. */
+  @IsOptional() @IsString() video_id?: string | null;
+  @IsOptional() @IsString() @MaxLength(256) sample_override_reason?: string;
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => CycleObservationDto)
+  cycles?: CycleObservationDto[];
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => ElementItemDto)
@@ -45,11 +67,11 @@ export class ImportCsvDto extends TaskScopedDto {
   @IsString() csv!: string;
 }
 
-export class UpdateVaClassDto {
+export class UpdateVaClassDto extends TaskScopedDto {
   @IsString() va_class!: string;
   @IsString() reason!: string;
 }
 
-export class ConfirmVaClassDto {
+export class ConfirmVaClassDto extends TaskScopedDto {
   @IsOptional() @IsString() va_class?: string;
 }

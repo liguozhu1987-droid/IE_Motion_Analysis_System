@@ -1,19 +1,28 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
-import { DataSource } from 'typeorm';
+import { DataSource, In } from 'typeorm';
+import { randomUUID } from 'node:crypto';
 import { Element } from '../../entities/element.entity';
 import { Station } from '../../entities/station.entity';
+import { CycleObservation } from '../../entities/cycle-observation.entity';
+import { CycleTemplate } from '../../entities/cycle-template.entity';
+import { CycleTemplateElement } from '../../entities/cycle-template-element.entity';
+import { DecompositionTask } from '../../entities/decomposition-task.entity';
+import { AuditService } from '../../audit/audit.service';
 import { RulesService } from '../../core/rules/rules.service';
 import { StationsService } from '../stations/stations.service';
 import { ElementRepository } from './element.repository';
 import { computeStd, validateSubmission, ValidateInput } from './validation';
-import { ElementItemDto, SubmitElementsDto } from './dto';
+import { CycleObservationDto, ElementItemDto, SubmitElementsDto } from './dto';
 import { ELEMENT_TYPES, HANDS, VA_CLASSES, elementId, taskElementId, round2, round3, stripVaMarker, today } from '../../core/shared/util';
 import { parseCsv, toCsv } from '../../core/shared/csv';
 import { currentTenantId } from '../../tenant/tenant-context';
 import { DataScope } from '../../auth/auth-user.interface';
+import { AuthUser } from '../../auth/auth-user.interface';
+import { hasFullAccess } from '../../rbac/full-access';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 import { scopeMarker, withTask } from '../../core/task-scope/task-scope';
+import { computeCycleMetrics, requiredCycleSamples, type CycleMetrics, type CycleSamplePolicy } from './cycle-metrics';
 
 /**
  * 要素分解服务（MVP elements/service.js 1:1 平移）。
@@ -29,6 +38,7 @@ export class ElementsService {
     private readonly stations: StationsService,
     private readonly rules: RulesService,
     private readonly scope: TaskScopeService,
+    private readonly audit: AuditService,
   ) {
     this.repo = new ElementRepository(ds);
   }
@@ -60,12 +70,25 @@ export class ElementsService {
   /** 取要素：默认当前版本；version 指定时取历史版本（跨循环/上一版复用要素的数据源） */
   async list(stationId: string, version?: number, taskId?: string | null) {
     const station = await this.stations.get(stationId);
-    const target = Number.isFinite(version) && (version as number) > 0 ? (version as number) : station.version;
     const scope = await this.scope.resolveCurrent(stationId, taskId);
+    let target = Number.isFinite(version) && (version as number) > 0 ? (version as number) : station.version;
+    if (scope.task_id) {
+      const member = await this.ds.getRepository('t_task_station').findOne({
+        where: { tenant_id: currentTenantId() ?? 'DEFAULT', task_id: scope.task_id, station_id: stationId },
+      } as any);
+      if (!member) throw new NotFoundException(`工位 ${stationId} 不属于任务 ${scope.task_no ?? scope.task_id}`);
+      if (!version) target = Number(member.bol_version) || station.version;
+    }
     const elements = await this.repo.find(
       withTask({ station_id: stationId, bol_version: target }, scope),
       { order: { seq: 'ASC' } },
     );
+    const cycles = scope.task_id
+      ? await this.ds.getRepository(CycleObservation).find({
+        where: { tenant_id: currentTenantId() ?? 'DEFAULT', task_id: scope.task_id, station_id: stationId, bol_version: target },
+        order: { cycle_no: 'ASC' },
+      })
+      : [];
     /* 版本线（2026-11-22）：当前版本属于 AI 线还是人工线，以及线内编号。
        前端据此显示 M-01 / A-01，并在 AI 版本上禁用「提交」（防人工内容写进 AI 版本）。 */
     const versions = await this.stations.versions(stationId, scope.task_id ?? undefined);
@@ -74,17 +97,198 @@ export class ElementsService {
       station_id: stationId, version: target, current_version: station.version, elements,
       version_line: cur?.line ?? 'manual',
       line_version: cur?.line_no ?? 1,
+      cycles,
       versions,
       task_scope: scopeMarker(scope),
     };
   }
 
+  private samplePolicy(): CycleSamplePolicy {
+    const policy = this.rules.getActive('cycle_sample_policy').json;
+    return {
+      min_cycles: Number(policy.min_cycles),
+      cv_threshold: Number(policy.cv_threshold),
+      high_cv_min_cycles: Number(policy.high_cv_min_cycles),
+    };
+  }
+
+  private async canOverrideSamples(user: AuthUser | undefined, taskId?: string | null): Promise<boolean> {
+    if (!user) return false;
+    if (hasFullAccess(user.roles)) return true;
+    if (!taskId) return false;
+    const task = await this.ds.getRepository(DecompositionTask).findOne({
+      where: { tenant_id: currentTenantId() ?? 'DEFAULT', task_id: taskId },
+    } as any);
+    return task?.owner_user_id === user.userId;
+  }
+
+  private async validateCyclePayload(
+    payload: SubmitElementsDto,
+    taskId: string | null | undefined,
+    user?: AuthUser,
+    stationId?: string,
+  ): Promise<{ errors: { code: string; message: string; element_seq?: number | null }[]; warnings: { code: string; message: string }[]; metrics: CycleMetrics | null }> {
+    const cycles = payload.cycles ?? [];
+    if (cycles.length === 0) return { errors: [], warnings: [], metrics: null };
+
+    const errors: { code: string; message: string; element_seq?: number | null }[] = [];
+    const warnings: { code: string; message: string }[] = [];
+    const ids = new Set<string>();
+    const numbers = new Set<number>();
+    const ordered = [...cycles].sort((a, b) => Number(a.start_ms) - Number(b.start_ms));
+    for (let index = 0; index < ordered.length; index += 1) {
+      const cycle = ordered[index];
+      if (!cycle.cycle_id.trim() || ids.has(cycle.cycle_id)) {
+        errors.push({ code: 'CYCLE', message: `第 ${index + 1} 个循环缺少唯一编号` });
+      }
+      ids.add(cycle.cycle_id);
+      if (!Number.isInteger(cycle.cycle_no) || cycle.cycle_no < 1 || numbers.has(cycle.cycle_no)) {
+        errors.push({ code: 'CYCLE', message: `循环序号 ${cycle.cycle_no} 必须是唯一正整数` });
+      }
+      numbers.add(cycle.cycle_no);
+      if (!Number.isInteger(cycle.start_ms) || cycle.start_ms < 0
+        || !Number.isInteger(cycle.end_ms) || cycle.end_ms <= cycle.start_ms) {
+        errors.push({ code: 'CYCLE', message: `循环 ${cycle.cycle_no} 的起止时间无效` });
+      }
+      if (index > 0 && Number(ordered[index - 1].end_ms) > Number(cycle.start_ms)) {
+        errors.push({ code: 'CYCLE', message: `循环 ${cycle.cycle_no} 与前一循环时间重叠` });
+      }
+      if (cycle.status !== 'normal' && !String(cycle.reason ?? '').trim()) {
+        const statusLabel = cycle.status === 'variant' ? '变体' : cycle.status === 'abnormal' ? '异常' : '未完成';
+        errors.push({ code: 'CYCLE', message: `循环 ${cycle.cycle_no} 标记为${statusLabel}时必须填写原因` });
+      }
+      if (cycle.template_name && !payload.elements.some((el) => el.cycle_id === cycle.cycle_id)) {
+        errors.push({ code: 'CYCLE', message: `循环 ${cycle.cycle_no} 没有要素，不能保存为空模板` });
+      }
+    }
+
+    const byId = new Map(cycles.map((cycle) => [cycle.cycle_id, cycle]));
+    for (const element of payload.elements) {
+      const cycle = element.cycle_id ? byId.get(element.cycle_id) : undefined;
+      if (!cycle) {
+        errors.push({ code: 'CYCLE', element_seq: element.seq ?? null, message: `要素 #${element.seq ?? '?'} 未归属到任何循环` });
+        continue;
+      }
+      const start = Number(element.start_ms);
+      const end = start + Math.round(Number(element.dur_s) * 1000);
+      if (start < Number(cycle.start_ms) || end > Number(cycle.end_ms)) {
+        errors.push({ code: 'CYCLE', element_seq: element.seq ?? null, message: `要素 #${element.seq ?? '?'} 超出循环 ${cycle.cycle_no} 的时间范围` });
+      }
+    }
+
+    const station = stationId ? await this.stations.get(stationId) : null;
+    const visibleStations = station && user
+      ? await this.stations.listVisible(station.line_id, user.userId, user.roles, user.dataScope)
+      : [];
+    const visibleStationIds = new Set((visibleStations ?? []).map((item: any) => item.station_id));
+    for (const cycle of cycles) {
+      if (!cycle.cycle_template_id) continue;
+      const template = await this.ds.getRepository(CycleTemplate).findOne({
+        where: {
+          tenant_id: currentTenantId() ?? 'DEFAULT',
+          cycle_template_id: cycle.cycle_template_id,
+          is_active: 1,
+        },
+      });
+      if (!template || !visibleStationIds.has(template.station_id)) {
+        errors.push({ code: 'CYCLE', message: `循环 ${cycle.cycle_no} 使用的模板不存在或不在当前用户可见范围` });
+      }
+    }
+
+    if (!taskId) {
+      errors.push({ code: 'CYCLE', message: '循环观察必须归属到一个分解任务，当前任务上下文缺失' });
+    }
+    if (cycles.some((cycle) => cycle.template_name && cycle.cycle_template_id)) {
+      errors.push({ code: 'CYCLE', message: '保存新模板与选择已有模板不能同时用于同一循环' });
+    }
+    const metricElements = payload.elements.map((element) => ({
+      ...element,
+      std_time: computeStd(
+        Number(element.dur_s),
+        Number(element.rating ?? 1),
+        Number(element.allowance ?? 0.15),
+      ),
+    }));
+    const metrics = computeCycleMetrics(cycles, metricElements as any[]);
+    if (metrics.sample_count === 0) {
+      errors.push({ code: 'V3', message: '没有纳入统计的有效循环；请至少保留一个有效循环，异常/未完成循环可排除但不会计入 CT' });
+      return { errors, warnings, metrics };
+    }
+    const policy = this.samplePolicy();
+    const required = requiredCycleSamples(metrics, policy);
+    if (metrics.sample_count < required) {
+      const reason = String(payload.sample_override_reason ?? '').trim();
+      if (!reason) {
+        errors.push({
+          code: 'V3',
+          message: `有效循环 ${metrics.sample_count} 个，${metrics.cv !== null && metrics.cv > policy.cv_threshold
+            ? `CV=${metrics.cv} 高于 ${policy.cv_threshold}，建议至少 ${required} 个`
+            : `样本不足 ${required} 个`}；负责人/管理员可填写原因后覆盖，草稿不会丢失`,
+        });
+      } else if (!(await this.canOverrideSamples(user, taskId))) {
+        errors.push({ code: 'V3', message: '样本不足覆盖仅允许任务负责人或系统管理员操作' });
+      } else {
+        warnings.push({ code: 'W_SAMPLE_OVERRIDE', message: `样本不足已由授权人员说明原因并覆盖：${reason}` });
+      }
+    } else if (payload.sample_override_reason?.trim()) {
+      warnings.push({ code: 'W_SAMPLE_OVERRIDE', message: '样本已达标，本次无需使用覆盖理由' });
+    }
+    return { errors, warnings, metrics };
+  }
+
+  async listTemplates(stationId: string, user: AuthUser, taskId?: string | null) {
+    const station = await this.stations.get(stationId);
+    const scope = await this.scope.resolveCurrent(stationId, taskId);
+    const visible = await this.stations.listVisible(station.line_id, user.userId, user.roles, user.dataScope);
+    const visibleIds = (visible ?? []).map((item: any) => item.station_id).filter(Boolean);
+    if (!visibleIds.includes(stationId)) throw new NotFoundException(`工位 ${stationId} 不在当前用户可见范围`);
+    const templates = await this.ds.getRepository(CycleTemplate).find({
+      where: {
+        tenant_id: currentTenantId() ?? 'DEFAULT',
+        station_id: In(visibleIds),
+        is_active: 1,
+      } as any,
+      order: { created_at: 'DESC' },
+    });
+    const ids = templates.map((template) => template.cycle_template_id);
+    const elements = ids.length
+      ? await this.ds.getRepository(CycleTemplateElement).find({
+        where: { cycle_template_id: In(ids) },
+        order: { step_no: 'ASC' },
+      })
+      : [];
+    const elementsByTemplate = new Map<string, CycleTemplateElement[]>();
+    for (const element of elements) {
+      const rows = elementsByTemplate.get(element.cycle_template_id) ?? [];
+      rows.push(element);
+      elementsByTemplate.set(element.cycle_template_id, rows);
+    }
+    return templates.map((template) => ({
+      ...template,
+      same_task: template.task_id === scope.task_id,
+      same_station: template.station_id === stationId,
+      elements: elementsByTemplate.get(template.cycle_template_id) ?? [],
+    }));
+  }
+
   /** 干跑校验（不落库）：前端"提交前预检"用 */
-  async validate(stationId: string, payload: SubmitElementsDto) {
+  async validate(stationId: string, payload: SubmitElementsDto, user?: AuthUser) {
     await this.stations.get(stationId); // 工位不存在 → 404
-    const input: ValidateInput = { elements: payload.elements as any[], cycle_count: payload.cycle_count, cv: payload.cv };
-    const { errors, warnings } = validateSubmission(input, this.defaultVaMap(), this.typeFormats());
-    return { ok: errors.length === 0, errors, warnings };
+    const taskScope = await this.scope.resolveCurrent(stationId, payload.task_id);
+    const policy = this.samplePolicy();
+    const input: ValidateInput = {
+      elements: payload.elements as any[],
+      cycle_count: payload.cycles?.length ? policy.min_cycles : payload.cycle_count,
+      cv: payload.cycles?.length ? 0 : payload.cv,
+      min_cycles: policy.min_cycles,
+      cv_threshold: policy.cv_threshold,
+      high_cv_min_cycles: policy.high_cv_min_cycles,
+    };
+    const result = validateSubmission(input, this.defaultVaMap(), this.typeFormats());
+    const cycleResult = await this.validateCyclePayload(payload, taskScope.task_id, user, stationId);
+    const errors = [...result.errors, ...cycleResult.errors];
+    const warnings = [...result.warnings, ...cycleResult.warnings];
+    return { ok: errors.length === 0, errors, warnings, cycle_metrics: cycleResult.metrics };
   }
 
   /**
@@ -104,10 +308,14 @@ export class ElementsService {
    * 且会连带触发该工位 CT 重算（recalcCt）——等于间接改写他人工位的分析结论。
    * 现按 element_id 反查所属工位 → 走 assertWritable（owner / editor 协作者 / admin）。
    */
-  async assertElementWritable(elementId: string, userId: string, roles: string[]) {
+  async assertElementWritable(elementId: string, userId: string, roles: string[], taskId?: string | null) {
     const element = await this.repo.findOne({ element_id: elementId });
     if (!element) throw new NotFoundException(`要素 ${elementId} 不存在`);
     await this.stations.assertWritable(element.station_id, userId, roles);
+    const scope = await this.scope.assertWritable(element.station_id, taskId);
+    if (element.task_id !== scope.task_id) {
+      throw new NotFoundException(`要素 ${elementId} 不属于当前任务`);
+    }
     return element;
   }
 
@@ -124,20 +332,53 @@ export class ElementsService {
    * 提交分解（事务：清当前版本 → 写入 → 重算 CT → 回写工位；文档01 §10）。
    * 写守卫：bol_version 必须等于工位当前 version（封存版本只读）。
    */
-  async submit(stationId: string, payload: SubmitElementsDto, user: string, taskId?: string | null) {
+  async submit(
+    stationId: string,
+    payload: SubmitElementsDto,
+    user: string,
+    taskId?: string | null,
+    actor?: AuthUser,
+  ) {
     const station = await this.stations.get(stationId);
-    const version = station.version;
     // Phase 3 / D1：显式任务优先（body.task_id / 参数），否则自动继承 / legacy 回落
-    const scope = await this.scope.resolveCurrent(stationId, taskId ?? payload.task_id);
-    if (payload.bol_version !== undefined && Number(payload.bol_version) !== version) {
+    const scope = await this.scope.assertWritable(stationId, taskId ?? payload.task_id);
+    let version = station.version;
+    if (scope.task_id) {
+      const member = await this.ds.getRepository('t_task_station').findOne({
+        where: { tenant_id: currentTenantId() ?? 'DEFAULT', task_id: scope.task_id, station_id: stationId },
+      } as any);
+      if (!member) throw new ConflictException(`工位 ${stationId} 不属于任务 ${scope.task_no ?? scope.task_id}`);
+      version = payload.bol_version !== undefined
+        ? Number(payload.bol_version)
+        : Number(member.bol_version) || station.version;
+      const selected = Number(member.bol_version) || station.version;
+      if (version !== selected) {
+        const taskVersions = await this.ds.getRepository(Element).find({
+          where: { tenant_id: currentTenantId() ?? 'DEFAULT', task_id: scope.task_id, station_id: stationId } as any,
+        });
+        const max = taskVersions.reduce((m, row) => Math.max(m, Number(row.bol_version) || 0), 0);
+        const existingCandidate = taskVersions.some((row) => Number(row.bol_version) === version);
+        if (!existingCandidate && version !== Math.max(selected, max) + 1) {
+          throw new ConflictException(`只能提交已选分析依据 v${selected} 或新建下一修订 v${Math.max(selected, max) + 1}`);
+        }
+      }
+    } else if (payload.bol_version !== undefined && Number(payload.bol_version) !== version) {
       throw new ConflictException(`只能提交当前版本 v${version}（封存版本只读）`);
     }
 
-    const { errors, warnings } = validateSubmission(
-      { elements: payload.elements as any[], cycle_count: payload.cycle_count, cv: payload.cv },
+    const { errors: baseErrors, warnings: baseWarnings } = validateSubmission(
+      {
+        elements: payload.elements as any[],
+        cycle_count: payload.cycles?.length ? this.samplePolicy().min_cycles : payload.cycle_count,
+        cv: payload.cycles?.length ? 0 : payload.cv,
+        ...this.samplePolicy(),
+      },
       this.defaultVaMap(),
       this.typeFormats(),
     );
+    const cycleResult = await this.validateCyclePayload(payload, scope.task_id, actor, stationId);
+    const errors = [...baseErrors, ...cycleResult.errors];
+    const warnings = [...baseWarnings, ...cycleResult.warnings];
     if (errors.length) {
       // 业务校验失败：携带 V 编码错误清单（前端逐条定位），与 MVP 契约一致
       throw new BadRequestException({ message: '提交被拦截：请修正以下问题后重新提交', errors, warnings });
@@ -171,6 +412,85 @@ export class ElementsService {
     const result = await this.repo.transaction(async (mgr) => {
       // A-103-1：delete 必须带 task_id —— 否则提交 T1 会连坐删掉同工位同版本的 T2 要素
       await mgr.delete(Element, withTask({ station_id: stationId, bol_version: version, tenant_id: tenantId }, scope));
+      if (scope.task_id) {
+        await mgr.delete(CycleObservation, {
+          tenant_id: tenantId, task_id: scope.task_id, station_id: stationId, bol_version: version,
+        });
+      }
+
+      const templateIdByCycle = new Map<string, string>();
+      const templateElementIdByItem = new Map<ElementItemDto, string>();
+      if (payload.cycles?.length && scope.task_id) {
+        for (const cycle of payload.cycles) {
+          let templateId = cycle.cycle_template_id ?? null;
+          if (cycle.template_name?.trim()) {
+            const existing = await mgr.find(CycleTemplate, {
+              where: {
+                tenant_id: tenantId,
+                task_id: scope.task_id,
+                station_id: stationId,
+                template_name: cycle.template_name.trim(),
+              },
+            } as any);
+            const revision = existing.reduce((max, row) => Math.max(max, Number(row.revision) || 0), 0) + 1;
+            if (existing.length) {
+              await mgr.update(CycleTemplate, { cycle_template_id: In(existing.map((row) => row.cycle_template_id)) } as any, { is_active: 0 });
+            }
+            templateId = randomUUID();
+            await mgr.save(mgr.create(CycleTemplate, {
+              cycle_template_id: templateId,
+              tenant_id: tenantId,
+              task_id: scope.task_id,
+              station_id: stationId,
+              source_bol_version: version,
+              template_name: cycle.template_name.trim(),
+              template_kind: cycle.template_kind ?? 'normal',
+              revision,
+              is_active: 1,
+              created_by: actor?.userId ?? user,
+            }));
+            const cycleElements = sorted.filter((element) => element.cycle_id === cycle.cycle_id);
+            for (let step = 0; step < cycleElements.length; step += 1) {
+              const element = cycleElements[step];
+              const templateElementId = randomUUID();
+              templateElementIdByItem.set(element, templateElementId);
+              await mgr.save(mgr.create(CycleTemplateElement, {
+                template_element_id: templateElementId,
+                cycle_template_id: templateId,
+                step_no: step + 1,
+                offset_ms: Math.round(Number(element.start_ms) - Number(cycle.start_ms)),
+                dur_s: round2(Number(element.dur_s)),
+                hand: element.hand,
+                type: element.type,
+                desc: String(element.desc ?? '').trim().slice(0, 120),
+                va_class: element.va_class ?? defaults[element.type] ?? 'RNVA',
+                rating: round3(Number(element.rating ?? 1)),
+                allowance: round3(Number(element.allowance ?? 0.15)),
+              }));
+            }
+          }
+          if (templateId) templateIdByCycle.set(cycle.cycle_id, templateId);
+        }
+
+        for (const cycle of payload.cycles) {
+          await mgr.save(mgr.create(CycleObservation, {
+            cycle_id: cycle.cycle_id,
+            tenant_id: tenantId,
+            task_id: scope.task_id,
+            station_id: stationId,
+            bol_version: version,
+            cycle_no: cycle.cycle_no,
+            start_ms: Math.round(cycle.start_ms),
+            end_ms: Math.round(cycle.end_ms),
+            status: cycle.status,
+            include_in_stats: cycle.include_in_stats ? 1 : 0,
+            reason: cycle.reason?.trim().slice(0, 256) || null,
+            cycle_template_id: templateIdByCycle.get(cycle.cycle_id) ?? cycle.cycle_template_id ?? null,
+            created_by: actor?.userId ?? user,
+          }));
+        }
+      }
+
       for (let i = 0; i < sorted.length; i += 1) {
         const el = sorted[i];
         const seq = i + 1;
@@ -195,30 +515,57 @@ export class ElementsService {
           va_class: el.va_class ?? defaults[el.type] ?? 'RNVA',
           outlier_flag: Number(el.outlier_flag) === 1 ? 1 : 0,
           outlier_reason: Number(el.outlier_flag) === 1 ? String(el.outlier_reason ?? '').slice(0, 100) : null,
-          video_id: payload.video_id ?? 'manual',
+          video_id: payload.video_id !== undefined ? payload.video_id : 'manual',
           source: (el.source === 'ai_assisted' ? 'ai_assisted' : 'manual'),
           rating,
           allowance,
           std_time: computeStd(el.dur_s as number, rating, allowance),
           bol_version: version,
+          cycle_id: el.cycle_id ?? null,
+          template_element_id: templateElementIdByItem.get(el) ?? el.template_element_id ?? null,
         });
         await mgr.save(row);
       }
-      /* [task-scope:compat] 工位级 CT 是 t_station.ct 单值，Phase 3 不改 CT 模型
-         （t_task_station.ct_snapshot 的按任务落库属后续范围），故此处仍按工位聚合，
-         与 StationsService.recalcCt 口径一致；显式标注为兼容路径，不是漏改。 */
-      const agg = await mgr.createQueryBuilder(Element, 'e')
+      const legacyAgg = payload.cycles?.length ? null : await mgr.createQueryBuilder(Element, 'e')
         .select('COALESCE(SUM(e.std_time), 0)', 'ct')
         .where('e.station_id = :sid AND e.bol_version = :ver AND e.outlier_flag = 0 AND e.tenant_id = :tid',
           { sid: stationId, ver: version, tid: tenantId })
         .getRawOne();
-      const ct = round2(Number(agg?.ct ?? 0));
+      const ct = payload.cycles?.length
+        ? Number(cycleResult.metrics?.standard_ct_average ?? 0)
+        : round2(Number(legacyAgg?.ct ?? 0));
       await mgr.update(Station, { station_id: stationId, tenant_id: tenantId }, { ct, updated_by: user, updated_at: new Date() });
-      return { ct, count: sorted.length };
+      if (scope.task_id) {
+        await mgr.update('t_task_station',
+          { tenant_id: tenantId, task_id: scope.task_id, station_id: stationId } as any,
+          { ct_snapshot: ct } as any);
+      }
+      return { ct, count: sorted.length, cycle_metrics: cycleResult.metrics };
     });
+
+    if (payload.sample_override_reason?.trim() && cycleResult.metrics
+      && cycleResult.metrics.sample_count < requiredCycleSamples(cycleResult.metrics, this.samplePolicy())
+      && actor) {
+      this.audit.record(
+        actor,
+        'cycle.sample_override',
+        'cycle_analysis',
+        `${stationId}:v${version}`,
+        null,
+        {
+          reason: payload.sample_override_reason.trim(),
+          sample_count: cycleResult.metrics.sample_count,
+          required_count: requiredCycleSamples(cycleResult.metrics, this.samplePolicy()),
+          cv: cycleResult.metrics.cv,
+        },
+        '-',
+        scope.task_id,
+      );
+    }
 
     return {
       station_id: stationId, version, ct: result.ct, element_count: result.count,
+      cycle_metrics: result.cycle_metrics,
       warnings: warnings ?? [], task_scope: scopeMarker(scope),
     };
   }
@@ -310,7 +657,7 @@ export class ElementsService {
     // A-103-4：CSV 模板列逐字不变，任务号由请求上下文注入（不新增列、不破坏回导闭环）
     return this.submit(
       stationId,
-      { bol_version: station.version, cycle_count: 15, cv: 0, video_id: 'excel-import', elements, task_id: taskId ?? undefined } as SubmitElementsDto,
+      { cycle_count: 15, cv: 0, video_id: 'excel-import', elements, task_id: taskId ?? undefined } as SubmitElementsDto,
       user,
       taskId,
     );
@@ -335,9 +682,13 @@ export class ElementsService {
   }
 
   /** 人工改判：写 va_class + desc 结构化标记（文档02 §2.2 同格式），封存版本拒绝写入 */
-  async updateVAClass(elementIdValue: string, payload: { va_class: string; reason: string }, user: string) {
+  async updateVAClass(elementIdValue: string, payload: { va_class: string; reason: string }, user: string, taskId?: string | null) {
     const element = await this.repo.findOne({ element_id: elementIdValue });
     if (!element) throw new NotFoundException(`要素 ${elementIdValue} 不存在`);
+    const scope = await this.scope.assertWritable(element.station_id, taskId);
+    if (element.task_id !== scope.task_id) {
+      throw new NotFoundException(`要素 ${elementIdValue} 不属于当前任务`);
+    }
     const station = await this.stations.get(element.station_id);
     if (element.bol_version !== station.version) {
       throw new ConflictException(`v${element.bol_version} 已封存只读，不能改判`);
@@ -350,14 +701,18 @@ export class ElementsService {
     const marker = `[VA改判|原:${element.va_class}|新:${next}|理由:${reason}|人:${who}|${today()}]`;
     const desc = `${stripVaMarker(element.desc)} ${marker}`.slice(0, 120);
     await this.repo.update({ element_id: elementIdValue }, { va_class: next, desc });
-    const ct = await this.stations.recalcCt(station.station_id, user);
+    const ct = await this.stations.recalcCt(station.station_id, user, taskId);
     return { element_id: elementIdValue, va_class: next, desc, ct };
   }
 
   /** 确认暂定归类（接受规则建议值并留痕），封存版本拒绝写入 */
-  async confirmVAClass(elementIdValue: string, payload: { va_class?: string }, user: string) {
+  async confirmVAClass(elementIdValue: string, payload: { va_class?: string }, user: string, taskId?: string | null) {
     const element = await this.repo.findOne({ element_id: elementIdValue });
     if (!element) throw new NotFoundException(`要素 ${elementIdValue} 不存在`);
+    const scope = await this.scope.assertWritable(element.station_id, taskId);
+    if (element.task_id !== scope.task_id) {
+      throw new NotFoundException(`要素 ${elementIdValue} 不属于当前任务`);
+    }
     const station = await this.stations.get(element.station_id);
     if (element.bol_version !== station.version) {
       throw new ConflictException(`v${element.bol_version} 已封存只读，不能确认`);
@@ -367,7 +722,7 @@ export class ElementsService {
     const marker = `[VA确认|类:${value}|人:${who}|${today()}]`;
     const desc = `${stripVaMarker(element.desc)} ${marker}`.slice(0, 120);
     await this.repo.update({ element_id: elementIdValue }, { va_class: value, desc });
-    const ct = await this.stations.recalcCt(station.station_id, user);
+    const ct = await this.stations.recalcCt(station.station_id, user, taskId);
     return { element_id: elementIdValue, va_class: value, desc, ct };
   }
 }

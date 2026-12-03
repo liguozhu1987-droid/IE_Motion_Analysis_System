@@ -1,7 +1,9 @@
-import { NotFoundException } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { DataSource, In } from 'typeorm';
 import { AuthUser } from '../../auth/auth-user.interface';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
+import { TaskMember } from '../../entities/task-member.entity';
+import { hasFullAccess } from '../../rbac/full-access';
 
 /**
  * Phase 3 / Wave 1 · 分解任务上下文（D1 冻结口径）。
@@ -23,9 +25,11 @@ export interface TaskScope {
   task_no: string | null;
   source: TaskScopeSource;
   fallback: boolean;
+  blocked?: boolean;
 }
 
 export const NO_SCOPE: TaskScope = { task_id: null, task_no: null, source: 'none', fallback: true };
+export const BLOCKED_SCOPE: TaskScope = { task_id: null, task_no: null, source: 'none', fallback: false, blocked: true };
 
 export function scopeOf(t: DecompositionTask, source: TaskScopeSource): TaskScope {
   return {
@@ -43,6 +47,7 @@ export function withTask<T extends Record<string, any>>(where: T, scope: TaskSco
 
 /** 内存侧过滤（dashboard / lines 一次取回后按工位分组时用） */
 export function matchesTask(el: { task_id?: string | null }, scope: TaskScope): boolean {
+  if (scope.blocked) return false;
   return !scope.task_id || String(el.task_id ?? '') === String(scope.task_id);
 }
 
@@ -60,5 +65,57 @@ export async function findReadableTask(ds: DataSource, taskId: string, user: Aut
     where: { task_id: taskId, tenant_id: user.tenantId },
   } as any);
   if (!t || String(t.tenant_id) !== String(user.tenantId)) throw new NotFoundException('分解任务不存在');
+  if (
+    hasFullAccess(user.roles)
+    || t.round_type === 'legacy'
+    || t.owner_user_id === user.userId
+    || t.created_by === user.username
+  ) return t;
+  const member = await ds.getRepository(TaskMember).findOne({
+    where: { task_id: taskId, user_id: user.userId, tenant_id: user.tenantId, status: 'active' },
+  } as any);
+  if (!member) throw new NotFoundException('分解任务不存在');
   return t;
+}
+
+export async function readableTasks(
+  ds: DataSource,
+  tasks: DecompositionTask[],
+  user: AuthUser,
+): Promise<DecompositionTask[]> {
+  if (tasks.length === 0) return [];
+  const sameTenant = tasks.filter((task) => String(task.tenant_id) === String(user.tenantId));
+  if (hasFullAccess(user.roles)) return sameTenant;
+  const ids = sameTenant.map((task) => task.task_id);
+  let memberships: TaskMember[];
+  try {
+    memberships = await ds.getRepository(TaskMember).find({
+      where: { task_id: In(ids), user_id: user.userId, tenant_id: user.tenantId, status: 'active' },
+    } as any);
+  } catch {
+    throw new ForbiddenException('无法校验任务成员权限');
+  }
+  const memberIds = new Set(memberships.map((member) => member.task_id));
+  return sameTenant.filter((task) =>
+    task.round_type === 'legacy'
+    || task.owner_user_id === user.userId
+    || task.created_by === user.username
+    || memberIds.has(task.task_id));
+}
+
+export async function assertTaskOperable(ds: DataSource, taskId: string, user: AuthUser): Promise<DecompositionTask> {
+  const task = await findReadableTask(ds, taskId, user);
+  if (hasFullAccess(user.roles) || task.owner_user_id === user.userId) return task;
+  let member: TaskMember | null;
+  try {
+    member = await ds.getRepository(TaskMember).findOne({
+      where: { task_id: taskId, user_id: user.userId, tenant_id: user.tenantId, status: 'active' },
+    } as any);
+  } catch {
+    throw new ForbiddenException('无法校验任务成员权限');
+  }
+  if (member?.member_role !== 'operator') {
+    throw new ForbiddenException('当前任务成员为只读角色，不能执行此操作');
+  }
+  return task;
 }

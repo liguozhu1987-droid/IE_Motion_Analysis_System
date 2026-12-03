@@ -3,13 +3,14 @@ import { api, ApiError, type BenefitParamsLine, type CompareResult, type Decompo
 import { useAuth } from '../auth';
 import AiCallBanner from '../components/AiCallBanner';
 import SelectMenu from '../components/SelectMenu';
+import { getCurrentTaskId, taskRouteHref } from '../taskContext';
 
 /**
  * 改善前后对比 + 收益参数设置（v3.0：benefit-params 按线 lines[] 整体读写）。
  * 保存策略：先拉全量 lines → 替换/追加本线条目 → 整体 POST（后端为整体替换语义）。
  * Phase 3 #107：可选对比任务上下文（compare?task_id=）；不传时行为逐字不变。
  */
-export default function ComparePage({ stationId }: { stationId: string }) {
+export default function ComparePage({ stationId, taskId: initialTaskId }: { stationId: string; taskId?: string }) {
   const { can, user } = useAuth();
   const [data, setData] = useState<CompareResult | null>(null);
   const [needsRetest, setNeedsRetest] = useState(false);
@@ -24,7 +25,7 @@ export default function ComparePage({ stationId }: { stationId: string }) {
   const [interpBusy, setInterpBusy] = useState(false);
   /* #107：本工位可参与的任务 + 当前对比任务（'' = 默认兼容模式） */
   const [tasks, setTasks] = useState<DecompositionTask[]>([]);
-  const [taskId, setTaskId] = useState('');
+  const [taskId, setTaskId] = useState(initialTaskId ?? getCurrentTaskId());
   /** v3.67：对比来源线（'' = 自动选同一来源线内最近两版） */
   const [source, setSource] = useState<'manual' | 'ai_assisted' | ''>('');
   const [availableLines, setAvailableLines] = useState<NonNullable<CompareResult['available_lines']>>([]);
@@ -32,6 +33,10 @@ export default function ComparePage({ stationId }: { stationId: string }) {
   const [blocked, setBlocked] = useState<{ code?: string; message: string } | null>(null);
 
   const canSaveParams = can('settings:benefit-write');
+
+  useEffect(() => {
+    setTaskId(initialTaskId ?? getCurrentTaskId());
+  }, [initialTaskId, stationId]);
 
   useEffect(() => {
     let alive = true;
@@ -127,7 +132,7 @@ export default function ComparePage({ stationId }: { stationId: string }) {
           该工位尚无复测版本（只有v1），无法对比。<br />
           流程：改善实施 → 在分解工作台点“开始复测”（封存旧版）→ 提交复测分解 → 回到本页。
           <div className="row" style={{ justifyContent: 'center', marginTop: 12 }}>
-            <a className="btn primary" href={`#/workbench/${stationId}`}>去开始复测</a>
+            <a className="btn primary" href={taskRouteHref(`#/workbench/${encodeURIComponent(stationId)}`, taskId)}>去开始复测</a>
           </div>
         </div>
       </div>
@@ -154,7 +159,7 @@ export default function ComparePage({ stationId }: { stationId: string }) {
             </div>
           )}
           <div className="row" style={{ justifyContent: 'center', marginTop: 14 }}>
-            <a className="btn primary" href={`#/workbench/${stationId}`}>去分解工作台</a>
+            <a className="btn primary" href={taskRouteHref(`#/workbench/${encodeURIComponent(stationId)}`, taskId)}>去分解工作台</a>
           </div>
         </div>
       </div>
@@ -173,7 +178,10 @@ export default function ComparePage({ stationId }: { stationId: string }) {
       <div className="page-head">
         <h1>{data.station.name} · 改善前后对比</h1>
         <span className="sub mono">{data.station.station_id} · v{data.prev.version} → v{data.curr.version} · {data.station.line_id} · {lineLabel}</span>
+        <span className="tag t-blue">第 5 步 / 5</span>
+        <span className="muted" style={{ fontSize: 12 }}>产出：同来源线前后验证 / 收益 · 闭环完成</span>
         <div className="spacer" />
+        <a className="btn sm" href={taskRouteHref(`#/cases/${encodeURIComponent(stationId)}`, taskId)}>回改善闭环</a>
         <button className="btn" onClick={() => window.print()}>打印 / 导出PDF</button>
         {can('compare:read') && <button className="btn primary" disabled={busy || interpBusy} onClick={runInterpret}>{interpBusy ? '解读中…' : 'AI 解读差异'}</button>}
       </div>

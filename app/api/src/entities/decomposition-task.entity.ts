@@ -34,8 +34,8 @@ export class DecompositionTask {
   @Column({ type: 'int', default: 1 }) round_no: number;
   @Column({ type: 'date', nullable: true }) period_start: string | Date | null;
   @Column({ type: 'date', nullable: true }) period_end: string | Date | null;
-  /** active | closed | archived | legacy */
-  @Column({ length: 16, default: 'active' }) status: string;
+  /** draft | active (进行中) | closed (已完成) | archived | legacy */
+  @Column({ length: 16, default: 'draft' }) status: string;
   @Column({ length: 32, nullable: true }) baseline_task_id: string | null;
   /** va_rules / waste_triggers / ecrsa_map / motion_standard 版本指纹 */
   @Column({ length: 128, nullable: true }) rule_versions: string | null;

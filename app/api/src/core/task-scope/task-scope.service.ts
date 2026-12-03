@@ -1,13 +1,14 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, In } from 'typeorm';
 import { AuthUser } from '../../auth/auth-user.interface';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
 import { TaskStation } from '../../entities/task-station.entity';
 import { Station } from '../../entities/station.entity';
-import { NO_SCOPE, TaskScope, TaskScopeSource, findReadableTask, scopeOf } from './task-scope';
-import { markTaskScope } from './task-scope-context';
+import { assertTaskOperable, BLOCKED_SCOPE, NO_SCOPE, TaskScope, TaskScopeSource, findReadableTask, readableTasks, scopeOf } from './task-scope';
+import { currentTaskScope, currentTaskUser, markTaskScope } from './task-scope-context';
 import { currentTenantId } from '../../tenant/tenant-context';
+import { hasFullAccess } from '../../rbac/full-access';
 
 const isActive = (t: DecompositionTask) => String(t.status) === 'active' && t.round_type !== 'legacy';
 const isLegacy = (t: DecompositionTask) => t.round_type === 'legacy';
@@ -19,9 +20,8 @@ const isLegacy = (t: DecompositionTask) => t.round_type === 'legacy';
  * 自动关联任务，若反过来注入 TasksService/StationsService 会形成模块循环依赖。
  * 任务可读性校验仍走 findReadableTask —— 与 TasksService.assertTaskReadable 同一实现。
  *
- * 【兼容保护】自动继承/回落路径的查询整体 try/catch：隔离 SQLite 空库可能没有
- * 任务表，此时降级为 NO_SCOPE（不附加 task_id 条件，行为与改造前完全一致）；
- * 显式 task_id 的 404/400/409 一律不吞，权限语义不打折。
+ * 聚合路径遇到业务异常原样抛出；环境/数据库异常会返回 BLOCKED_SCOPE，避免未解析的任务范围
+ * 变成不带 task_id 条件的开放查询。没有任何任务记录时才走显式 NO_SCOPE 兼容路径。
  */
 @Injectable()
 export class TaskScopeService {
@@ -34,11 +34,85 @@ export class TaskScopeService {
    * 自动继承/回落与显式校验都只依赖 tenantId，故语义与 resolve() 完全一致。
    */
   async resolveCurrent(stationId: string, explicit?: string | null): Promise<TaskScope> {
-    return this.resolve({ tenantId: currentTenantId() ?? 'DEFAULT' } as AuthUser, stationId, explicit);
+    const user = currentTaskUser();
+    if (!user) throw new ForbiddenException('无法校验当前用户的任务访问权限');
+    return this.resolve(user, stationId, explicit);
+  }
+
+  async selectedStationVersion(stationId: string, taskId: string | null, stationVersion?: number): Promise<number> {
+    const fallbackVersion = Number(stationVersion);
+    if (!taskId) {
+      if (!Number.isSafeInteger(fallbackVersion) || fallbackVersion < 1) {
+        throw new ConflictException(`工位 ${stationId} 的当前版本无效`);
+      }
+      return fallbackVersion;
+    }
+
+    const member = await this.ds.getRepository(TaskStation).findOne({
+      where: {
+        tenant_id: currentTenantId() ?? 'DEFAULT',
+        task_id: taskId,
+        station_id: stationId,
+      },
+    } as any);
+    if (!member) throw new NotFoundException(`工位 ${stationId} 不属于任务 ${taskId}`);
+
+    const selectedVersion = Number(member.bol_version);
+    if (!Number.isSafeInteger(selectedVersion) || selectedVersion < 1) {
+      throw new ConflictException(`任务 ${taskId} 中工位 ${stationId} 的分析依据版本无效`);
+    }
+    return selectedVersion;
   }
 
   async resolveForLineCurrent(lineId: string, explicit?: string | null): Promise<TaskScope> {
-    return this.resolveForLine({ tenantId: currentTenantId() ?? 'DEFAULT' } as AuthUser, lineId, explicit);
+    const user = currentTaskUser();
+    if (!user) throw new ForbiddenException('无法校验当前用户的任务访问权限');
+    return this.resolveForLine(user, lineId, explicit);
+  }
+
+  /**
+   * Task-scoped mutation guard. Reads may access closed-task snapshots; writes require
+   * an active task and an active task-station membership. Unscoped legacy writes remain
+   * available only for stations that have never been assigned to a task.
+   */
+  async assertWritable(stationId: string, explicit?: string | null): Promise<TaskScope> {
+    const tenantId = currentTenantId() ?? 'DEFAULT';
+    const user = currentTaskUser();
+    if (!user) throw new ForbiddenException('无法校验当前用户的任务写入权限');
+    const requestScope = currentTaskScope();
+    const taskId = explicit || (requestScope?.source === 'explicit' ? requestScope.task_id : null);
+    if (!taskId) {
+      throw new ConflictException('写入必须指定改善任务 task_id；历史兼容视图为只读');
+    }
+    const scope = await this.resolveCurrent(stationId, taskId);
+    if (scope.task_id) {
+      const task = await assertTaskOperable(this.ds, scope.task_id, user);
+      if (String(task.tenant_id) !== String(tenantId) || task.status !== 'active' || task.round_type === 'legacy') {
+        throw new ConflictException(`任务「${scope.task_no ?? scope.task_id}」不是进行中状态，不能写入`);
+      }
+      const member = await this.ds.getRepository(TaskStation).findOne({
+        where: { tenant_id: tenantId, task_id: task.task_id, station_id: stationId },
+      } as any);
+      if (!member || member.membership_status === 'withdrawn') {
+        throw new ConflictException(`工位 ${stationId} 不是任务 ${task.task_no} 的活动成员，不能写入`);
+      }
+      return scope;
+    }
+    throw new ConflictException(`工位 ${stationId} 不属于有效改善任务，不能写入`);
+  }
+
+  async assertCanAddStation(user: AuthUser, taskId: string, lineId?: string): Promise<DecompositionTask> {
+    const task = await findReadableTask(this.ds, taskId, user);
+    if (task.owner_user_id !== user.userId && !hasFullAccess(user.roles)) {
+      throw new ForbiddenException('只有任务负责人或管理员可以向任务添加工位');
+    }
+    if (lineId && String(task.line_id) !== String(lineId)) {
+      throw new BadRequestException(`任务 ${task.task_no} 不属于产线 ${lineId}`);
+    }
+    if (task.round_type === 'legacy' || !['draft', 'active'].includes(String(task.status))) {
+      throw new ConflictException(`任务 ${task.task_no} 不能纳入新工位`);
+    }
+    return task;
   }
 
   /** 单工位上下文（读/写要素的主入口） */
@@ -58,10 +132,20 @@ export class TaskScopeService {
       }
       scope = scopeOf(t, 'explicit');
     } else {
-      scope = await this.guardAuto(async () => {
-        const tasks = await this.tasksOfLine(user.tenantId, lineId);
-        return this.autoScope(tasks, `产线 ${lineId}`);
-      });
+      const tasks = await this.tasksOfLine(user.tenantId, lineId);
+      const readable = await readableTasks(this.ds, tasks, user);
+      const candidates = readable.filter((task) => !isLegacy(task));
+      if (candidates.length) {
+        throw new ConflictException({
+          message: `产线 ${lineId} 有改善任务，请显式指定 task_id；历史兼容视图为只读`,
+          candidates: candidates.map((t) => ({ task_id: t.task_id, task_no: t.task_no, name: t.name, status: t.status })),
+        });
+      }
+      if (tasks.some((task) => !isLegacy(task))) {
+        throw new ConflictException('该产线存在改善任务，但当前用户无权访问；请联系任务负责人');
+      }
+      const legacy = readable.find(isLegacy);
+      scope = legacy ? scopeOf(legacy, 'legacy-fallback') : NO_SCOPE;
     }
     markTaskScope(scope);
     return scope;
@@ -79,17 +163,18 @@ export class TaskScopeService {
     stations: { station_id: string; tenant_id: string; line_id: string }[],
     explicit?: string | null,
   ): Promise<Map<string, TaskScope>> {
+    const requestUser = currentTaskUser();
+    if (!requestUser) throw new ForbiddenException('无法校验当前用户的任务访问权限');
     let explicitTask: DecompositionTask | null = null;
     if (explicit) {
-      explicitTask = await findReadableTask(this.ds, explicit,
-        { tenantId: currentTenantId() ?? 'DEFAULT' } as AuthUser);
+      explicitTask = await findReadableTask(this.ds, explicit, requestUser);
     }
     const out = new Map<string, TaskScope>();
     for (const s of stations) {
-      const user = { tenantId: s.tenant_id ?? currentTenantId() ?? 'DEFAULT' } as AuthUser;
+      const user = { ...requestUser, tenantId: s.tenant_id ?? currentTenantId() ?? 'DEFAULT' };
       const scope = explicitTask && String(s.line_id) === String(explicitTask.line_id)
         ? scopeOf(explicitTask, 'explicit')
-        : await this.resolve(user, String(s.station_id));
+        : await this.resolveAggregateStation(user, String(s.station_id));
       out.set(String(s.station_id), scope);
     }
     if (out.size) markTaskScope([...out.values()][0]);
@@ -106,52 +191,33 @@ export class TaskScopeService {
     station: { station_id: string; line_id: string; name: string; version: number; ct?: number | null; tt?: number | null },
     explicit?: string | null,
   ): Promise<{ task_id: string | null; linked: boolean; source: TaskScopeSource }> {
-    try {
-      let scope: TaskScope;
-      if (explicit) {
-        const t = await findReadableTask(this.ds, explicit, user);
-        if (String(t.line_id) !== String(station.line_id)) {
-          throw new BadRequestException(`任务 ${t.task_no} 不属于产线 ${station.line_id}`);
-        }
-        scope = scopeOf(t, 'explicit');
-      } else {
-        scope = await this.guardAuto(async () => {
-          const tasks = await this.tasksOfLine(user.tenantId, station.line_id);
-          const active = tasks.filter(isActive);
-          if (active.length === 1) return scopeOf(active[0], 'inherited');
-          // 多生效任务时不臆测归属：回落 legacy 并标注（不返回 409，建工位不应被打断）
-          const legacy = tasks.find(isLegacy);
-          return legacy ? scopeOf(legacy, 'legacy-fallback') : NO_SCOPE;
-        });
-      }
-      if (!scope.task_id) return { task_id: null, linked: false, source: scope.source };
-
-      const repo = this.ds.getRepository(TaskStation);
-      const exists = await repo.findOne({
-        where: { tenant_id: user.tenantId, task_id: scope.task_id, station_id: station.station_id },
-      } as any);
-      if (!exists) {
-        const links = await repo.find({ where: { tenant_id: user.tenantId, task_id: scope.task_id } } as any);
-        const maxSeq = links.reduce((a, l) => Math.max(a, Number(l.seq_no) || 0), 0);
-        await repo.save(repo.create({
-          task_id: scope.task_id,
-          station_id: station.station_id,
-          tenant_id: user.tenantId,
-          station_code_snapshot: station.station_id,
-          station_name_snapshot: station.name,
-          bol_version: Number(station.version) || 1,
-          ct_snapshot: station.ct ?? null,
-          tt_snapshot: station.tt ?? null,
-          seq_no: maxSeq + 1,
-        } as any));
-      }
-      markTaskScope(scope);
-      return { task_id: scope.task_id, linked: true, source: scope.source };
-    } catch (e) {
-      if (e instanceof BadRequestException || e instanceof NotFoundException) throw e;
-      this.log.warn(`新建工位任务关联降级（不阻断建工位）: ${(e as Error).message}`);
-      return { task_id: null, linked: false, source: 'none' };
+    if (!explicit) return { task_id: null, linked: false, source: 'none' };
+    const t = await this.assertCanAddStation(user, explicit, station.line_id);
+    const scope = scopeOf(t, 'explicit');
+    const repo = this.ds.getRepository(TaskStation);
+    const exists = await repo.findOne({
+      where: { tenant_id: user.tenantId, task_id: scope.task_id, station_id: station.station_id },
+    } as any);
+    if (exists?.membership_status === 'withdrawn') {
+      throw new ConflictException(`工位 ${station.station_id} 已退出任务 ${scope.task_no ?? scope.task_id}`);
     }
+    if (!exists) {
+      const links = await repo.find({ where: { tenant_id: user.tenantId, task_id: scope.task_id } } as any);
+      const maxSeq = links.reduce((a, l) => Math.max(a, Number(l.seq_no) || 0), 0);
+      await repo.save(repo.create({
+        task_id: scope.task_id,
+        station_id: station.station_id,
+        tenant_id: user.tenantId,
+        station_code_snapshot: station.station_id,
+        station_name_snapshot: station.name,
+        bol_version: Number(station.version) || 1,
+        ct_snapshot: station.ct ?? null,
+        tt_snapshot: station.tt ?? null,
+        seq_no: maxSeq + 1,
+      } as any));
+    }
+    markTaskScope(scope);
+    return { task_id: scope.task_id, linked: true, source: scope.source };
   }
 
   private async resolveStation(user: AuthUser, stationId: string, explicit?: string | null): Promise<TaskScope> {
@@ -166,40 +232,56 @@ export class TaskScopeService {
       }
       return scopeOf(t, 'explicit');
     }
+    const station = await this.ds.getRepository(Station).findOne({
+      where: { station_id: stationId, tenant_id: user.tenantId },
+    } as any);
+    if (!station) return NO_SCOPE;
+    const all = await this.tasksOfLine(user.tenantId, station.line_id);
+    const readable = await readableTasks(this.ds, all, user);
+    const candidates = readable.filter((task) => !isLegacy(task));
+    if (candidates.length) {
+      throw new ConflictException({
+        message: `工位 ${stationId} 有改善任务，请显式指定 task_id；历史兼容视图为只读`,
+        candidates: candidates.map((t) => ({ task_id: t.task_id, task_no: t.task_no, name: t.name, status: t.status })),
+      });
+    }
+    if (all.some((task) => !isLegacy(task))) {
+      throw new ConflictException('该工位关联改善任务，但当前用户无权访问；请联系任务负责人');
+    }
+    const legacy = readable.find(isLegacy);
+    return legacy ? scopeOf(legacy, 'legacy-fallback') : NO_SCOPE;
+  }
+
+  private async resolveAggregateStation(user: AuthUser, stationId: string): Promise<TaskScope> {
     return this.guardAuto(async () => {
       const station = await this.ds.getRepository(Station).findOne({
         where: { station_id: stationId, tenant_id: user.tenantId },
       } as any);
       if (!station) return NO_SCOPE;
       const links = await this.ds.getRepository(TaskStation).find({
-        where: { tenant_id: user.tenantId, station_id: stationId },
+        where: { tenant_id: user.tenantId, station_id: stationId, membership_status: 'active' },
       } as any);
       const ids = [...new Set(links.map((l) => String(l.task_id)))];
-      let tasks: DecompositionTask[] = [];
-      if (ids.length) {
-        tasks = await this.ds.getRepository(DecompositionTask).find({
-          where: { tenant_id: user.tenantId, task_id: In(ids) },
-        } as any);
+      const tasks = ids.length ? await this.ds.getRepository(DecompositionTask).find({
+        where: { tenant_id: user.tenantId, task_id: In(ids) },
+      } as any) : [];
+      const readable = await readableTasks(this.ds, tasks, user);
+      const activeAll = tasks.filter(isActive);
+      const active = readable.filter(isActive);
+      if (active.length === 1) return scopeOf(active[0], 'inherited');
+      if (active.length > 1) {
+        throw new ConflictException({
+          message: `工位 ${stationId} 归属多个生效分解任务，聚合读取无法自动选择`,
+          candidates: active.map((t) => ({ task_id: t.task_id, task_no: t.task_no, name: t.name })),
+        });
       }
-      const active = tasks.filter(isActive);
-      if (active.length) return this.autoScope(active, `工位 ${stationId}`);
+      if (activeAll.length > 0) return BLOCKED_SCOPE;
       const all = await this.tasksOfLine(user.tenantId, station.line_id);
-      const legacy = all.find(isLegacy);
+      const readableLineTasks = await readableTasks(this.ds, all, user);
+      const legacy = readableLineTasks.find(isLegacy);
+      if (!legacy && all.some(isLegacy)) return BLOCKED_SCOPE;
       return legacy ? scopeOf(legacy, 'legacy-fallback') : NO_SCOPE;
     });
-  }
-
-  private autoScope(tasks: DecompositionTask[], subject: string): TaskScope {
-    const active = tasks.filter(isActive);
-    if (active.length === 1) return scopeOf(active[0], 'inherited');
-    if (active.length > 1) {
-      throw new ConflictException({
-        message: `${subject} 归属多个生效分解任务，请显式指定 task_id`,
-        candidates: active.map((t) => ({ task_id: t.task_id, task_no: t.task_no, name: t.name })),
-      });
-    }
-    const legacy = tasks.find(isLegacy);
-    return legacy ? scopeOf(legacy, 'legacy-fallback') : NO_SCOPE;
   }
 
   private async tasksOfLine(tenantId: string, lineId: string): Promise<DecompositionTask[]> {
@@ -208,14 +290,14 @@ export class TaskScopeService {
     } as any);
   }
 
-  /** 自动继承/回落路径的兼容保护：业务异常原样抛，环境性异常降级 NO_SCOPE */
+  /** 聚合上下文解析失败时阻断结果；禁止因数据库异常退化成未过滤数据 */
   private async guardAuto(fn: () => Promise<TaskScope>): Promise<TaskScope> {
     try {
       return await fn();
     } catch (e) {
-      if (e instanceof ConflictException || e instanceof BadRequestException || e instanceof NotFoundException) throw e;
-      this.log.warn(`任务上下文解析降级为兼容模式: ${(e as Error).message}`);
-      return NO_SCOPE;
+      if (e instanceof ConflictException || e instanceof BadRequestException || e instanceof NotFoundException || e instanceof ForbiddenException) throw e;
+      this.log.error(`任务上下文解析失败，聚合范围已阻断: ${(e as Error).message}`);
+      return BLOCKED_SCOPE;
     }
   }
 }

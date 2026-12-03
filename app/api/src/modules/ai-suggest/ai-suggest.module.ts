@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { forwardRef, Module } from '@nestjs/common';
 import {
   AiSuggestStationController, AiSuggestionController,
   AiDictController, AiQuotaController, AiConfigController,
@@ -6,6 +6,7 @@ import {
 import { AiSuggestService } from './ai-suggest.service';
 import { AnalysisModule } from '../analysis/analysis.module';
 import { StationsModule } from '../stations/stations.module';
+import { ImprovementCasesModule } from '../improvement-cases/improvement-cases.module';
 
 /**
  * AI 改善建议模块（合并实施规格书 §1-§5）。
@@ -16,7 +17,7 @@ import { StationsModule } from '../stations/stations.module';
  * 复用全局 AiModule 的 LlmGatewayService（熔断/月度 token），AI_SUGGEST_ENABLED=false 默认关闭。
  */
 @Module({
-  imports: [AnalysisModule, StationsModule],
+  imports: [AnalysisModule, StationsModule, forwardRef(() => ImprovementCasesModule)],
   controllers: [
     AiSuggestStationController, AiSuggestionController,
     AiDictController, AiQuotaController, AiConfigController,

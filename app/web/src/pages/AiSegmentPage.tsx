@@ -8,21 +8,57 @@
  *  - v3.39 新增「从服务器载入」：手机拍片可先传服务器（HEVC 等自动转码或免转码直通），
  *    拉回 blob 后仍走本机分析；「载入视频」本地文件路径保持不变（零上传）
  *  - AI 只产「候选」，类型恒为弱建议，必须人工逐条确认后才落库
- *  - 落入要素时 desc 强制非空（后端 V1 要求），时间链按顺序累加重排（避开 V2 同手重叠）
+ *  - 落库保留候选真实起点；同手重叠时整批阻止写入，等待人工修正（服务端 V2 不放宽）
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, fetchVideoBlob, type Element, type Station } from '../api';
-import { getCurrentTaskId } from '../taskContext';
+import { getCurrentTaskId, taskRouteHref } from '../taskContext';
 import { TYPE_DEFAULTS } from '../constants';
 import { analyzeVideo } from '../ai-segment/segmentation';
 import { analyzeMotion, MOTION_SAMPLE_MS } from '../ai-segment/motion';
+import { MotionEnvironmentGuardError } from '../ai-segment/environment-guard';
 import { HAND_LABEL, DEFAULT_ROI, type AnalyzePhase, type Hand, type Roi, type RoiZone, type Tier } from '../ai-segment/types';
+import {
+  DEFAULT_MOTION_CLASSIFICATION_THRESHOLDS,
+  parseMotionClassificationThresholds,
+} from '../ai-segment/classification-thresholds';
 import { alignSop, type SopAlignResult, type SopStep } from '../ai-segment/sop';
+import {
+  buildAiSegmentElementPayload,
+  candidateDurationSeconds,
+  findSameHandOverlaps,
+  resolveAiSegmentVideoId,
+} from '../ai-segment/write-payload';
 import { useAuth } from '../auth';
 import SelectMenu from '../components/SelectMenu';
 
 const PPS = 60; // 时间线像素/秒（与工作台一致，便于对照）
 const VIDEO_ACCEPT = 'video/*,.mp4,.mov,.webm,.mkv,.avi,.flv,.m4v';
+
+async function loadMotionClassificationConfig(): Promise<{
+  thresholds: typeof DEFAULT_MOTION_CLASSIFICATION_THRESHOLDS;
+  source: string;
+}> {
+  try {
+    const res = await api.rules.content('motion_standard');
+    const thresholds = parseMotionClassificationThresholds(res.content.ai_segment);
+    if (thresholds) {
+      return {
+        thresholds,
+        source: `${res.version}（${res.source === 'db' ? '已发布数据库规则' : '规则文件兜底'}）`,
+      };
+    }
+    return {
+      thresholds: DEFAULT_MOTION_CLASSIFICATION_THRESHOLDS,
+      source: `内置默认值（${res.version} 未提供有效阈值）`,
+    };
+  } catch (e) {
+    return {
+      thresholds: DEFAULT_MOTION_CLASSIFICATION_THRESHOLDS,
+      source: `内置默认值（motion_standard 读取失败：${(e as Error).message}）`,
+    };
+  }
+}
 
 /** v3.39：浏览器原生容器扩展名白名单——只有这些敢走「免转码直通」上传。
  *  MKV/AVI/FLV/WMV/TS/RMVB 一律转码（v3.28 教训：H.264-in-MKV  Chrome 解不了，
@@ -54,7 +90,7 @@ type Detector = 'motion' | 'hand';
 const DETECTOR_KEY = 'ai-seg-detector';
 
 const DETECTOR_HINT: Record<Detector, string> = {
-  motion: '按画面运动能量切分：戴手套、远景都稳，不依赖手部识别；手别是建议值，需你确认。',
+  motion: '按画面运动能量切分：戴手套、远景都稳，不依赖手部识别；手别是建议值，需你确认。机位/光照异常护栏为临时版本，尚未通过现场素材校准。',
   hand: '按手部关键点切分：能给出确定手别，但要求画面里手清晰、最好不戴手套。',
 };
 
@@ -150,7 +186,8 @@ interface Row {
   overlaps: boolean;
 }
 
-const round2 = (n: number) => Math.round(n * 100) / 100;const durOf = (r: Row) => Math.max(0.1, round2((r.end_ms - r.start_ms) / 1000));
+const round2 = (n: number) => Math.round(n * 100) / 100;
+const durOf = (r: Row) => candidateDurationSeconds(r);
 
 /** v3.43 解析工位 roi 列（JSON 字符串）；不合法/为空返回 null（回退内置默认） */
 function parseRoi(s: string | null | undefined): Roi | null {
@@ -376,7 +413,11 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
   const [phase, setPhase] = useState<AnalyzePhase>('load');
   const [progress, setProgress] = useState({ processedMs: 0, totalMs: 0, detected: 0 });
   /** 分析后统计：hand=检出帧/采样帧；motion 不做手部识别（detected=null） */
-  const [analysisStats, setAnalysisStats] = useState<{ detected: number | null; frames: number } | null>(null);
+  const [analysisStats, setAnalysisStats] = useState<{
+    detected: number | null;
+    frames: number;
+    classificationSource?: string;
+  } | null>(null);
   /** 从 localStorage 恢复的草稿信息（有值 = 本次是恢复而非新分析） */
   const [draftInfo, setDraftInfo] = useState<{ savedAt: number; count: number; videoName: string | null } | null>(null);
   const [analyzed, setAnalyzed] = useState(false);
@@ -647,6 +688,9 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
       setRows(d.rows as Row[]);
       setAnalyzed(true);
       if (d.detector === 'hand' || d.detector === 'motion') setDetector(d.detector);
+      setVideoName(typeof d.videoName === 'string' ? d.videoName : null);
+      setVideoFrom(d.videoFrom === 'server' || d.videoFrom === 'local' ? d.videoFrom : null);
+      setServerFileName(typeof d.serverFileName === 'string' ? d.serverFileName : null);
       if (d.stats && typeof d.stats.frames === 'number') {
         setAnalysisStats({ detected: typeof d.stats.detected === 'number' ? d.stats.detected : null, frames: d.stats.frames });
       }
@@ -661,12 +705,13 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
       try {
         localStorage.setItem(draftKeyOf(stationId), JSON.stringify({
           v: DRAFT_VERSION, savedAt: Date.now(), stationId, videoName, videoFrom, detector,
+          serverFileName,
           rows, stats: analysisStats,
         }));
       } catch { /* 配额/隐私模式：静默降级为仅内存 */ }
     }, 400);
     return () => window.clearTimeout(timer);
-  }, [rows, analyzed, stationId, videoName, videoFrom, detector, analysisStats]);
+  }, [rows, analyzed, stationId, videoName, videoFrom, serverFileName, detector, analysisStats]);
 
   /* 有未写入结果时，刷新/关闭标签页给浏览器原生确认（切页由草稿兜底） */
   useEffect(() => {
@@ -817,8 +862,10 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
       const totalMs = Math.round(dur * 1000);
       setDurationMs(totalMs);
       setProgress({ processedMs: 0, totalMs, detected: 0 });
+      const classificationConfig = detector === 'hand' ? null : await loadMotionClassificationConfig();
       const opts = {
         reserved: skipCovered ? covered : [],
+        classificationThresholds: classificationConfig?.thresholds,
         roi: roiDraft ?? undefined,   // v3.43：逐工位操作区（未标定回退内置默认）
         zones: zonesDraft ?? undefined,   // v3.44 P2-1：功能区子区（HOI 对象层；未配置=关闭）
         signal: ac.signal,
@@ -828,7 +875,11 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
         },
       };
       const res = detector === 'hand' ? await analyzeVideo(v, opts) : await analyzeMotion(v, opts);
-      setAnalysisStats({ detected: res.detectedFrames ?? null, frames: res.frames });
+      setAnalysisStats({
+        detected: res.detectedFrames ?? null,
+        frames: res.frames,
+        classificationSource: classificationConfig?.source,
+      });
       setRows(res.candidates.map((c) => {
         const overlaps = covered.some((r) => c.start_ms < r.end_ms && c.end_ms > r.start_ms);
         /* v3.38：类型直接采用算法建议（运动能量=运动学规则分类 / 手部关键点一期恒「其他」），
@@ -843,6 +894,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
       setAnalyzed(true);
     } catch (e: any) {
       if (e?.name === 'AbortError') setError('已停止分析（已完成的部分未保留）');
+      else if (e instanceof MotionEnvironmentGuardError) setError(e.message);
       else setError(`分析失败：${e?.message ?? e}。可重试；若反复失败，请确认使用 Chrome/Edge 且已开启硬件加速。`);
     } finally {
       setAnalyzing(false);
@@ -857,25 +909,14 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
   const patchDesc = (id: string, desc: string) => patch(id, { desc, autoDesc: false });
 
   const included = rows.filter((r) => r.include).sort((a, b) => a.start_ms - b.start_ms);
+  const candidateOverlaps = findSameHandOverlaps(included);
+  const sameHandOverlapMessage = candidateOverlaps.length > 0
+    ? `同手候选时间重叠 ${candidateOverlaps.length} 处（${candidateOverlaps.slice(0, 3).map((item) => `${HAND_LABEL[item.hand]} ${item.previousId}→${item.nextId} ${item.overlapMs}ms`).join('；')}）。整批写入已阻止；请在时间轴拖动边界或合并后重试。`
+    : null;
   const totalDur = round2(included.reduce((s, r) => s + durOf(r), 0));
   const maxEnd = existing.reduce((m, el) => Math.max(m, el.start_ms + Math.round(el.dur_s * 1000)), 0);
 
-  /** 构建提交载荷：AI 候选按顺序累加重排时间链（v3.41：只含 AI 要素，不再拼入手工要素） */
-  const buildPayload = () => {
-    const base: { seq: number; start_ms: number; dur_s: number; hand: string; type: string; desc: string; va_class: string; outlier_flag: number; outlier_reason: string; rating: number; allowance: number; source?: 'ai_assisted' | 'manual' }[] = [];
-    let cursor = 0;
-    for (const r of included) {
-      const dur = durOf(r);
-      base.push({
-        seq: 0, start_ms: cursor, dur_s: dur, hand: r.hand, type: r.type,
-        desc: r.desc.trim() || `AI 候选${r.id.slice(1)}`,
-        va_class: TYPE_DEFAULTS[r.type] ?? 'RNVA',
-        outlier_flag: 0, outlier_reason: '', rating: 1, allowance: 0.15, source: 'ai_assisted',
-      });
-      cursor += Math.round(dur * 1000);
-    }
-    return base.map((el, i) => ({ ...el, seq: i + 1 }));
-  };
+  const buildPayload = () => buildAiSegmentElementPayload(included, TYPE_DEFAULTS);
 
   /**
    * v3.41 写入（用户修正：AI 分解结果不得写入手工分解工作台的数据）：
@@ -885,18 +926,29 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
    */
   const doWrite = async () => {
     if (!station || included.length === 0) return;
+    if (candidateOverlaps.length > 0) {
+      setConfirming(false);
+      setError(sameHandOverlapMessage);
+      return;
+    }
+    const videoId = resolveAiSegmentVideoId(videoFrom, serverFileName);
+    if (videoFrom === 'server' && !videoId) {
+      setConfirming(false);
+      setError('当前服务器视频草稿缺少真实视频资产 ID；请重新载入服务器视频后再写入。');
+      return;
+    }
     setSaving(true); setError(null);
     try {
       let version = station.version;
       if (existing.length > 0) {
-        const st = await api.startRetest(stationId);   // 封存旧版 + version+1（服务端有空版本护栏）
+        const st = await api.startRetest(stationId, getCurrentTaskId() || null);   // 任务内创建新候选修订，不修改已选分析依据
         version = st.version;
       }
       const payload = buildPayload();
       // A-103-5：把用户已选的当前分解任务带到 AI 分解提交链路；
       // 未选当前任务时不传，由服务端 resolveTaskId 自动继承 / legacy 回落（不新增必填步骤）
       const res = await api.submitElements(stationId, {
-        bol_version: version, cycle_count: cycles, cv: 0, video_id: 'ai-segment', elements: payload,
+        bol_version: version, cycle_count: cycles, cv: 0, video_id: videoId, elements: payload,
       }, getCurrentTaskId() || undefined);
       setSaved(`已写入 v${res.version}（新版本，AI 分解独立版）：要素 ${res.element_count} 条，CT ${res.ct}s。原手工分解数据在 v${station.version} 只读封存互不影响。可前往分解工作台切换版本查看，或直接运行「浪费识别」。`);
       setConfirming(false);
@@ -1258,6 +1310,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
                 { value: 'hand', label: '手部关键点' },
               ]} />
           </label>
+          {detector === 'motion' && <span className="muted" title={DETECTOR_HINT.motion}>环境护栏试验版</span>}
           <button type="button" className={`btn sm${roiPanel ? ' primary' : ''}`} disabled={analyzing || !videoUrl}
             title="逐工位标定操作区：换机位/换工位必须重标（当前默认区只适配示范工位机位）"
             onClick={() => { setRoiPanel((p) => !p); setRoiMsg(null); }}>
@@ -1586,7 +1639,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
           {saved && (
             <div className="aip-ok" role="status">
               {saved}
-              <a className="btn sm" href={`#/workbench/${stationId}`}>前往分解工作台</a>
+              <a className="btn sm" href={taskRouteHref(`#/workbench/${encodeURIComponent(stationId)}`)}>前往分解工作台</a>
             </div>
           )}
         </section>
@@ -1622,6 +1675,11 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
               {analysisStats.detected === null
                 ? `运动能量采样 ${analysisStats.frames} 帧（本模式不识别手部，手别为建议值）`
                 : `手部检出 ${analysisStats.detected}/${analysisStats.frames} 帧（${((analysisStats.detected / (analysisStats.frames || 1)) * 100).toFixed(1)}%）`}
+              {analysisStats.detected === null && (
+                <div className="muted">
+                  分类阈值来源：{analysisStats.classificationSource ?? '历史草稿未记录来源'}
+                </div>
+              )}
               {detector === 'hand' && analysisStats.detected === 0
                 ? '。0 帧常见原因：戴手套、手部过小/远景、逆光；建议改「运动能量」模式。'
                 : ''}
@@ -1764,8 +1822,12 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
             <p className="aip-note">
               分析结果每 0.4s 自动暂存在本机浏览器（刷新/切页不丢）；点「写入新版本」才真正入库。
             </p>
+            <p className="aip-note">
+              写入保留候选原始起点；服务器视频关联真实资产，本地零上传视频的 `video_id` 留空。
+            </p>
+            {sameHandOverlapMessage && <p className="aip-note warn" role="alert">{sameHandOverlapMessage}</p>}
             {!confirming ? (
-              <button className="btn primary" disabled={included.length === 0 || (existing.length > 0 && !canRetest)}
+              <button className="btn primary" disabled={included.length === 0 || candidateOverlaps.length > 0 || (existing.length > 0 && !canRetest)}
                 onClick={() => setConfirming(true)}>
                 写入新版本（{included.length} 条）
               </button>
@@ -1777,7 +1839,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
                 <p className="warn">手工数据与 AI 数据分版本隔离，互不覆盖；写入后可在分解工作台「版本」菜单切换查看。</p>
                 <div className="aip-confirm-acts">
                   <button className="btn sm" onClick={() => setConfirming(false)} disabled={saving}>取消</button>
-                  <button className="btn sm primary" onClick={() => void doWrite()} disabled={saving}>
+                  <button className="btn sm primary" onClick={() => void doWrite()} disabled={saving || candidateOverlaps.length > 0}>
                     {saving ? '写入中…' : '确认写入'}
                   </button>
                 </div>

@@ -70,6 +70,9 @@
 .wz-field { display: grid; gap: 4px; }
 .wz-field > span { font-size: 11.5px; color: var(--ink3); }
 .wz-field input, .wz-field select { padding: 6px 10px; font-size: 13px; }
+.wz-task-scope { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; }
+.wz-task-scope label { display: flex; align-items: center; gap: 7px; color: var(--ink2); font-size: 12px; }
+.wz-task-scope input { accent-color: var(--blue); }
 .wz-foot {
   display: flex; align-items: center; gap: 12px; padding: 12px 20px;
   border-top: 1px solid var(--line); background: #fff;

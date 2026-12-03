@@ -15,6 +15,8 @@ interface Props {
   stations: Station[];
   /** 线分析：提供要素数 / CT / 版本，异步未就绪时用 station 自身字段兜底 */
   lineAnalysis: LineAnalysis | null;
+  /** 任务详情中的导出只允许当前任务，任务管理不再由导出弹窗承载 */
+  lockedTaskId?: string;
   onClose: () => void;
   /** 下载完成后的顶部提示文案（由后端 X-Export-Stats 统计头生成） */
   onDone: (msg: string) => void;
@@ -27,6 +29,14 @@ const ROUND_OPTIONS = [
   { value: 'other', label: '其他 other' },
 ];
 
+const TASK_STATUS_LABEL: Record<string, string> = {
+  draft: '草稿',
+  active: '进行中',
+  closed: '已完成',
+  archived: '已归档',
+  legacy: '历史归集',
+};
+
 /**
  * 批量导出弹窗（v3.61 MVP → v3.62 留档 → Phase 2 分解任务）。
  * 单页四区：范围（产线+任务）→ 工位多选 → 内容开关 → 留档历史，无向导、不新增路由。
@@ -34,7 +44,7 @@ const ROUND_OPTIONS = [
  * 一个工作簿 = 一个分解任务；任务锁定 bol_version，工位按任务内 seq_no 排序。
  * 任务列表为空时回落「按产线兼容模式」，封面与文件如实标注，不冒充任务号。
  */
-export default function BatchExportDialog({ open, lineId, stations, lineAnalysis, onClose, onDone }: Props) {
+export default function BatchExportDialog({ open, lineId, stations, lineAnalysis, lockedTaskId, onClose, onDone }: Props) {
   const { can } = useAuth();
   const canFocus = can('analysis:read');
   const canWriteTask = can('element:write');
@@ -51,6 +61,7 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
   const [newBaseline, setNewBaseline] = useState('');
   const [cloneFrom, setCloneFrom] = useState(true);
   const [createBusy, setCreateBusy] = useState(false);
+  const [taskActionBusy, setTaskActionBusy] = useState(false);
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [focusTop, setFocusTop] = useState('30');
@@ -70,14 +81,17 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
       .sort((a, b) => a.station_id.localeCompare(b.station_id)),
     [stations, lineId],
   );
+  const activeTask = taskDetail ?? tasks?.find((t) => t.task_id === taskId) ?? null;
   /** 任务模式：工位清单 = 可见工位 ∩ 任务关联工位，按任务 seq_no 排序（与服务端导出一致） */
   const scopedStations = useMemo(() => {
     if (!taskDetail) return lineStations;
-    const seq = new Map(taskDetail.stations.map((l) => [l.station_id, l.seq_no]));
+    const seq = new Map(taskDetail.stations
+      .filter((l) => l.membership_status !== 'withdrawn' || activeTask?.status === 'closed' || activeTask?.status === 'archived')
+      .map((l) => [l.station_id, l.seq_no]));
     return lineStations.filter((s) => seq.has(s.station_id))
       .sort((a, b) => (seq.get(a.station_id) ?? 0) - (seq.get(b.station_id) ?? 0)
         || a.station_id.localeCompare(b.station_id));
-  }, [lineStations, taskDetail]);
+  }, [lineStations, taskDetail, activeTask?.status]);
 
   const rowMap = useMemo(() => {
     const m = new Map<string, { count: number; ct: number; version: number }>();
@@ -91,16 +105,33 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
     count: 0, ct: Number(s.ct ?? 0), version: s.version,
   };
 
+  const handleTaskAction = async (action: 'start' | 'complete' | 'archive') => {
+    if (!activeTask || taskActionBusy) return;
+    setTaskActionBusy(true);
+    setTaskErr(null);
+    try {
+      if (action === 'start') await api.startTask(activeTask.task_id);
+      else if (action === 'complete') await api.completeTask(activeTask.task_id);
+      else await api.archiveTask(activeTask.task_id);
+      await loadTasks(activeTask.task_id);
+      setCurrentTaskId(activeTask.task_id);
+    } catch (err) {
+      setTaskErr(err instanceof ApiError ? err.message : (err as Error).message);
+    } finally {
+      setTaskActionBusy(false);
+    }
+  };
+
   /* ── 任务列表：打开 / 切产线 / 新建成功后刷新，默认选中最近一条 ── */
   const loadTasks = async (preferId?: string) => {
     setTaskErr(null);
     try {
       const res = await api.listTasks({ line_id: lineId, limit: 50 });
       setTasks(res.items);
-      const keep = preferId ?? taskId;
-      const next = res.items.some((t) => t.task_id === keep)
+      const keep = lockedTaskId ?? preferId ?? taskId;
+      const next = lockedTaskId ?? (res.items.some((t) => t.task_id === keep)
         ? keep
-        : (res.items[0]?.task_id ?? '');
+        : (res.items[0]?.task_id ?? ''));
       setTaskId(next);
       return next;
     } catch (err) {
@@ -114,7 +145,7 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
     if (!open) { initedFor.current = ''; return; }
     void loadTasks();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, lineId]);
+  }, [open, lineId, lockedTaskId]);
 
   /* 任务切换：拉详情（工位集合 + 锁定版本）；失败不阻断兼容模式 */
   useEffect(() => {
@@ -222,7 +253,6 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
     .filter((s) => selected.has(s.station_id))
     .reduce((acc, s) => acc + Math.max(1, statOf(s).count) * 2, 0)
     + (withFocus && canFocus ? Number(focusTop) : 0);
-  const activeTask = tasks?.find((t) => t.task_id === taskId) ?? null;
 
   const handleExport = async () => {
     if (selected.size === 0 || busy) return;
@@ -261,10 +291,10 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
   if (!open) return null;
 
   const taskOptions = [
-    { value: '', label: '（按产线兼容模式 · 不区分任务）' },
+    ...(!lockedTaskId ? [{ value: '', label: '（按产线兼容模式 · 不区分任务）' }] : []),
     ...(tasks ?? []).map((t) => ({
       value: t.task_id,
-      label: `${t.task_no} · ${t.name} · ${t.period_start || '?'}~${t.period_end || '?'}${t.is_legacy ? ' · 历史归集' : ''}`,
+      label: `${t.task_no} · ${t.name} · ${TASK_STATUS_LABEL[t.status] ?? t.status} · ${t.period_start || '?'}~${t.period_end || '?'}`,
     })),
   ];
   const baselineOptions = [
@@ -291,7 +321,7 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
             <div className="be-sec-head"><span className="be-sec-n">1</span><span className="be-sec-title">导出范围</span>
               <span className="muted">产线 → 分解任务 → 工位</span>
               <div className="spacer" />
-              {canWriteTask && (
+              {canWriteTask && !lockedTaskId && (
                 <button className="btn ghost sm" onClick={() => setShowCreate((v) => !v)} disabled={busy || createBusy}>
                   {showCreate ? '收起新建' : '新建分解任务'}
                 </button>
@@ -299,28 +329,52 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
             </div>
             <div className="be-task-pick">
               <span className="be-task-label">分解任务</span>
-              <SelectMenu ariaLabel="分解任务" value={taskId}
-                onChange={(v) => { setTaskId(v); setCurrentTaskId(v || null); }}
-                disabled={busy || createBusy} triggerStyle={{ width: 380 }}
-                options={taskOptions} />
+              {lockedTaskId ? (
+                <span className="be-task-info mono">{activeTask ? `${activeTask.task_no} · ${activeTask.name}` : lockedTaskId}</span>
+              ) : (
+                <SelectMenu ariaLabel="分解任务" value={taskId}
+                  onChange={(v) => { setTaskId(v); setCurrentTaskId(v || null); }}
+                  disabled={busy || createBusy} triggerStyle={{ width: 380 }}
+                  options={taskOptions} />
+              )}
               {activeTask && (
-                <span className="be-task-info mono">
-                  {activeTask.round_type} · {activeTask.period_start || '—'}~{activeTask.period_end || '—'}
-                   · {activeTask.status} · 锁定 {activeTask.station_count} 工位
-                </span>
+                <>
+                  <span className="be-task-info mono">
+                    {activeTask.round_type} · {activeTask.period_start || '—'}~{activeTask.period_end || '—'}
+                     · {TASK_STATUS_LABEL[activeTask.status] ?? activeTask.status} · {activeTask.station_count} 个活动工位
+                  </span>
+                  {canWriteTask && !lockedTaskId && activeTask.status === 'draft' && (
+                    <button className="btn primary sm" onClick={() => void handleTaskAction('start')}
+                      disabled={taskActionBusy || busy}>
+                      {taskActionBusy ? '处理中…' : '开始任务'}
+                    </button>
+                  )}
+                  {canWriteTask && !lockedTaskId && activeTask.status === 'active' && (
+                    <button className="btn sm" onClick={() => void handleTaskAction('complete')}
+                      disabled={taskActionBusy || busy}>
+                      {taskActionBusy ? '处理中…' : '完成任务'}
+                    </button>
+                  )}
+                  {canWriteTask && !lockedTaskId && activeTask.status === 'closed' && (
+                    <button className="btn sm" onClick={() => void handleTaskAction('archive')}
+                      disabled={taskActionBusy || busy}>
+                      {taskActionBusy ? '处理中…' : '归档任务'}
+                    </button>
+                  )}
+                </>
               )}
             </div>
             <div className="be-meta">
-              一个工作簿 = 一个分解任务，只导出该任务锁定的要素版本（不随后续修订漂移）；
-              归档 / 历史归集任务仍可导出。仅导出你可见的工位，聚合指标在过滤后计算。
-              {!taskId && <b> 当前为按产线兼容模式：不区分任务，不同轮次要素可能混合，建议选定任务后再导出。</b>}
+                  一个工作簿 = 一个分解任务，只导出该任务锁定的要素版本（不随后续修订漂移）；
+                  已完成 / 已归档 / 历史归集任务仍可导出。草稿任务须先开始后才能写入分解数据。
+              {!taskId && !lockedTaskId && <b> 当前为按产线兼容模式：不区分任务，不同轮次要素可能混合，建议选定任务后再导出。</b>}
               {!taskId && getLastTaskScope()?.fallback && (
                 <span className="be-task-info"> 服务端最近一次请求已按 {getLastTaskScope()!.source} 回落历史归集任务（legacy-fallback）。</span>
               )}
             </div>
             {taskErr && <div className="be-err" role="alert">{taskErr}</div>}
 
-            {showCreate && canWriteTask && (
+            {showCreate && canWriteTask && !lockedTaskId && (
               <div className="be-create">
                 <div className="be-create-grid">
                   <label className="be-field"><span>任务名称</span>
@@ -443,7 +497,9 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
           <div className="spacer" />
           <button className="btn sm" onClick={close}>{busy ? '取消导出' : '取消'}</button>
           <button className="btn primary sm" onClick={() => void handleExport()}
-            disabled={busy || selected.size === 0}>{busy ? '生成中…' : '开始导出'}</button>
+            disabled={busy || selected.size === 0 || Boolean(lockedTaskId && !taskDetail)}>
+            {busy ? '生成中…' : lockedTaskId && !taskDetail ? '读取任务…' : '开始导出'}
+          </button>
         </div>
       </div>
     </div>

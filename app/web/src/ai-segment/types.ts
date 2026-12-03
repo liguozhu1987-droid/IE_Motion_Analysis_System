@@ -54,12 +54,24 @@ export interface ReservedRange {
 export interface AnalyzeOptions {
   /** 人工已有区间，命中则不生成候选 */
   reserved?: ReservedRange[];
+  /** 运动学分类阈值；未提供时使用内置默认值 */
+  classificationThresholds?: MotionClassificationThresholds;
   /** v3.43 操作区 ROI（归一化，逐工位标定）；缺省用 DEFAULT_ROI */
   roi?: Roi;
   /** v3.44 P2-1 功能区子区（相对 ROI 的矩形 + 名称）；配置后启用 HOI 对象推断，缺省关闭 */
   zones?: RoiZone[];
   signal?: AbortSignal;
   onProgress?: (p: AnalyzeProgress) => void;
+}
+
+export interface MotionClassificationThresholds {
+  deadSegCap: number;
+  stillPeak: number;
+  moveDisp: number;
+  inspectMinMs: number;
+  inspectMaxEnergy: number;
+  actMinEnergy: number;
+  actMaxMs: number;
 }
 
 /** v3.43 操作区 ROI（归一化 0–1）：换工位/换机位必须重标（PA10 实测教训） */

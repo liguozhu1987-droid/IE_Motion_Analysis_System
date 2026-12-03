@@ -1,14 +1,18 @@
 import { Injectable, Inject, ServiceUnavailableException } from '@nestjs/common';
+import { InjectDataSource } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
 import { LlmGatewayService } from '../../ai/llm-gateway.service';
 import { AnalysisService } from '../analysis/analysis.service';
 import { CompareService } from '../compare/compare.service';
 import { APP_CONFIG } from '../../core/config/configuration';
 import { AppConfig } from '../../core/config/configuration';
+import { AiSetting } from '../ai-suggest/entities/ai-setting.entity';
+import { AiLlmProfile } from '../ai-suggest/entities/ai-llm-profile.entity';
 
 /**
  * AI 洞察服务（v3.53）：统一收敛「诊断 / 解读」两类纯文案生成。
- * 复用全局 LlmGatewayService（自带 AI_ENABLED 开关 / 熔断 / 未启用降级）与 AnalysisService / CompareService。
- * 铁律：LLM 只产出自然语言归因与改善方向，绝不产数字；输出经 sanitize 剥离定量；全部标注 pending_review。
+ * 诊断使用 AI 配置页当前生效的 provider；禁用或调用失败时显式报错。
+ * 对比解读仍保留既有模板降级。LLM 文案经 sanitize 剥离定量，结果标记 pending_review。
  */
 @Injectable()
 export class AiInsightService {
@@ -16,6 +20,7 @@ export class AiInsightService {
     private readonly llm: LlmGatewayService,
     private readonly analysis: AnalysisService,
     private readonly compare: CompareService,
+    @InjectDataSource() private readonly ds: DataSource,
     @Inject(APP_CONFIG) private readonly cfg: AppConfig,
   ) {}
 
@@ -27,27 +32,48 @@ export class AiInsightService {
   ): Promise<{ report: string; status: string; generated_by: string; model: string }> {
     const analysis = await this.analysis.analyzeStation(stationId, taskId, source);
     const ctx = this.buildDiagnoseContext(analysis);
-    let report: string;
-    let generatedBy = 'ai';
-    let model = this.cfg?.aiModel ?? 'llm';
-    try {
-      const text = await this.llm.chat(
-        [
-          { role: 'system', content: DIAGNOSE_SYSTEM_PROMPT },
-          { role: 'user', content: ctx },
-        ],
-        { maxTokens: 600, temperature: 0.3 },
-      );
-      report = this.sanitize(text.text);
-    } catch {
-      report = this.templateDiagnose(analysis);
-      generatedBy = 'template';
-      model = 'template';
+    const endpoint = await this.effectiveAi();
+    if (!endpoint.enabled) {
+      throw new ServiceUnavailableException('AI 诊断未启用；请在 AI 配置页开启服务后重试。');
     }
-    return { report, status: 'pending_review', generated_by: generatedBy, model };
+    const text = await this.llm.chat(
+      [
+        { role: 'system', content: DIAGNOSE_SYSTEM_PROMPT },
+        { role: 'user', content: ctx },
+      ],
+      {
+        maxTokens: 600, temperature: 0.3, ignoreGlobalSwitch: true,
+        endpoint: { baseUrl: endpoint.baseUrl, apiKey: endpoint.apiKey, model: endpoint.model },
+      },
+    );
+    return {
+      report: this.sanitize(text.text),
+      status: 'pending_review',
+      generated_by: 'ai',
+      model: endpoint.model,
+    };
   }
 
-  /** 对比差异解读（T2）：基于前后版本对比结果生成解读 + 倒退预警（纯文案） */
+  /** Use the same active provider profile/settings as AI waste analysis. */
+  private async effectiveAi(): Promise<{ enabled: boolean; baseUrl: string; apiKey: string; model: string }> {
+    const rows = await this.ds.getRepository(AiSetting).find();
+    const map = new Map(rows.map((row) => [row.setting_key, String(row.setting_value ?? '')]));
+    const setting = (key: string) => {
+      const value = map.get(key);
+      return value !== undefined && value !== '' ? value : undefined;
+    };
+    const active = await this.ds.getRepository(AiLlmProfile).findOne({ where: { enabled: true } });
+    return {
+      enabled: setting('ai_enabled') !== undefined
+        ? setting('ai_enabled') === '1'
+        : this.cfg.aiSuggestEnabled,
+      baseUrl: active?.base_url || setting('llm_base_url') || this.cfg.aiLlmBaseUrl,
+      apiKey: (active?.api_key || setting('llm_api_key')) || this.cfg.aiLlmApiKey,
+      model: active?.model || setting('llm_model') || this.cfg.aiLlmModel,
+    };
+  }
+
+  /** 对比差异解读（T2）：基于前后版本生成解读 + 倒退预警；当前仍保留既有模板降级。 */
   async interpretDiff(
     stationId: string,
     v1?: string,
@@ -130,19 +156,6 @@ export class AiInsightService {
   }
 
   // ── 模板降级（AI 未启用 / 调用失败时，规则口径概览）──
-
-  private templateDiagnose(analysis: any): string {
-    const m = analysis.metrics ?? {};
-    const hands = analysis.hands ?? {};
-    const idle = hands.idle ?? {};
-    const both = this.idleSum(idle.both);
-    const wasteCount = Array.isArray(analysis.wastes) ? analysis.wastes.length : 0;
-    return [
-      `【系统模板诊断】本工位周期 CT ${m.ct}s，VA 占比 ${m.va_pct}%，NVA 占比 ${m.nva_pct}%。`,
-      `建议优先压缩 NVA 与持住/延迟类浪费（共 ${wasteCount} 项），并关注双手失衡（双手同时空闲约 ${both}s）。`,
-      `（AI 诊断未启用或暂不可用，以上为规则口径概览；启用 AI 后可获取归因与改善建议。）`,
-    ].join('\n');
-  }
 
   private templateInterpret(cmp: any): string {
     const prev = cmp.prev?.metrics ?? {};

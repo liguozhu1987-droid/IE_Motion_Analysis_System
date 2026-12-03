@@ -6,6 +6,9 @@
 > 本系统是「双轨开关」：`AUTH_OIDC_ENABLED` 与 `AUTH_LOCAL_LOGIN_ENABLED` 可独立切换；
 > 两个开关都关闭会在启动期直接 fail（防全员锁死）。未开启 OIDC 时，登录/刷新/登出/`/auth/me`
 > 行为与改造前完全一致（既有 auth/rbac 套件零退化，见 §10）。
+>
+> 应用侧实现事实见本文；当前服务器接入与 Keycloak 配置步骤见
+> [KEYCLOAK-SERVER-SETUP.md](KEYCLOAK-SERVER-SETUP.md)。服务器端口、IIS 绑定及 IdP 资源状态须现场核验后才能视为已部署。
 
 ---
 

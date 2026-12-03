@@ -7,7 +7,7 @@ import { useAuth } from '../auth';
 import { METHOD_LABEL, today } from '../constants';
 import AiCallBanner from '../components/AiCallBanner';
 import SelectMenu from '../components/SelectMenu';
-import { getCurrentTaskId } from '../taskContext';
+import { getCurrentTaskId, taskRouteHref } from '../taskContext';
 /** 批次状态徽标与文案 */
 const BATCH_META: Record<AiBatch['status'], { label: string; cls: string }> = {
   pending: { label: '排队中', cls: 't-gray' },
@@ -30,7 +30,7 @@ const SOURCE_META: Record<AiSuggestElementSource, { label: string; cls: string; 
   manual: { label: '手工分解', cls: 't-amber', title: '要素口径：只分析 source=manual 的要素（手工分解写入）' },
 };
 
-/** risk_flags 角标：needs_quality_redline 红（采纳须红线确认）、exceeds_batch_ceiling 琥珀（转人工）
+/** risk_flags 角标：needs_quality_redline 红（送入闭环须红线确认）、exceeds_batch_ceiling 琥珀（转人工）
  *  v3.46：后端 suggestionVo 返数组，兼容历史字符串形态（'|' 分隔）；双形态解析避免整树崩溃 */
 function riskFlagBadges(flags: string[] | string | null) {
   if (!flags) return null;
@@ -38,7 +38,7 @@ function riskFlagBadges(flags: string[] | string | null) {
   return (
     <>
       {set.includes('needs_quality_redline') && (
-        <span className="tag t-red ai-risk-dot" title="命中质量红线关键词：采纳前须品质负责人确认">红线</span>
+        <span className="tag t-red ai-risk-dot"         title="命中质量红线关键词：送入闭环前须品质负责人确认">红线</span>
       )}
       {set.includes('exceeds_batch_ceiling') && (
         <span className="tag t-amber" title="批次节省合计超工位 CT 的 50%，转人工复核">超上限</span>
@@ -79,7 +79,7 @@ function traceRows(trace: unknown): TraceRow[] {
 
 /**
  * AI 建议列表（#/ai-suggestions/:stationId · 工位工作区第四页签）。
- * 铁律①：AI 建议永远「待审」——只有 采纳/否决 决策按钮，无任何「直接执行」。
+ * AI 建议送入改善闭环后形成待审 Case；Case 审核通过后才创建执行任务。
  * 批次状态条：pending/running 5s 轮询；done 显示生成时间+条数；done_empty 提示已计费；failed 可重试。
  * v3.46 双来源线：全量线（mixed=AI+手工全部 active 要素，legacy 默认口径）/ AI 分解线（ai_assisted）/
  * 手工分解线（manual）——三线的批次/幂等/建议相互隔离（后端按 element_source 分流）。
@@ -96,6 +96,7 @@ export default function AiSuggestionsPage({ stationId, initialSource }: { statio
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const [caseHref, setCaseHref] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   /** 决策中建议 id */
   const [decidingId, setDecidingId] = useState<string | null>(null);
@@ -159,6 +160,7 @@ export default function AiSuggestionsPage({ stationId, initialSource }: { statio
     setData(null);
     setError(null);
     setMsg(null);
+    setCaseHref(null);
   };
 
   /* pending/running → 5s 轮询；其余状态停止（batches[0] 为当前批次） */
@@ -176,7 +178,7 @@ export default function AiSuggestionsPage({ stationId, initialSource }: { statio
      generate 响应为扁平结构（无嵌套 batch）——成功/幂等都直接走 GET list 复用同一渲染路径。
      v3.46：按当前来源线生成（后端槽位/幂等按 source 隔离） */
   const generate = async () => {
-    setBusy(true); setError(null); setMsg(null);
+    setBusy(true); setError(null); setMsg(null); setCaseHref(null);
     try {
       const res = await api.ai.generate(stationId, source);
       setMsg(res.idempotent_hit
@@ -199,13 +201,13 @@ export default function AiSuggestionsPage({ stationId, initialSource }: { statio
     }
   };
 
-  /* 采纳：422 红线 → 弹确认框填确认人再重试（quality/ergonomics） */
+  /* 送入闭环：422 红线 → 弹确认框填确认人再重试（quality/ergonomics） */
   const adopt = async (s: AiSuggestion, confirmations?: { quality?: { name: string; date?: string }; ergonomics?: { name: string; date?: string } }) => {
-    setDecidingId(s.suggestion_id); setError(null); setMsg(null);
+    setDecidingId(s.suggestion_id); setError(null); setMsg(null); setCaseHref(null);
     try {
       const res = await api.ai.adopt(s.suggestion_id, confirmations);
-      setMsg(`已采纳（改善任务 ${res.imp_id}，状态「待实施」）——AI 建议转正后进入任务跟踪`
-        + (res.note ? ` · ${res.note}` : ''));
+      setMsg(`已自动加入改善闭环（Case ${res.case_id}），无需再次导入；审核通过后才会创建执行任务`);
+      setCaseHref(taskRouteHref(`#/cases/${encodeURIComponent(stationId)}`));
       setRedline(null);
       await load();
     } catch (err) {
@@ -213,7 +215,7 @@ export default function AiSuggestionsPage({ stationId, initialSource }: { statio
         const requires = err.requires ?? [];
         const type = requires.some((r) => r.type === 'ergonomics') ? 'ergonomics' : 'quality';
         setRedline({ suggestion: s, messages: requires.map((r) => r.message), type });
-        setError('命中红线：须填写确认人后方可采纳');
+        setError('命中红线：须填写确认人后方可送入改善闭环');
       } else if (err instanceof ApiError && err.hint) {
         setError(`${err.message}（${err.hint}）`);
       } else {
@@ -242,7 +244,7 @@ export default function AiSuggestionsPage({ stationId, initialSource }: { statio
   const confirmReject = async () => {
     if (!rejectTarget) return;
     if (!rejectText.trim()) { setError('请填写拒绝说明：为什么不可行/不采纳'); return; }
-    setDecidingId(rejectTarget.suggestion_id); setError(null); setMsg(null);
+    setDecidingId(rejectTarget.suggestion_id); setError(null); setMsg(null); setCaseHref(null);
     try {
       await api.ai.reject(rejectTarget.suggestion_id, rejectText.trim(), rejectCode);
       setMsg('已否决：原因已进入反馈汇总');
@@ -275,21 +277,24 @@ export default function AiSuggestionsPage({ stationId, initialSource }: { statio
           title={SOURCE_META[data?.batches?.[0]?.element_source ?? source].title}>
           {SOURCE_META[data?.batches?.[0]?.element_source ?? source].label}
         </span>
+        <span className="tag t-blue">第 3 步 / 5</span>
+        <span className="muted" style={{ fontSize: 12 }}>产出：待审改善措施 · 下一步 → 改善闭环</span>
         <span className="sub">
           {source === 'mixed'
-            ? 'AI 生成的改善建议永远处于「待审」状态，采纳后才进入改善任务'
+            ? '送入改善闭环后生成待补全 Case；审核通过后才创建执行任务'
             : source === 'ai_assisted'
-              ? '只分析 AI 自动分解写入的要素；AI 生成的建议永远「待审」，采纳后才进入改善任务'
-              : '只分析手工分解写入的要素；AI 生成的建议永远「待审」，采纳后才进入改善任务'} ·
+              ? '只分析 AI 自动分解写入的要素；送入闭环后生成待补全 Case，审核通过后才创建执行任务'
+              : '只分析手工分解写入的要素；送入闭环后生成待补全 Case，审核通过后才创建执行任务'} ·
           待审 {reviewing} · 已决策 {decided}
           {' · '}规则候选（ECRSA，不调用 LLM）在「分析结果」页生成
           {source === 'mixed' && (
             <em style={{ color: 'var(--amber)', fontStyle: 'normal', marginLeft: 8 }}>
-              全量线含 AI+手工，仅只读总览；采纳措施请切换单一来源线
+              全量线含 AI+手工，仅只读总览；处理建议请切换单一来源线
             </em>
           )}
         </span>
         <div className="spacer" />
+        <a className="btn sm" href={taskRouteHref(`#/cases/${encodeURIComponent(stationId)}`)}>去改善闭环 →</a>
         <button className="btn primary sm" disabled={busy || batchStatus === 'pending' || batchStatus === 'running'}
           onClick={() => void generate()}>
           {busy ? '生成中…' : batchStatus === 'pending' || batchStatus === 'running' ? '生成进行中…' : batch ? '重新生成' : 'AI 生成建议'}
@@ -319,7 +324,12 @@ export default function AiSuggestionsPage({ stationId, initialSource }: { statio
       </div>
 
       {error && <div className="error-banner">{error}</div>}
-      {msg && <div className="success-banner">{msg}</div>}
+      {msg && (
+        <div className="success-banner">
+          {msg}
+          {caseHref && <a className="btn sm" style={{ marginLeft: 8 }} href={caseHref}>查看闭环 Case →</a>}
+        </div>
+      )}
 
       {/* v3.61：AI 调用全局横幅（统一反馈件）。两种形态：本次点击发起的同步调用 /
          后台批次排队/执行中（重进页面或 409 后接上，5 秒轮询）——结果都落本页待审列表 */}
@@ -415,24 +425,32 @@ export default function AiSuggestionsPage({ stationId, initialSource }: { statio
                 {s.reviewed_by && <> · 决策人 {s.reviewed_by}（{s.reviewed_at ? String(s.reviewed_at).slice(0, 16).replace('T', ' ') : '—'}）</>}
               </div>
 
-              {/* 决策区（铁律①：只有采纳/否决，无「直接执行」） */}
+              {/* 决策区：送入改善闭环或否决；执行任务由 Case 审核通过后创建 */}
               {!decidedRow ? (
-                <div className="row" style={{ marginTop: 10, gap: 8 }}>
-                  <button className="btn primary sm" disabled={decidingId === s.suggestion_id}
-                    onClick={() => void adopt(s)}>
-                    {decidingId === s.suggestion_id ? '…' : '采纳'}
-                  </button>
-                  <button className="btn sm danger" disabled={decidingId === s.suggestion_id}
-                    onClick={() => void reject(s)}>
-                    否决
-                  </button>
-                  {s.risk_flags?.includes('needs_quality_redline') && (
-                    <span className="muted" style={{ fontSize: 12 }}>命中质量红线：采纳时须确认人</span>
-                  )}
-                </div>
+                source === 'mixed' ? (
+                  <div className="muted" style={{ marginTop: 10, fontSize: 12 }}>
+                    混合来源仅供只读查看；切换到 AI 分解或手工分解来源后再处理。
+                  </div>
+                ) : (
+                  <div className="row" style={{ marginTop: 10, gap: 8 }}>
+                    <button className="btn primary sm" disabled={decidingId === s.suggestion_id}
+                      onClick={() => void adopt(s)}>
+                      {decidingId === s.suggestion_id ? '…' : '送入闭环'}
+                    </button>
+                    <button className="btn sm danger" disabled={decidingId === s.suggestion_id}
+                      onClick={() => void reject(s)}>
+                      否决
+                    </button>
+                    {s.risk_flags?.includes('needs_quality_redline') && (
+                      <span className="muted" style={{ fontSize: 12 }}>命中质量红线：送入闭环时须确认人</span>
+                    )}
+                  </div>
+                )
               ) : (
                 <div className="muted" style={{ marginTop: 10, fontSize: 12 }}>
-                  已{decidedRow && s.status === '已采纳' ? '采纳：进入改善任务（待实施）' : '否决：不再进入任务跟踪'}
+                  {s.status === '已采纳'
+                    ? '已采纳：请在改善闭环或历史改善任务中查看'
+                    : '已否决：保留审计记录'}
                 </div>
               )}
 
@@ -473,7 +491,7 @@ export default function AiSuggestionsPage({ stationId, initialSource }: { statio
             <h3>{redline.type === 'ergonomics' ? '人因红线确认' : '质量红线确认'}</h3>
             <div className="banner-warn" style={{ borderRadius: 8, padding: '8px 12px', marginBottom: 10 }}>
               {redline.messages.length > 0 ? redline.messages.map((m, i) => <div key={i}>{m}</div>)
-                : redline.type === 'ergonomics' ? '该建议命中人因红线关键词，须确认人确认后方可采纳。' : '该建议命中质量红线关键词，须品质负责人确认后方可采纳。'}
+                : redline.type === 'ergonomics' ? '该建议命中人因红线关键词，须确认人确认后方可送入改善闭环。' : '该建议命中质量红线关键词，须品质负责人确认后方可送入改善闭环。'}
             </div>
             <label className="filter-item" style={{ display: 'block' }}>
               <span>确认人（品质负责人）</span>
@@ -483,7 +501,7 @@ export default function AiSuggestionsPage({ stationId, initialSource }: { statio
               <button className="btn sm" onClick={() => { setRedline(null); setError(null); }}>取消</button>
               <button className="btn primary sm" disabled={decidingId === redline.suggestion.suggestion_id}
                 onClick={() => void confirmRedline()}>
-                确认并采纳
+                确认并送入闭环
               </button>
             </div>
           </div>

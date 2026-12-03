@@ -7,6 +7,11 @@ import { ElementRepository } from '../elements/element.repository';
 import { analyzeStation, buildLineAnalysis } from './engine';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 import { scopeMarker, withTask } from '../../core/task-scope/task-scope';
+import { TaskStation } from '../../entities/task-station.entity';
+import { DecompositionTask } from '../../entities/decomposition-task.entity';
+import { currentTenantId } from '../../tenant/tenant-context';
+import { CycleObservation } from '../../entities/cycle-observation.entity';
+import { computeCycleMetrics, normalizeCycleElements } from '../elements/cycle-metrics';
 
 export type AnalysisSource = 'manual' | 'ai_assisted';
 
@@ -46,23 +51,52 @@ export class AnalysisService {
     const station = await this.stationRepo.findOne({ station_id: stationId });
     if (!station) throw new NotFoundException(`工位 ${stationId} 不存在`);
     const scope = await this.scope.resolveCurrent(stationId, taskId);
-    const allElements = await this.elementRepo.find(
-      withTask({ station_id: stationId, bol_version: station.version }, scope),
+    const taskLink = scope.task_id
+      ? await this.ds.getRepository(TaskStation).findOne({
+        where: { tenant_id: currentTenantId() ?? 'DEFAULT', task_id: scope.task_id, station_id: stationId },
+      } as any)
+      : null;
+    if (scope.task_id && !taskLink) {
+      throw new NotFoundException(`工位 ${stationId} 不属于任务 ${scope.task_no ?? scope.task_id}`);
+    }
+    const analysisStation = taskLink
+      ? {
+        ...station,
+        version: Number(taskLink.bol_version) || station.version,
+        tt: taskLink.tt_snapshot ?? station.tt,
+      }
+      : station;
+    const rawElements = await this.elementRepo.find(
+      withTask({ station_id: stationId, bol_version: analysisStation.version }, scope),
       { order: { seq: 'ASC' } },
     );
     const sourceCounts = {
-      manual: allElements.filter((el: any) => el.source !== 'ai_assisted').length,
-      ai_assisted: allElements.filter((el: any) => el.source === 'ai_assisted').length,
+      manual: rawElements.filter((el: any) => el.source !== 'ai_assisted').length,
+      ai_assisted: rawElements.filter((el: any) => el.source === 'ai_assisted').length,
     };
+    const cycles = scope.task_id
+      ? await this.ds.getRepository(CycleObservation).find({
+        where: {
+          tenant_id: currentTenantId() ?? 'DEFAULT',
+          task_id: scope.task_id,
+          station_id: stationId,
+          bol_version: analysisStation.version,
+        },
+        order: { cycle_no: 'ASC' },
+      })
+      : [];
+    const allElements = cycles.length ? normalizeCycleElements(rawElements as any[], cycles) : rawElements;
     const elements = filterBySource(allElements, source);
+    const cycleMetrics = cycles.length ? computeCycleMetrics(cycles, rawElements as any[]) : null;
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
-    const result = analyzeStation(station, elements, vaRules.json, wasteRules.json);
+    const result = analyzeStation(analysisStation, elements, vaRules.json, wasteRules.json);
     return {
       ...result,
       detail: this.buildMotionDetail(result.elements, result.wastes),
       element_source: source ?? 'all',
       source_counts: sourceCounts,
+      cycle_metrics: cycleMetrics,
       rule_versions: { va_rules: vaRules.version, waste_triggers: wasteRules.version },
       task_scope: scopeMarker(scope),
     };
@@ -113,19 +147,36 @@ export class AnalysisService {
   /** 指定版本工位分析（compare 模块用：对比任意两版；封存版本同样可分析——只读） */
   async analyzeStationAtVersion(station: any, version: number, taskId?: string | null, source?: AnalysisSource) {
     const scope = await this.scope.resolveCurrent(station.station_id, taskId);
-    const allElements = await this.elementRepo.find(
+    const rawElements = await this.elementRepo.find(
       withTask({ station_id: station.station_id, bol_version: version }, scope),
       { order: { seq: 'ASC' } },
     );
     const sourceCounts = {
-      manual: allElements.filter((el: any) => el.source !== 'ai_assisted').length,
-      ai_assisted: allElements.filter((el: any) => el.source === 'ai_assisted').length,
+      manual: rawElements.filter((el: any) => el.source !== 'ai_assisted').length,
+      ai_assisted: rawElements.filter((el: any) => el.source === 'ai_assisted').length,
     };
+    const cycles = scope.task_id
+      ? await this.ds.getRepository(CycleObservation).find({
+        where: {
+          tenant_id: currentTenantId() ?? 'DEFAULT',
+          task_id: scope.task_id,
+          station_id: station.station_id,
+          bol_version: version,
+        },
+        order: { cycle_no: 'ASC' },
+      })
+      : [];
+    const allElements = cycles.length ? normalizeCycleElements(rawElements as any[], cycles) : rawElements;
     const elements = filterBySource(allElements, source);
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
     const result = analyzeStation(station, elements, vaRules.json, wasteRules.json);
-    return { ...result, element_source: source ?? 'all', source_counts: sourceCounts };
+    return {
+      ...result,
+      element_source: source ?? 'all',
+      source_counts: sourceCounts,
+      cycle_metrics: cycles.length ? computeCycleMetrics(cycles, rawElements as any[]) : null,
+    };
   }
 
   /**
@@ -139,36 +190,115 @@ export class AnalysisService {
   async analyzeLine(lineId: string, visibleStationIds?: string[] | null, taskId?: string | null, source?: AnalysisSource) {
     // 产线级聚合：按产线解析一次任务上下文，避免逐工位解析出现口径漂移
     const scope = await this.scope.resolveForLineCurrent(lineId, taskId);
-    let stations = await this.stationRepo.find({ line_id: lineId }, { order: { station_id: 'ASC' } });
-    if (stations.length === 0) throw new NotFoundException(`产线 ${lineId} 不存在或无工位`);
+    const allStations = await this.stationRepo.find({ line_id: lineId }, { order: { station_id: 'ASC' } });
+    if (allStations.length === 0) throw new NotFoundException(`产线 ${lineId} 不存在或无工位`);
+    let stations = allStations;
     if (visibleStationIds) {
       const allow = new Set(visibleStationIds);
       stations = stations.filter((s) => allow.has(s.station_id));
       if (stations.length === 0) throw new NotFoundException(`产线 ${lineId} 不在你的可见范围`);
     }
+    const stationById = new Map(stations.map((station) => [station.station_id, station]));
+    const scopedTask = scope.task_id
+      ? await this.ds.getRepository(DecompositionTask).findOne({
+        where: { tenant_id: currentTenantId() ?? 'DEFAULT', task_id: scope.task_id },
+      } as any)
+      : null;
+    const taskLinks = scope.task_id
+      ? await this.ds.getRepository(TaskStation).find({
+        where: {
+          tenant_id: currentTenantId() ?? 'DEFAULT',
+          task_id: scope.task_id,
+          ...(!scopedTask || !['closed', 'archived'].includes(scopedTask.status) ? { membership_status: 'active' } : {}),
+        } as any,
+        order: { seq_no: 'ASC' },
+      } as any)
+      : [];
+    if (scope.task_id && taskLinks.length === 0) {
+      throw new NotFoundException(`任务 ${scope.task_no ?? scope.task_id} 没有关联工位，无法生成产线分析`);
+    }
+
+    const lineStations = taskLinks.length
+      ? taskLinks.flatMap((link) => {
+        const station = stationById.get(link.station_id);
+        if (!station) return [];
+        return [{
+          station: {
+            ...station,
+            name: link.station_name_snapshot || station.name,
+            version: Number(link.bol_version) || station.version,
+            tt: link.tt_snapshot ?? station.tt,
+            task_seq_no: Number(link.seq_no) || 0,
+          },
+          seqNo: Number(link.seq_no) || 0,
+        }];
+      })
+      : stations.map((station, index) => ({ station, seqNo: index + 1 }));
+
+    if (lineStations.length === 0) throw new NotFoundException(`任务 ${scope.task_no ?? scope.task_id} 没有可见工位`);
+
     const rows: { station: any; elements: any[] }[] = [];
-    for (const station of stations) {
-      const all = await this.elementRepo.find(
+    const sourceStationCounts = { manual: 0, ai_assisted: 0 };
+    const sourceMissingStationIds: Record<AnalysisSource, string[]> = { manual: [], ai_assisted: [] };
+    const missingStationIds: string[] = [];
+    for (const { station, seqNo } of lineStations) {
+      const raw = await this.elementRepo.find(
         withTask({ station_id: station.station_id, bol_version: station.version }, scope),
         { order: { seq: 'ASC' } },
       );
+      const cycles = scope.task_id
+        ? await this.ds.getRepository(CycleObservation).find({
+          where: {
+            tenant_id: currentTenantId() ?? 'DEFAULT',
+            task_id: scope.task_id,
+            station_id: station.station_id,
+            bol_version: station.version,
+          },
+          order: { cycle_no: 'ASC' },
+        })
+        : [];
+      const all = cycles.length ? normalizeCycleElements(raw as any[], cycles) : raw;
+      if (all.some((el) => el.source !== 'ai_assisted')) sourceStationCounts.manual += 1;
+      if (all.some((el) => el.source === 'ai_assisted')) sourceStationCounts.ai_assisted += 1;
+      if (!all.some((el) => el.source !== 'ai_assisted')) sourceMissingStationIds.manual.push(station.station_id);
+      if (!all.some((el) => el.source === 'ai_assisted')) sourceMissingStationIds.ai_assisted.push(station.station_id);
       const elements = filterBySource(all, source);
-      // 来源线过滤后无要素的工位不参与产线聚合，避免用空行拉低平衡率
-      if (source && elements.length === 0) continue;
-      rows.push({ station, elements });
-    }
-    if (rows.length === 0) {
-      throw new NotFoundException(`产线 ${lineId} 在「${source === 'ai_assisted' ? 'AI 自动分解' : '手工分解'}」来源线下没有要素`);
+      if (elements.length === 0) {
+        missingStationIds.push(station.station_id);
+        continue;
+      }
+      rows.push({ station: { ...station, task_seq_no: seqNo }, elements });
     }
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
-    const result = buildLineAnalysis(lineId, rows, vaRules.json, wasteRules.json);
+    const result = rows.length > 0
+      ? buildLineAnalysis(lineId, rows, vaRules.json, wasteRules.json)
+      : {
+        line_id: lineId,
+        tt_s: lineStations[0]?.station?.tt ?? 0,
+        station_count: 0,
+        balance_rate: 0,
+        rows: [],
+        bottleneck: [],
+        totals: { ct_s: 0, va_s: 0, rnva_s: 0, nva_s: 0, outlier_count: 0 },
+      };
+    const seqByStation = new Map(lineStations.map(({ station, seqNo }) => [station.station_id, seqNo]));
+    const orderedRows = result.rows.map((row: any, index: number) => ({
+      ...row,
+      seq_no: seqByStation.get(row.station_id) || index + 1,
+    }));
     // v3.3 enrich：产线元数据（名称/工艺/产品/区域/公司）——驾驶舱页头与摘要面板展示
     const meta = await this.lineMeta(lineId, stations[0]?.tenant_id);
     return {
       ...result,
+      rows: orderedRows,
       ...meta,
       element_source: source ?? 'all',
+      task_scope: scopeMarker(scope),
+      expected_station_count: lineStations.length,
+      missing_station_ids: source ? sourceMissingStationIds[source] : missingStationIds,
+      source_station_counts: sourceStationCounts,
+      source_missing_station_ids: sourceMissingStationIds,
       rule_versions: { va_rules: vaRules.version, waste_triggers: wasteRules.version },
     };
   }

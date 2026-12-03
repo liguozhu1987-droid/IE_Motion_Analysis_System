@@ -32,10 +32,11 @@ export interface AppConfig {
   dashboardCacheTtlMs: number;
   // ai
   aiEnabled: boolean; aiBaseUrl: string; aiKey: string; aiModel: string;
-  aiMonthlyTokenLimit: number; aiTimeoutMs: number;
+  aiMonthlyTokenLimit: number; aiTimeoutMs: number; aiWasteTimeoutMs: number;
   // ai-suggest（AI 改善建议模块；AI_ENABLED=false 时本组配置不生效）
   aiSuggestEnabled: boolean;
   aiLlmBaseUrl: string; aiLlmApiKey: string; aiLlmModel: string;
+  aiSuggestTimeoutMs: number;
   aiBatchCeiling: number;
   aiQuotaScope: 'station' | 'station+version';
   // 告警监控（盘点第 3 类：登录锁定激增 / ai_task 堆积 / HTTP 错误率 → 日志 + 可选 SMTP 邮件。
@@ -53,7 +54,7 @@ export interface AppConfig {
   alertFailMinSample: number | null;
   // SMTP（可选：SMTP_HOST + ALERT_MAIL_TO 都非空才启用发信）
   smtpHost: string; smtpPort: number; smtpUser: string; smtpPass: string;
-  smtpFrom: string; alertMailTo: string;
+  smtpFrom: string; alertMailTo: string; webBaseUrl: string;
   // 统一身份认证（OIDC 双轨开关；关闭时行为与改造前完全一致）
   authOidcEnabled: boolean;
   authLocalLoginEnabled: boolean;
@@ -75,6 +76,15 @@ export interface AppConfig {
 function req(name: string, v: string | undefined): string {
   if (v === undefined || v === '') throw new Error(`缺少必需环境变量 ${name}`);
   return v;
+}
+
+function positiveTimeout(name: string, raw: string | undefined, defaultMs: number): number {
+  if (raw === undefined || raw.trim() === '') return defaultMs;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) {
+    throw new Error(`环境变量 ${name} 必须是 1 到 2147483647 之间的整数`);
+  }
+  return value;
 }
 
 /** 可选百分比阈值：空串/非数字/<=0/>100 一律视为「未配置」（null），由规则自行显式告警 */
@@ -137,11 +147,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     aiModel: env.AI_MODEL ?? 'qwen2.5-14b',
     aiMonthlyTokenLimit: Number(env.AI_MONTHLY_TOKEN_LIMIT ?? 200000),
     aiTimeoutMs: Number(env.AI_TIMEOUT_MS ?? 30000),
+    aiWasteTimeoutMs: positiveTimeout('AI_WASTE_TIMEOUT_MS', env.AI_WASTE_TIMEOUT_MS, 180_000),
     // ai-suggest：默认关闭（开关开启也不依赖既有 ai 模块配置；LLM 端点独立可配）
     aiSuggestEnabled: (env.AI_SUGGEST_ENABLED ?? 'false') === 'true',
     aiLlmBaseUrl: env.AI_LLM_BASE_URL ?? env.AI_BASE_URL ?? 'http://127.0.0.1:8000/v1',
     aiLlmApiKey: env.AI_LLM_API_KEY ?? env.AI_KEY ?? 'na',
     aiLlmModel: env.AI_LLM_MODEL ?? env.AI_MODEL ?? 'qwen2.5-14b',
+    aiSuggestTimeoutMs: positiveTimeout('AI_SUGGEST_TIMEOUT_MS', env.AI_SUGGEST_TIMEOUT_MS, 180_000),
     aiBatchCeiling: Number(env.AI_BATCH_CEILING ?? 0.5),
     aiQuotaScope: (env.AI_QUOTA_SCOPE === 'station+version' ? 'station+version' : 'station') as 'station' | 'station+version',
     alertCheckSec: Math.max(10, Number(env.ALERT_CHECK_SEC ?? 60)),
@@ -161,6 +173,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     smtpPass: env.SMTP_PASS ?? '',
     smtpFrom: (env.SMTP_FROM ?? '').trim(),
     alertMailTo: (env.ALERT_MAIL_TO ?? '').trim(),
+    webBaseUrl: (env.WEB_BASE_URL ?? '').trim().replace(/\/+$/, ''),
     /*
      * 统一身份认证（OIDC）双轨开关，默认「OIDC 关 / 本地登录开」= 与改造前完全一致。
      * 交底书契约：OIDC 成功后仍签发本系统原有本地 JWT，下游鉴权零改动。

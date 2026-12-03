@@ -407,7 +407,7 @@ export default function AiConfigPage() {
             </div>
           )}
           <p className="muted" style={{ fontSize: 12, margin: '10px 0 0' }}>
-            AI 建议永远处于「待审」状态：采纳后才会进入改善任务（status=待实施）；数字（节省秒数/优先级）全部服务端计算，LLM 输出中的数字一律剥除。
+            AI 建议送入改善闭环后形成待补全 Case；Case 审核通过后才创建改善任务。节省秒数/优先级由服务端计算，LLM 输出中的数字一律剥除。
           </p>
         </div>
       )}

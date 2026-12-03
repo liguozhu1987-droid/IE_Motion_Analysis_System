@@ -2,7 +2,7 @@ import { Entity, PrimaryColumn, Column, CreateDateColumn, ManyToOne, JoinColumn 
 import { AiSuggestionBatch } from './ai-suggestion-batch.entity';
 
 /**
- * AI 建议（审前态；铁律①：永远待审，采纳才进 t_improvement）。
+ * AI 建议（审前态；送入改善闭环后标记已采纳，Case 审核通过才进 t_improvement）。
  * est_save_s/priority/tier 全部服务端计算（铁律②：LLM 禁产数字）。
  * status：待审|已采纳|已否决；verif 可验证性 1/2/3（同 priority 次级排序键）。
  * risk_flags：needs_quality_redline|exceeds_batch_ceiling|manual_review（正交加签，不剔除）。
@@ -38,6 +38,8 @@ export class AiSuggestion {
   @Column({ type: 'text', nullable: true }) validation_trace: string | null;
   /** LLM 原文（数字已剥除） */
   @Column({ type: 'text', nullable: true }) raw_json: string | null;
+  /** 阶段 1：LLM 5W1H（JSON；缺失/不足为 NULL，由 Case 提升时回落草稿） */
+  @Column({ type: 'text', nullable: true }) five_w: string | null;
   @Column({ length: 32, nullable: true }) reviewed_by: string | null;
   @Column({ type: 'datetime', nullable: true }) reviewed_at: Date | null;
   /** v3.66 P3：否决原因（自优化闭环用） */

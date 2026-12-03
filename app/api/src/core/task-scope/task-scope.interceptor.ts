@@ -21,7 +21,7 @@ export class TaskScopeInterceptor implements NestInterceptor {
     const http = ctx.switchToHttp();
     const req: any = http.getRequest();
     const res: any = http.getResponse();
-    const holder: TaskScopeHolder = { scope: null };
+    const holder: TaskScopeHolder = { scope: null, user: req?.user ?? null };
 
     return new Observable((subscriber) => {
       runWithTaskScope(holder, () => {

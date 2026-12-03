@@ -63,6 +63,17 @@ const SUITES = {
   'rbac-v358': { script: 'test/test-rbac-v358.cjs', mode: 'api' },
   'permission-matrix': { script: 'test/permission-matrix.cjs', mode: 'api' },
   'ai-suggest-source': { script: 'test/ai-suggest-source-contract.cjs', mode: 'in-process' },
+  'improvement-cases': {
+    script: 'test/improvement-cases-contract.cjs',
+    mode: 'api',
+    env: { AI_SUGGEST_ENABLED: 'true' },
+  },
+  'analysis-task-snapshot': { script: 'test/analysis-task-snapshot.cjs', mode: 'api' },
+  'task-lifecycle': {
+    script: 'test/task-lifecycle-contract.cjs',
+    mode: 'api',
+    extraSql: ["UPDATE t_user SET email = 'admin@ie.local' WHERE user_id = 'u_admin'"],
+  },
   'workbench-segment-stop': {
     script: 'test/workbench-segment-stop.cjs',
     mode: 'api',

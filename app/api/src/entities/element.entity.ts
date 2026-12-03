@@ -31,5 +31,7 @@ export class Element {
   @Column({ type: 'decimal', precision: 4, scale: 2, default: 0.15 }) allowance: number;
   @Column({ type: 'decimal', precision: 10, scale: 2 }) std_time: number;
   @Column({ type: 'int' }) bol_version: number;
+  @Column({ length: 36, nullable: true }) cycle_id: string | null;
+  @Column({ length: 36, nullable: true }) template_element_id: string | null;
   @CreateDateColumn() created_at: Date;
 }

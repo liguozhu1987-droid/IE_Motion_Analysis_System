@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleInit, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit, BadRequestException, NotFoundException } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { readFileSync, existsSync } from 'node:fs';
@@ -9,8 +9,9 @@ import { validate as dslValidate } from './dsl';
 import { APP_CONFIG } from '../config/configuration';
 import { AppConfig } from '../config/configuration';
 import { Inject } from '@nestjs/common';
+import { assertAiWasteValidationPolicy } from './ai-waste-validation-policy';
 
-export const RULE_CODES = ['va_rules', 'waste_triggers', 'ecrsa_map', 'redline_keywords', 'benefit_params', 'motion_standard'] as const;
+export const RULE_CODES = ['va_rules', 'waste_triggers', 'ecrsa_map', 'redline_keywords', 'benefit_params', 'motion_standard', 'motion_economy', 'cycle_sample_policy', 'ai_waste_validation'] as const;
 
 /** 规则文件路径解析：benefit_params 位于 config/（MVP 资产位置），其余在 config/rules/ */
 function ruleFilePath(rulesDir: string, code: string): string {
@@ -27,6 +28,9 @@ const FILE_NAMES: Record<string, string> = {
   redline_keywords: 'redline_keywords.json',
   benefit_params: 'benefit_params.json',
   motion_standard: 'motion_standard.json',
+  motion_economy: 'motion_economy.json',
+  cycle_sample_policy: 'cycle_sample_policy.json',
+  ai_waste_validation: 'ai_waste_validation.json',
 };
 
 interface RuleEntry { json: any; raw: string; version: string; source: 'db' | 'file' }
@@ -106,10 +110,12 @@ export class RulesService implements OnModuleInit {
    *    实际发布版本随响应返回（bumped=true），调用方据此提示，避免"发了 MS1.1 实际是 MS1.2"的隐瞒。
    */
   async publish(code: string, content: any, operator: string): Promise<{ rule_set_id: string; version: string; bumped: boolean }> {
+    this.validateContent(code, content);
     const requested = typeof content?.rv === 'string' && content.rv.trim() ? content.rv.trim() : null;
     if (requested !== null && !VERSION_RE.test(requested)) {
       throw new BadRequestException(`版本号格式应为「字母+数字.数字」（如 RV3.1 / MS1.1），当前为「${requested}」`);
     }
+
     const repo = new RuleSetRepository(this.ds);
     const rows = (await this.ds.getRepository(RuleSet).find({ where: { code } as any, select: ['version'] as any })) as any[];
     const used = new Set(rows.map((r) => String(r.version)));
@@ -146,6 +152,20 @@ export class RulesService implements OnModuleInit {
     return { rule_set_id: id, version, bumped };
   }
 
+  validateContent(code: string, content: unknown): void {
+    if (!(RULE_CODES as readonly string[]).includes(code)) {
+      throw new BadRequestException(`未知规则集：${code}`);
+    }
+    if (!content || typeof content !== 'object' || Array.isArray(content)) {
+      throw new BadRequestException(`${code} 规则内容必须是 JSON 对象`);
+    }
+    try {
+      this.selfCheck(code, content);
+    } catch (error) {
+      throw new BadRequestException((error as Error).message);
+    }
+  }
+
   /** 当前生效规则快照（供 GET /api/rules） */
   snapshot(): Record<string, { version: string; source: string }> {
     const out: Record<string, any> = {};
@@ -164,6 +184,27 @@ export class RulesService implements OnModuleInit {
       rule_set_id: r.rule_set_id, code: r.code, version: r.version,
       is_active: r.is_active, created_by: r.created_by, created_at: r.created_at,
     }));
+  }
+
+  /** 读取历史规则的完整内容，供审计与受控回滚。 */
+  async versionContent(ruleSetId: string): Promise<{ rule_set_id: string; code: string; version: string; content: any }> {
+    const row = await this.ds.getRepository(RuleSet).findOne({ where: { rule_set_id: ruleSetId } as any });
+    if (!row) throw new NotFoundException(`规则版本 ${ruleSetId} 不存在`);
+    let content: unknown;
+    try {
+      content = JSON.parse(row.content);
+    } catch {
+      throw new BadRequestException(`规则版本 ${ruleSetId} 内容不是有效 JSON，不能读取或回滚`);
+    }
+    this.validateContent(row.code, content);
+    return { rule_set_id: row.rule_set_id, code: row.code, version: row.version, content };
+  }
+
+  /** 回滚通过“重新发布历史内容”实现，保留完整版本与操作人审计记录。 */
+  async rollback(ruleSetId: string, operator: string): Promise<{ rule_set_id: string; code: string; version: string; bumped: boolean }> {
+    const previous = await this.versionContent(ruleSetId);
+    const published = await this.publish(previous.code, previous.content, operator);
+    return { ...published, code: previous.code };
   }
 
   /** 供 seed：DB 无记录时从文件灌入 */
@@ -208,5 +249,38 @@ export class RulesService implements OnModuleInit {
       }
     }
     if (json.rv && typeof json.rv !== 'string') throw new Error(`${code}: rv 必须为字符串`);
+    if (code === 'motion_economy') {
+      const list = json.principles ?? [];
+      if (list.length < 10) throw new Error(`motion_economy 自检失败：原则不足 10 条（实际 ${list.length}）`);
+      const codes = new Set<string>();
+      for (const p of list) {
+        if (!/^ME\d{1,2}$/.test(String(p.code ?? ''))) throw new Error(`motion_economy 自检失败：非法编码 ${p.code}`);
+        if (codes.has(String(p.code))) throw new Error(`motion_economy 自检失败：编码重复 ${p.code}`);
+        codes.add(String(p.code));
+        if (!Array.isArray(p.keywords)) throw new Error(`motion_economy 自检失败：${p.code} 缺少 keywords`);
+      }
+    }
+    if (code === 'cycle_sample_policy') {
+      const minCycles = Number(json?.min_cycles);
+      const cvThreshold = Number(json?.cv_threshold);
+      const highCvMinCycles = Number(json?.high_cv_min_cycles);
+      if (!Number.isInteger(minCycles) || minCycles < 1) {
+        throw new Error('cycle_sample_policy 自检失败：min_cycles 必须为正整数');
+      }
+      if (!Number.isFinite(cvThreshold) || cvThreshold < 0) {
+        throw new Error('cycle_sample_policy 自检失败：cv_threshold 必须为非负数');
+      }
+      if (!Number.isInteger(highCvMinCycles) || highCvMinCycles < minCycles) {
+        throw new Error('cycle_sample_policy 自检失败：high_cv_min_cycles 必须是大于等于 min_cycles 的整数');
+      }
+      if (json?.cv_method !== 'sample_std_dev_over_mean'
+        || json?.override_authority !== 'task_owner_or_admin'
+        || json?.allow_override !== true) {
+        throw new Error('cycle_sample_policy 自检失败：CV 方法、覆盖权限或覆盖开关非法');
+      }
+    }
+    if (code === 'ai_waste_validation') {
+      assertAiWasteValidationPolicy(json);
+    }
   }
 }

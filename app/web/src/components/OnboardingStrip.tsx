@@ -13,7 +13,7 @@ const KEY = 'ie_onboarding_dismissed';
  * 三步上手引导条（驾驶舱顶部，可关闭，localStorage 记忆）。
  * 直击"用户进入后无从下手"：每步都是可点击动作而非文字说明。
  */
-export default function OnboardingStrip({ canWrite, canImport, hasStations, sampleStationId }: Props) {
+export default function OnboardingStrip({ canWrite, canImport, hasStations }: Props) {
   const [dismissed, setDismissed] = useState(() => {
     try { return localStorage.getItem(KEY) === '1'; } catch { return false; }
   });
@@ -41,9 +41,6 @@ export default function OnboardingStrip({ canWrite, canImport, hasStations, samp
     </div>
   );
 
-  const stationHref = sampleStationId ? `#/workbench/${sampleStationId}` : '#/stations';
-  const analysisHref = sampleStationId ? `#/analysis/${sampleStationId}` : '#/stations';
-
   return (
     <div className="onboarding no-print">
       <div className="ob-head">
@@ -56,10 +53,10 @@ export default function OnboardingStrip({ canWrite, canImport, hasStations, samp
         {step(1, '定对象',
           hasStations ? '在左侧对象树选择产线与工位' : '先建一个工位，或导入既有分解 CSV',
           { label: hasStations ? '去产线总览看看' : (canWrite ? '新建第一个工位' : '查看现有产线'), href: '#/stations' })}
-        {step(2, '测现状', '进入分解工作台，视频打点分解作业要素并提交',
-          { label: '进分解工作台', href: stationHref })}
-        {step(3, '出方案', '在分析结果页一键生成改善建议，采纳后跟踪验证',
-          { label: '看分析结果', href: analysisHref })}
+        {step(2, '建改善任务', '按本轮活动创建任务，并明确纳入需要分析的产线工位',
+          { label: '创建改善任务', href: '#/my-workbench' })}
+        {step(3, '开展改善', '从任务工位进入分解、分析、浪费识别与改善闭环',
+          { label: '打开任务履历', href: '#/tasks' })}
       </div>
       {!hasStations && (
         <div className="ob-empty">

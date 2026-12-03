@@ -10,9 +10,14 @@ import { AuditLog } from '../../entities/audit-log.entity';
 import { BatchExportRecord } from '../../entities/batch-export-record.entity';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
 import { TaskStation } from '../../entities/task-station.entity';
+import { TaskMember } from '../../entities/task-member.entity';
+import { CycleObservation } from '../../entities/cycle-observation.entity';
+import { CycleTemplate } from '../../entities/cycle-template.entity';
+import { CycleTemplateElement } from '../../entities/cycle-template-element.entity';
 import { StationCollaborator, LineShare } from '../../entities/collaboration.entity';
 import { Element } from '../../entities/element.entity';
 import { Improvement } from '../../entities/improvement.entity';
+import { ImprovementCase } from '../../entities/improvement-case.entity';
 import { Line } from '../../entities/line.entity';
 import { PasswordReset } from '../../entities/password-reset.entity';
 import { Project } from '../../entities/project.entity';
@@ -26,6 +31,7 @@ import { User } from '../../entities/user.entity';
 import { VideoAsset } from '../../entities/video-asset.entity';
 import { VideoDerivative } from '../../entities/video-derivative.entity';
 import { AiCustomDict } from '../../modules/ai-suggest/entities/ai-custom-dict.entity';
+import { AiFeedbackPattern } from '../../modules/ai-suggest/entities/ai-feedback-pattern.entity';
 import { AiLlmProfile } from '../../modules/ai-suggest/entities/ai-llm-profile.entity';
 import { AiSetting } from '../../modules/ai-suggest/entities/ai-setting.entity';
 import { AiSuggestionBatch } from '../../modules/ai-suggest/entities/ai-suggestion-batch.entity';
@@ -34,21 +40,24 @@ import { AiWasteBatch } from '../../modules/ai-waste/entities/ai-waste-batch.ent
 import { AiWasteFinding } from '../../modules/ai-waste/entities/ai-waste-finding.entity';
 import { AiWasteIssue } from '../../modules/ai-waste/entities/ai-waste-issue.entity';
 import { AiWasteKb } from '../../modules/ai-waste/entities/ai-waste-kb.entity';
+import { AiWasteAnalysisSet } from '../../modules/ai-waste/entities/ai-waste-analysis-set.entity';
+import { AiWasteAnalysisItem } from '../../modules/ai-waste/entities/ai-waste-analysis-item.entity';
 
 /**
- * 全部实体（29 个类 / 25 文件）。必须显式列出而非 glob 路径：
+ * 全部实体必须显式列出而非 glob 路径：
  * 打包形态（Node SEA 单文件可执行程序）下实体类内联在 bundle 里，磁盘上不存在
  * entities/*.entity.js 文件，glob 会静默匹配 0 个 → TypeORM 无元数据直接崩。
  * 显式数组在 dev（node 直跑 dist）与 SEA 两种形态下行为完全一致。
  */
 export const ENTITIES = [
-  AiTask, AiUsageEvent, AuditLog, BatchExportRecord, DecompositionTask, TaskStation,
-  StationCollaborator, LineShare, Element, Improvement, Line,
+  AiTask, AiUsageEvent, AuditLog, BatchExportRecord, DecompositionTask, TaskStation, TaskMember,
+  CycleObservation, CycleTemplate, CycleTemplateElement,
+  StationCollaborator, LineShare, Element, Improvement, ImprovementCase, Line,
   PasswordReset, Project, Role, Permission, UserRole, RolePermission, RefreshToken,
   RuleSet, Station, Tenant, User, VideoAsset, VideoDerivative,
   SsoUser, SsoUserMap,
-  AiCustomDict, AiLlmProfile, AiSetting, AiSuggestionBatch, AiSuggestion,
-  AiWasteBatch, AiWasteFinding, AiWasteIssue, AiWasteKb,
+  AiCustomDict, AiFeedbackPattern, AiLlmProfile, AiSetting, AiSuggestionBatch, AiSuggestion,
+  AiWasteBatch, AiWasteFinding, AiWasteIssue, AiWasteKb, AiWasteAnalysisSet, AiWasteAnalysisItem,
 ] as const;
 
 /** 双数据源：DB_TYPE=mssql（SQL Server 生产）/ sqlite（开发演示）。
