@@ -64,7 +64,7 @@ export default function StationListPage({ stations, lineId, onLineChange, create
     setBusy(true); setError(null);
     try {
       const r = await api.deleteStation(s.station_id);
-      setMsg(`已删除工位 ${s.name}（${s.station_id}）· 级联删除要素 ${r.cascaded.elements} 条、改善 ${r.cascaded.improvements} 条`);
+      setMsg(`已删除工位 ${s.name}（${s.station_code ?? s.station_id}）· 级联删除要素 ${r.cascaded.elements} 条、改善 ${r.cascaded.improvements} 条`);
       window.dispatchEvent(new CustomEvent('stations:changed'));
 
     } catch (err) {
@@ -100,7 +100,7 @@ export default function StationListPage({ stations, lineId, onLineChange, create
     setShowCreate(false);
     setEditTarget(null);
     setError(null);
-    setMsg(wasEdit ? `已保存修改：${saved.name}（${saved.station_id}）` : `已创建 ${saved.name}（${saved.station_id}）· 产线 ${targetLine}`);
+    setMsg(wasEdit ? `已保存修改：${saved.name}（${saved.station_code ?? saved.station_id}）` : `已创建 ${saved.name}（${saved.station_code ?? saved.station_id}）· 产线 ${targetLine}`);
     setHighlightId(saved.station_id);
     if (targetLine !== lineId) onLineChange(targetLine);
     emitStationsChanged();
@@ -112,9 +112,9 @@ export default function StationListPage({ stations, lineId, onLineChange, create
   return (
     <div>
       <div className="page-head">
-        <h1>{scope === 'shared' ? '共享给我' : scope === 'mine' ? '我的工作台' : '产线总览'}</h1>
+        <h1>工位主数据</h1>
         <span className="sub">
-          {lineId ?? '未选择产线'} · {lineStations.length} 个工位 · 主数据维护；分析与改善履历按任务隔离
+          {lineId ?? '未选择产线'} · {lineStations.length} 个工位 · 工位独立维护；分析与改善履历按任务隔离
         </span>
         <div className="spacer" />
         {lines.length > 1 && (
@@ -126,10 +126,7 @@ export default function StationListPage({ stations, lineId, onLineChange, create
               label: `${line}（${stations.filter((s) => s.line_id === line).length}工位）`,
             }))} />
         )}
-        {lineId && can('analysis:read') && (
-          <a className="btn sm" href={`#/line-analysis/${encodeURIComponent(lineId)}`}>产线分析</a>
-        )}
-        {can('element:read') && <a className="btn sm" href="#/tasks">改善任务</a>}
+        {can('element:read') && <a className="btn sm" href="#/my-workbench">我的工作台</a>}
         {canWrite && (
           <button className="btn sm" onClick={() => setShowLineShare(true)} title="把名下某产线的工位批量共享给同事">整线共享</button>
         )}
@@ -139,7 +136,7 @@ export default function StationListPage({ stations, lineId, onLineChange, create
       {/* v3.42 个人工作台视角：我的 / 共享给我 / 全部（全部仅 admin 可见） */}
       <div className="row tight" style={{ marginBottom: 12 }}>
         <button className={`btn sm${scope === 'mine' ? ' primary' : ''}`} onClick={() => setScope('mine')}>
-          我的（{stations.filter((s) => s.owner_user_id === myId).length}）
+          我的工位（{stations.filter((s) => s.owner_user_id === myId).length}）
         </button>
         <button className={`btn sm${scope === 'shared' ? ' primary' : ''}`} onClick={() => setScope('shared')}>
           共享给我（{stations.filter((s) => s.owner_user_id && s.owner_user_id !== myId).length}）
@@ -152,8 +149,8 @@ export default function StationListPage({ stations, lineId, onLineChange, create
       </div>
 
       <div className="task-context-banner" role="note">
-        本页只维护产线与工位主数据。分解、分析、浪费识别、AI 建议和改善闭环均须先选择具体改善任务，
-        避免不同轮次的数据混在一起。<a href="#/tasks">打开改善任务</a>
+        本页只维护工位主数据。要分解或分析，请先在“我的工作台”打开改善任务，再从任务详情选择工位。
+        <a href="#/my-workbench">打开我的工作台</a>
       </div>
 
       {error && <div className="error-banner">{error}</div>}
@@ -166,7 +163,7 @@ export default function StationListPage({ stations, lineId, onLineChange, create
           <div className="modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
             <h3 style={{ marginTop: 0 }}>确认删除工位？</h3>
             <p>
-              即将删除 <b>{deleteTarget.name}</b>（{deleteTarget.station_id}）。
+              即将删除 <b>{deleteTarget.name}</b>（{deleteTarget.station_code ?? deleteTarget.station_id}）。
               该操作不可恢复，将一并删除：
             </p>
             <ul style={{ margin: '8px 0 16px', paddingLeft: 20 }}>
@@ -219,7 +216,7 @@ export default function StationListPage({ stations, lineId, onLineChange, create
                 </h3>
                 <span className="tag t-gray">工位主数据</span>
               </div>
-              <div className="muted mono" style={{ marginBottom: 8 }}>{station.station_id}</div>
+              <div className="muted mono" style={{ marginBottom: 8 }}>{station.station_code ?? station.station_id}</div>
               <div className="row" style={{ gap: 18, marginBottom: 10 }}>
                 <div>
                   <div className="muted">标称节拍 TT</div>
@@ -230,7 +227,6 @@ export default function StationListPage({ stations, lineId, onLineChange, create
                 任务内的分解版本与指标请在任务详情查看 · 更新 {station.updated_at ? station.updated_at.slice(0, 16).replace('T', ' ') : '—'}
               </div>
               <div className="row" style={{ marginTop: 12, flexWrap: 'wrap' }}>
-                <a className="btn primary sm" href="#/my-workbench">选择改善任务</a>
                 {/* v3.42 共享（仅 owner/admin）；编辑/删除（owner/admin，station:write 已由 canWrite 把门） */}
                 {canWrite && (station.owner_user_id === myId || isAdmin) && (
                   <button className="btn ghost sm" onClick={() => setShareTarget(station)}>共享</button>

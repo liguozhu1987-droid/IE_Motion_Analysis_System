@@ -21,7 +21,7 @@ import { getCurrentTaskId, taskRouteHref } from '../taskContext';
  * 两个模块——路由/页面/接口/数据表全部独立，不做任何交叉合并。
  *
  * 交互主线：
- *  1. 「AI诊断与改善分析/开始识别」→ POST generate / generate-manual（WV8 单循环聚焦识别→校验→服务端估算→落库待处理）；
+ *  1. 「AI诊断与改善分析/开始识别」→ POST generate / generate-manual（WV9 单循环聚焦识别→校验→服务端估算→落库待处理）；
  *  2. 浪费点表格 + 按待复核优先排序的问题表格，证据/5W2H 可展开，动作经济方向直显;
  *  3. 问题确认与改善措施流转遵循改善闭环状态约束;
  *  4. 校验轨迹折叠面板（W1-W3 处置透明）；
@@ -516,15 +516,17 @@ export default function AiWastePage(
         <span className="muted">分析来源</span>
         <div className="aw-source-switch" role="group" aria-label="分析来源">
           <button type="button" className={`btn sm${source === 'ai_assisted' ? ' primary' : ''}`}
+            title="当前任务与版本中可供浪费识别的 AI 分解要素数（不含异常项）"
             aria-pressed={source === 'ai_assisted'} onClick={() => switchSource('ai_assisted')}>
-            AI 分解{data?.source_availability ? `（${data.source_availability.ai_assisted}）` : ''}
+            AI 分解{data?.source_availability ? `（${data.source_availability.ai_assisted ?? '未知'}）` : ''}
           </button>
           <button type="button" className={`btn sm${source === 'manual' ? ' primary' : ''}`}
+            title="当前任务与版本中可供浪费识别的手工分解要素数（不含异常项）"
             aria-pressed={source === 'manual'} onClick={() => switchSource('manual')}>
-            手工分解{data?.source_availability ? `（${data.source_availability.manual}）` : ''}
+            手工分解{data?.source_availability ? `（${data.source_availability.manual ?? '未知'}）` : ''}
           </button>
         </div>
-        <span className="muted">输入要素 {inputElementCount ?? '—'}</span>
+        <span className="muted">本次可分析要素 {inputElementCount ?? '—'}</span>
         <details className="aw-advanced-filters">
           <summary>筛选与历史{scopeAll || originFilter !== 'all' ? ' · 已启用' : ''}</summary>
           <div className="aw-advanced-filter-content">

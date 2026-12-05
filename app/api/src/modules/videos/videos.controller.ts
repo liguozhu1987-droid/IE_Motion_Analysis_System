@@ -13,12 +13,15 @@ import { AuthedRequest, AuthUser } from '../../auth/auth-user.interface';
 import { Public } from '../../rbac/public.decorator';
 import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { VideosService } from './videos.service';
+import { loadCapacityConfig } from './derivative-capacity';
+import { assertDiskReserve, assertSourceCapacity, readAvailableBytes, readSourceVideoFiles } from './video-storage-capacity';
 import { ChunkUploadService } from './chunk-upload.service';
 import { MEDIA_TOKEN_SCOPE, parseJwtTtlSec, resolveAuthUser, sendFileSafe } from './video-auth.helper';
 import { APP_CONFIG, AppConfig } from '../../core/config/configuration';
 
 /** 上传临时目录：转码/直通完成后即删除，只留 storage/videos/<uuid>.mp4 终态 */
 const TMP_DIR = path.resolve(process.cwd(), 'storage', 'videos', 'tmp');
+const MAX_UPLOAD_BYTES = Number(process.env.VIDEO_MAX_MB ?? 2048) * 1024 * 1024;
 
 @Controller('videos')
 export class VideosController {
@@ -58,7 +61,24 @@ export class VideosController {
         cb(null, `up_${Date.now()}_${Math.random().toString(36).slice(2, 8)}${ext}`);
       },
     }),
-    limits: { fileSize: Number(process.env.VIDEO_MAX_MB ?? 2048) * 1024 * 1024, files: 1 },
+    fileFilter: (req, _file, cb) => {
+      const rawLength = req.headers['content-length'];
+      const contentLength = typeof rawLength === 'string' ? Number(rawLength) : Number.NaN;
+      const incomingBytes = Number.isFinite(contentLength) && contentLength > 0
+        ? contentLength
+        : MAX_UPLOAD_BYTES;
+      try {
+        const capacity = loadCapacityConfig();
+        const sourceBytes = readSourceVideoFiles(path.resolve(process.cwd(), 'storage', 'videos'))
+          .reduce((sum, video) => sum + video.size, 0);
+        assertSourceCapacity(sourceBytes, 1, capacity);
+        assertDiskReserve(readAvailableBytes(TMP_DIR), incomingBytes, capacity);
+        cb(null, true);
+      } catch (e) {
+        cb(e as Error, false);
+      }
+    },
+    limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
   }))
   async upload(
     @Req() req: Request,

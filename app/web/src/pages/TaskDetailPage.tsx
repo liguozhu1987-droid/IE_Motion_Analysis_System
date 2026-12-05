@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, ApiError, type Improvement, type LineAnalysis, type Station, type TaskDetail, type TaskMember, type TaskMemberCandidate, type TaskStationLink } from '../api';
+import { api, ApiError, type Improvement, type LineAnalysis, type Station, type TaskDetail, type TaskMember, type TaskMemberCandidate, type TaskStationCandidate, type TaskStationLink } from '../api';
 import { useAuth } from '../auth';
 import BatchExportDialog from '../components/BatchExportDialog';
 import CreateStationWizard from '../components/CreateStationWizard';
@@ -49,6 +49,9 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
   const [memberUserId, setMemberUserId] = useState('');
   const [memberRole, setMemberRole] = useState<'viewer' | 'operator'>('viewer');
   const [newOwnerId, setNewOwnerId] = useState('');
+  const [stationCandidates, setStationCandidates] = useState<TaskStationCandidate[]>([]);
+  const [stationCandidatesLoading, setStationCandidatesLoading] = useState(false);
+  const [stationCandidatesError, setStationCandidatesError] = useState<string | null>(null);
 
   const loadDetail = useCallback(async () => {
     setError(null);
@@ -65,6 +68,25 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
   }, [taskId]);
 
   useEffect(() => { void loadDetail(); }, [loadDetail]);
+  useEffect(() => {
+    if (!detail?.can_manage_task) {
+      setStationCandidates([]);
+      setStationCandidatesError(null);
+      setStationCandidatesLoading(false);
+      return;
+    }
+    let alive = true;
+    setStationCandidates([]);
+    setStationCandidatesLoading(true);
+    setStationCandidatesError(null);
+    api.taskStationCandidates(detail.line_id, taskId)
+      .then((rows) => { if (alive) setStationCandidates(rows); })
+      .catch((err: unknown) => {
+        if (alive) setStationCandidatesError(err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => { if (alive) setStationCandidatesLoading(false); });
+    return () => { alive = false; };
+  }, [detail?.line_id, detail?.can_manage_task, taskId]);
   useEffect(() => {
     let alive = true;
     const loadMembers = async () => {
@@ -155,14 +177,16 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
   }, [detail, taskId]);
 
   const linkedIds = useMemo(() => new Set(detail?.stations.map((link) => link.station_id) ?? []), [detail]);
-  const availableStations = useMemo(() => stations
+  const availableStations = useMemo(() => stationCandidates
     .filter((station) => station.line_id === detail?.line_id && !linkedIds.has(station.station_id))
-    .sort((a, b) => a.station_id.localeCompare(b.station_id)), [detail?.line_id, linkedIds, stations]);
+    .sort((a, b) => a.station_code.localeCompare(b.station_code)), [detail?.line_id, linkedIds, stationCandidates]);
   const stationOptions = availableStations.map((station) => ({
     value: station.station_id,
-    label: `${station.station_id} · ${station.name}`,
+    label: `${station.station_code} · ${station.name}`,
   }));
-  const stationMap = useMemo(() => new Map(stations.map((station) => [station.station_id, station])), [stations]);
+  const stationMap = useMemo(() => new Map(
+    [...stations, ...stationCandidates].map((station) => [station.station_id, station]),
+  ), [stationCandidates, stations]);
   const orderedImprovements = useMemo(() => [...trackedImprovements].sort((a, b) =>
     a.station_id.localeCompare(b.station_id) || a.imp_id.localeCompare(b.imp_id)), [trackedImprovements]);
   const actualSavingTotal = trackedImprovements.reduce((total, item) =>
@@ -194,7 +218,7 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
     try {
       await api.addTaskStations(taskId, [addSelected]);
       setAddSelected('');
-      setMessage('工位已纳入当前任务，工位版本已锁定。');
+      setMessage('工位已加入任务。');
       await loadDetail();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : (err as Error).message);
@@ -371,7 +395,7 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
       {(detail.can_manage_task || taskMembers.length > 0) && (
         <section className="task-card">
           <div className="task-list-head">
-            <div><h2>任务成员</h2><p className="muted">任务角色只控制任务范围；工位数据仍按原有工位权限隔离。</p></div>
+            <div><h2>任务成员</h2></div>
           </div>
           {canEditMembers && (
             <div className="task-member-toolbar">
@@ -425,17 +449,20 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
 
       <section className="task-card">
         <div className="task-list-head">
-          <div><h2>任务工位</h2><p className="muted">每个工位锁定本轮纳入时的分解版本；跨轮改善需新建任务。</p></div>
+          <div><h2>任务工位</h2><p className="muted">本任务按工位纳入时的分解版本分析；新一轮改善请新建任务。</p></div>
           {canEditMembers && (
             <div className="task-member-add">
               <SelectMenu ariaLabel="选择要纳入的工位" value={addSelected} onChange={setAddSelected}
-                options={[{ value: '', label: '选择本产线工位' }, ...stationOptions]}
-                disabled={stationOptions.length === 0 || busy} />
+                options={[{ value: '', label: stationCandidatesLoading ? '加载工位…' : '选择本产线工位' }, ...stationOptions]}
+                disabled={stationCandidatesLoading || !!stationCandidatesError || stationOptions.length === 0 || busy} />
               <button className="btn sm" onClick={() => void addStation()} disabled={!addSelected || busy}>纳入任务</button>
               <button className="btn ghost sm" onClick={() => setShowCreateStation(true)}>新建工位</button>
             </div>
           )}
         </div>
+        {stationCandidatesError && <div className="task-error-inline" role="alert">
+          工位候选加载失败：{stationCandidatesError}。请刷新任务后重试。
+        </div>}
         {detail.stations.length === 0 ? (
           <div className="task-empty">当前任务尚未纳入工位。可从现有工位中选择，或在本任务下新建工位。</div>
         ) : (
@@ -448,7 +475,7 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
                 <article className={`task-station-card${activeMember ? '' : ' withdrawn'}`} key={link.station_id}>
                   <div className="task-station-main">
                     <div className="task-station-title">
-                      <strong className="mono">{link.station_id}</strong>
+                      <strong className="mono">{station?.station_code ?? link.station_code_snapshot ?? link.station_id}</strong>
                       <span>{station?.name ?? link.station_name_snapshot}</span>
                       {!activeMember && <span className="task-status task-status-archived">已退出</span>}
                     </div>
@@ -544,7 +571,7 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
                 <tbody>
                   {orderedImprovements.map((item) => (
                     <tr key={item.imp_id}>
-                      <td><strong>{item.station_id}</strong>{item.station_name ? ` · ${item.station_name}` : ''}</td>
+                      <td><strong>{stationMap.get(item.station_id)?.station_code ?? item.station_id}</strong>{item.station_name ? ` · ${item.station_name}` : ''}</td>
                       <td style={{ minWidth: 240, maxWidth: 440, whiteSpace: 'normal' }}>
                         {item.actual_measure || item.measure || '—'}
                       </td>

@@ -8,8 +8,9 @@ import ContextPanel from './components/ContextPanel';
 import OnboardingStrip from './components/OnboardingStrip';
 import UserMenu from './components/UserMenu';
 import ErrorBoundary from './components/ErrorBoundary';
-import { api, type AiSuggestElementSource, type AiWasteElementSource, type DashboardFilters, type DashboardSummary, type LinesSummary, type Station } from './api';
-import { setRouteTaskId } from './taskContext';
+import { api, type AiSuggestElementSource, type AiWasteElementSource, type DashboardFilters, type DashboardSummary, type DecompositionTask, type LinesSummary, type Station } from './api';
+import { getRecentTaskId, setRouteTaskId } from './taskContext';
+import { buildTaskStationNavigationScope, filterStationsForTask, type TaskStationNavigationScope } from './task-station-navigation';
 
 // 按路由拆包（报告 W3）：页面组件走 React.lazy 动态导入，避免单 chunk 过大拖累驾驶舱首屏 LCP。
 // 常驻 shell 组件（树/面包屑/页签/上下文面板）保持静态导入，路由切换时才按需加载对应页面 chunk。
@@ -41,6 +42,7 @@ const HelpPage = lazy(() => import('./pages/HelpPage'));
 const TasksPage = lazy(() => import('./pages/TasksPage'));
 const TaskDetailPage = lazy(() => import('./pages/TaskDetailPage'));
 const MyWorkbenchPage = lazy(() => import('./pages/MyWorkbenchPage'));
+const EMPTY_STATION_IDS: ReadonlySet<string> = new Set();
 
 /** 路由 chunk 加载中的占位（替代整页白屏） */
 function PageFallback() {
@@ -185,6 +187,11 @@ function Shell() {
   const { user, booting, can } = useAuth();
   const [route, setRoute] = useState<Route>(readRoute);
   const [stations, setStations] = useState<Station[]>([]);
+  const [taskStationScopeState, setTaskStationScopeState] = useState<{
+    taskId: string;
+    scope: TaskStationNavigationScope | null;
+    error: string | null;
+  } | null>(null);
   /** 产线概览（导航层：名称/平衡率/待办；随工位变化刷新） */
   const [linesSummary, setLinesSummary] = useState<LinesSummary | null>(null);
   /** 新建分析对象向导的打开信号（对象树/顶栏触发，递增即打开） */
@@ -202,6 +209,8 @@ function Shell() {
   const [dashFilters, setDashFilters] = useState<DashboardFilters>({});
   const [dashSummary, setDashSummary] = useState<DashboardSummary | null>(null);
   const [dashDim, setDashDim] = useState<DashboardSummary | null>(null);
+  /** 看板任务下拉数据源（生效且可读的任务；同一工位可归属多个任务） */
+  const [dashTasks, setDashTasks] = useState<DecompositionTask[]>([]);
   const [dashLoading, setDashLoading] = useState(false);
   const [dashDimVersion, setDashDimVersion] = useState(0);
 
@@ -235,15 +244,37 @@ function Shell() {
     return () => window.removeEventListener('stations:changed', onChanged);
   }, [user, reloadStations]);
 
-  /* 维度字典：无筛选全量一次（数据变更时重取） */
+  /* 看板任务清单：生效任务（同一工位可归属多个任务） */
+  useEffect(() => {
+    if (!user) { setDashTasks([]); return; }
+    let alive = true;
+    api.listTasks({ status: 'active', scope: 'all', limit: 100 })
+      .then((r) => { if (alive) setDashTasks((r.items ?? []).filter((t) => !t.is_legacy)); })
+      .catch(() => { if (alive) setDashTasks([]); });
+    return () => { alive = false; };
+  }, [user, dashDimVersion]);
+
+  /* 默认任务：优先最近访问任务，否则取最新创建的生効任务（与后端聚合默认口径一致） */
+  useEffect(() => {
+    if (dashTasks.length === 0) return;
+    setDashFilters((prev) => {
+      if (prev.task_id && dashTasks.some((t) => t.task_id === prev.task_id)) return prev;
+      const recent = getRecentTaskId();
+      const pick = dashTasks.find((t) => t.task_id === recent)
+        ?? [...dashTasks].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())[0];
+      return pick ? { ...prev, task_id: pick.task_id } : prev;
+    });
+  }, [dashTasks]);
+
+  /* 维度字典：按当前任务取全量一次（数据变更时重取） */
   useEffect(() => {
     if (!canGroup) return;
     let alive = true;
-    api.dashboard.summary()
+    api.dashboard.summary(dashFilters.task_id ? { task_id: dashFilters.task_id } : {})
       .then((s) => { if (alive) setDashDim(s); })
       .catch(() => { if (alive) setDashDim(null); });
     return () => { alive = false; };
-  }, [canGroup, dashDimVersion]);
+  }, [canGroup, dashDimVersion, dashFilters.task_id]);
 
   /* 当前筛选聚合（L1 页面与关注面板数据源） */
   useEffect(() => {
@@ -280,11 +311,59 @@ function Shell() {
   const routeContextId = route.page === 'line-analysis' ? route.lineId
     : route.page === 'task-detail' ? route.id : routeStationId;
   const routeTaskId = route.page === 'task-detail' ? route.id : ('taskId' in route ? route.taskId ?? '' : '');
+  const taskNavigationId = route.page === 'task-detail' ? '' : routeTaskId;
+  useEffect(() => {
+    if (!user || !taskNavigationId) {
+      setTaskStationScopeState(null);
+      return;
+    }
+    let alive = true;
+    setTaskStationScopeState(null);
+    api.taskDetail(taskNavigationId)
+      .then((task) => {
+        if (alive) setTaskStationScopeState({
+          taskId: taskNavigationId,
+          scope: buildTaskStationNavigationScope(task),
+          error: null,
+        });
+      })
+      .catch((err: unknown) => {
+        if (alive) setTaskStationScopeState({
+          taskId: taskNavigationId,
+          scope: null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return () => { alive = false; };
+  }, [taskNavigationId, user]);
+  const taskScopeState = taskStationScopeState?.taskId === taskNavigationId ? taskStationScopeState : null;
+  const taskStationScope = taskScopeState?.scope ?? null;
+  const taskStationScopeLoading = Boolean(taskNavigationId && !taskScopeState);
+  const taskStationScopeError = taskScopeState?.error ?? null;
+  const navigationStations = taskNavigationId
+    ? taskStationScope ? filterStationsForTask(stations, taskStationScope) : []
+    : stations;
+  const navigationLines = taskNavigationId
+    ? taskStationScope
+      ? (linesSummary?.lines ?? [])
+        .filter((line) => line.line_id === taskStationScope.lineId)
+        .map((line) => ({
+          ...line,
+          station_count: taskStationScope.stationIds.size,
+          decomposed_count: taskStationScope.decomposedStationCount,
+        }))
+      : []
+    : linesSummary?.lines ?? [];
   const routeSource = 'source' in route ? route.source ?? '' : '';
   const routeKey = `${route.page}:${routeContextId}:${routeTaskId}:${routeSource}`;
   const [deniedStation, setDeniedStation] = useState<string | null>(null);
   useEffect(() => {
     if (!routeStationId) { setStationDetail(null); setDeniedStation(null); return; }
+    if (taskNavigationId && (!taskStationScope || !taskStationScope.stationIds.has(routeStationId))) {
+      setStationDetail(null);
+      setDeniedStation(null);
+      return;
+    }
     let alive = true;
     api.station(routeStationId)
       .then((s) => { if (alive) { setStationDetail(s); setDeniedStation(null); setSelectedLine(s.line_id); } })
@@ -296,7 +375,7 @@ function Shell() {
         else setDeniedStation(null);
       });
     return () => { alive = false; };
-  }, [routeStationId]);
+  }, [routeStationId, taskNavigationId, taskStationScope]);
 
   useEffect(() => {
     if (route.page === 'line-analysis') setSelectedLine(route.lineId);
@@ -356,14 +435,23 @@ function Shell() {
       ? !can('settings:benefit-read') && !can('rule:read')
       : !can(ROUTE_PERMISSION[route.page]);
   const onStationRoute = route.page === 'workbench' || route.page === 'analysis' || route.page === 'compare' || route.page === 'diff' || route.page === 'ai-suggestions' || route.page === 'ai-segment' || route.page === 'ai-waste' || route.page === 'cases';
-  const lineForPanel = route.page === 'line-analysis' ? route.lineId : stationDetail?.line_id ?? selectedLine;
-  const sameLineStations = stations.filter((s) => s.line_id === lineForPanel);
+  const lineForPanel = route.page === 'line-analysis'
+    ? route.lineId
+    : stationDetail?.line_id ?? (taskNavigationId ? taskStationScope?.lineId ?? '' : selectedLine);
+  const sameLineStations = navigationStations.filter((s) => s.line_id === lineForPanel);
   const sampleStationId = sameLineStations[0]?.station_id ?? '';
+  const allowedTaskStationIds = taskNavigationId
+    ? taskStationScope?.stationIds ?? EMPTY_STATION_IDS
+    : undefined;
   const sysActive = route.page === 'settings' || route.page === 'admin-users' || route.page === 'change-password' || route.page === 'ai-config' || route.page === 'ai-usage';
 
   const switchStation = (id: string) => {
     if (!routeTaskId) {
       window.location.hash = '#/tasks';
+      return;
+    }
+    if (taskNavigationId && !taskStationScope?.stationIds.has(id)) {
+      window.location.hash = `#/tasks/${encodeURIComponent(taskNavigationId)}`;
       return;
     }
     const keep = onStationRoute ? route.page : 'workbench';
@@ -462,8 +550,8 @@ function Shell() {
           />
         ) : route.page === 'help' ? null : (
           <StationTree
-            stations={stations}
-            lines={linesSummary?.lines ?? []}
+            stations={navigationStations}
+            lines={navigationLines}
             company={linesSummary?.company ?? ''}
             region={linesSummary?.region ?? null}
             selectedLine={selectedLine}
@@ -471,12 +559,10 @@ function Shell() {
             collapsed={treeCollapsed}
             onToggleCollapse={toggleCollapse}
             onSelectLine={(l) => { setSelectedLine(l); if (route.page !== 'stations') window.location.hash = '#/stations'; }}
-            onOpenStation={(id) => {
-              if (!onStationRoute || !routeTaskId) {
-                window.location.hash = '#/tasks';
-                return;
-              }
-              window.location.hash = `#/workbench/${encodeURIComponent(id)}?task_id=${encodeURIComponent(routeTaskId)}`;
+            onOpenStation={() => {
+              window.location.hash = routeTaskId
+                ? `#/tasks/${encodeURIComponent(routeTaskId)}`
+                : '#/my-workbench';
             }}
             canWrite={can('station:write')}
             onCreateStation={requestCreate}
@@ -543,12 +629,9 @@ function Shell() {
             <Suspense fallback={<PageFallback />}>
             {denied ? (
               <div className="deny-card">
-                <div className="eyebrow">Access Denied · 403</div>
+                <div className="eyebrow">访问受限</div>
                 <h3>当前角色无权访问该页面</h3>
-                <p>
-                  本页面需要权限 <span className="deny-code">{ROUTE_PERMISSION[route.page] || '—'}</span>
-                  ，你的账号未获得该权限。权限由所属角色决定，请联系管理员调整授权后再访问。
-                </p>
+                <p>当前账号没有访问此页面的权限。请联系管理员申请访问。</p>
                 <div className="deny-actions">
                   <a className="btn sm primary" href={homeHash}>返回{homeLabel}</a>
                   <a className="btn sm" href="#/help">查看帮助中心</a>
@@ -558,14 +641,32 @@ function Shell() {
               /* v3.55：工位级可见范围收口——他人工位统一给明确解释，
                  并给出回到自己范围的出口（左侧树 / 工位清单）。 */
               <div className="deny-card">
-                <div className="eyebrow">Out Of Scope · 403</div>
+                <div className="eyebrow">工位不可用</div>
                 <h3>工位 <span className="mono">{deniedStation}</span> 不在你的可见范围内</h3>
-                <p>
-                  按行级授权规则，你只能查看<b>自己建立的</b>、<b>被共享给你的</b>，以及<b>你负责产线上</b>的工位分析结果。
-                  如需访问该工位，请联系工位拥有人或管理员为你添加共享授权。
-                </p>
+                <p>你没有查看此工位的权限。请联系工位负责人或管理员申请访问。</p>
                 <div className="deny-actions">
                   <a className="btn sm primary" href="#/stations">回到工位清单</a>
+                </div>
+              </div>
+            ) : taskStationScopeLoading ? (
+              <div className="task-context-banner" role="status">正在加载工作台…</div>
+            ) : taskStationScopeError ? (
+              <div className="deny-card" role="alert">
+                <div className="eyebrow">加载失败</div>
+                <h3>暂时无法打开工作台</h3>
+                <p>任务信息加载失败：{taskStationScopeError}</p>
+                <div className="deny-actions">
+                  <a className="btn sm primary" href={`#/tasks/${encodeURIComponent(taskNavigationId)}`}>返回当前任务</a>
+                </div>
+              </div>
+            ) : taskNavigationId && routeStationId && taskStationScope
+              && !taskStationScope.stationIds.has(routeStationId) ? (
+              <div className="deny-card" role="alert">
+                <div className="eyebrow">工位不可用</div>
+                <h3>该工位不在此任务的工位清单中</h3>
+                <p>请返回任务详情，从任务工位列表进入；如需使用此工位，请联系任务负责人。</p>
+                <div className="deny-actions">
+                  <a className="btn sm primary" href={`#/tasks/${encodeURIComponent(taskNavigationId)}`}>返回当前任务</a>
                 </div>
               </div>
             ) : route.page === 'dashboard' ? (
@@ -573,9 +674,10 @@ function Shell() {
                 filters={dashFilters}
                 summary={dashSummary}
                 dim={dashDim}
+                tasks={dashTasks}
                 loading={dashLoading}
                 onChange={patchDashFilters}
-                onReset={() => setDashFilters({})}
+                onReset={() => setDashFilters((prev) => ({ task_id: prev.task_id }))}
                 onOpenLine={openLine}
               />
             ) : route.page === 'stations' ? (
@@ -597,7 +699,7 @@ function Shell() {
             ) : route.page === 'improvements' ? (
               <ImprovementsPage />
             ) : route.page === 'my-workbench' ? (
-              <MyWorkbenchPage lines={linesSummary?.lines ?? []} stations={stations} />
+              <MyWorkbenchPage lines={linesSummary?.lines ?? []} />
             ) : route.page === 'tasks' ? (
               <TasksPage lines={linesSummary?.lines ?? []} />
             ) : route.page === 'task-detail' ? (
@@ -660,14 +762,13 @@ function Shell() {
             station={stationDetail}
             dash={route.page === 'dashboard' ? dashSummary : null}
             onOpenLine={openLine}
-            onOpenStation={(id) => {
-              if (!routeTaskId) {
-                window.location.hash = '#/tasks';
-                return;
-              }
-              window.location.hash = `#/workbench/${encodeURIComponent(id)}?task_id=${encodeURIComponent(routeTaskId)}`;
+            onOpenStation={() => {
+              window.location.hash = routeTaskId
+                ? `#/tasks/${encodeURIComponent(routeTaskId)}`
+                : '#/my-workbench';
             }}
-            lineRow={(linesSummary?.lines ?? []).find((l) => l.line_id === lineForPanel) ?? null}
+            lineRow={taskNavigationId ? null : (linesSummary?.lines ?? []).find((l) => l.line_id === lineForPanel) ?? null}
+            allowedStationIds={allowedTaskStationIds}
             company={linesSummary?.company}
             region={linesSummary?.region ?? null}
           />

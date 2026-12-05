@@ -4,6 +4,7 @@ import {
 } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, In } from 'typeorm';
+import { AuthUser } from '../../auth/auth-user.interface';
 import { createHash, randomUUID } from 'node:crypto';
 import { BaseRepository } from '../../core/database/base.repository';
 import { RulesService } from '../../core/rules/rules.service';
@@ -93,6 +94,10 @@ export class ImprovementCasesService {
   }
 
   /** 控制器用它做资源级读/写守卫（Case 路径参数不是 station_id） */
+  async assertTaskReadable(taskId: string, user: AuthUser): Promise<void> {
+    await this.scope.readableTask(user, taskId);
+  }
+
   async stationIdOf(caseId: string): Promise<string> {
     const row = await this.cases.findOne({ case_id: caseId } as any);
     if (!row) throw new NotFoundException(`Case ${caseId} 不存在`);

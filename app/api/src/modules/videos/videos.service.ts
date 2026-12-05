@@ -8,6 +8,7 @@ import { AuthUser } from '../../auth/auth-user.interface';
 import { StationsService } from '../stations/stations.service';
 import { DerivativeService } from './derivative.service';
 import { loadCapacityConfig } from './derivative-capacity';
+import { assertDiskReserve, assertSourceCapacity, readAvailableBytes, readSourceVideoFiles } from './video-storage-capacity';
 import { resolveEncoder, encoderOrderFrom, invalidateEncoderCache, EncoderKind } from './derivative-ffmpeg';
 
 /** 上传/转码结果 */
@@ -110,43 +111,76 @@ export class VideosService {
     allowRaw = false,
     owner?: { userId: string; username: string; tenantId: string },
   ): Promise<VideoHandle> {
-    const size = fs.statSync(sourcePath).size;
+    let size: number;
+    try {
+      size = fs.statSync(sourcePath).size;
+    } catch (e) {
+      this.cleanup(sourcePath);
+      throw e;
+    }
     if (size > MAX_UPLOAD_BYTES) {
       this.cleanup(sourcePath);
       throw new PayloadTooLargeException(`视频文件过大（>${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)}MB），请压缩或裁剪后重试`);
     }
-    const probe = await this.probe(sourcePath);
-    if (probe.durationS != null && probe.durationS > MAX_DURATION_S) {
-      this.cleanup(sourcePath);
-      throw new BadRequestException(`视频时长超过上限（>${Math.round(MAX_DURATION_S / 60)} 分钟）：工位分解请按循环节拍裁剪`);
-    }
-    const ffmpeg = this.resolveFfmpeg();
-    const need = allowRaw ? false : this.needsTranscode(probe, path.extname(sourcePath).toLowerCase());
-    if (!need) {
-      // 浏览器原生可播：直接落盘为最终文件（零转码、零等待）
+    try {
+      const probe = await this.probe(sourcePath);
+      if (probe.durationS != null && probe.durationS > MAX_DURATION_S) {
+        throw new BadRequestException(`视频时长超过上限（>${Math.round(MAX_DURATION_S / 60)} 分钟）：工位分解请按循环节拍裁剪`);
+      }
+      const ffmpeg = this.resolveFfmpeg();
+      const need = allowRaw ? false : this.needsTranscode(probe, path.extname(sourcePath).toLowerCase());
+      const capacity = loadCapacityConfig();
+      const sourceBytes = () => readSourceVideoFiles(this.dir).reduce((sum, file) => sum + file.size, 0);
+
+      if (!need) {
+        // The uploaded temp file is already on disk; rename does not consume additional space.
+        assertSourceCapacity(sourceBytes(), size, capacity);
+        this.assertUploadDiskReserve(path.dirname(sourcePath), 0);
+        const name = `${this.newId()}.mp4`;
+        fs.renameSync(sourcePath, path.join(this.dir, name));
+        await this.registerAsset(name, owner);
+        this.autoDerive(name, allowRaw);
+        return { url: `/api/videos/file/${name}`, name, probe, transcoded: false };
+      }
+
+      assertSourceCapacity(sourceBytes(), 0, capacity);
+      if (!ffmpeg) {
+        throw new ServiceUnavailableException(
+          `该视频格式（${probe.container} / ${probe.videoCodec}）浏览器无法直接播放，且服务器未配置 ffmpeg 无法自动转换。`
+          + `请先用格式工厂等工具转为 MP4(H.264+AAC)，或让管理员在服务器安装 ffmpeg 后重试。`,
+        );
+      }
+      // Reserve room for a transcoded output up to the input size while the temp input remains.
+      this.assertUploadDiskReserve(path.dirname(sourcePath), size);
       const name = `${this.newId()}.mp4`;
-      fs.renameSync(sourcePath, path.join(this.dir, name));
+      const outPath = path.join(this.dir, name);
+      const job = this.queue.then(() => {
+        assertSourceCapacity(sourceBytes(), 0, capacity);
+        this.assertUploadDiskReserve(path.dirname(sourcePath), size);
+        return this.transcode(ffmpeg, sourcePath, outPath, probe);
+      });
+      this.queue = job.then(() => undefined, () => undefined);
+      await job;
+      this.cleanup(sourcePath);
+      try {
+        assertSourceCapacity(sourceBytes(), 0, capacity);
+        this.assertUploadDiskReserve(this.dir, 0);
+      } catch (e) {
+        this.cleanup(outPath);
+        throw e;
+      }
       await this.registerAsset(name, owner);
       this.autoDerive(name, allowRaw);
-      return { url: `/api/videos/file/${name}`, name, probe, transcoded: false };
-    }
-    if (!ffmpeg) {
+      return { url: `/api/videos/file/${name}`, name, probe, transcoded: true };
+    } catch (e) {
       this.cleanup(sourcePath);
-      throw new ServiceUnavailableException(
-        `该视频格式（${probe.container} / ${probe.videoCodec}）浏览器无法直接播放，且服务器未配置 ffmpeg 无法自动转换。`
-        + `请先用格式工厂等工具转为 MP4(H.264+AAC)，或让管理员在服务器安装 ffmpeg 后重试。`,
-      );
+      throw e;
     }
-    const name = `${this.newId()}.mp4`;
-    const outPath = path.join(this.dir, name);
-    // 串行执行：排队期间源文件保留，完成后无论成败都清理
-    const job = this.queue.then(() => this.transcode(ffmpeg, sourcePath, outPath, probe));
-    this.queue = job.then(() => undefined, () => undefined);
-    await job;
-    this.cleanup(sourcePath);
-    await this.registerAsset(name, owner);
-    this.autoDerive(name, allowRaw);
-    return { url: `/api/videos/file/${name}`, name, probe, transcoded: true };
+  }
+
+  assertUploadDiskReserve(directory: string, additionalBytes: number): void {
+    const capacity = loadCapacityConfig();
+    assertDiskReserve(readAvailableBytes(directory), additionalBytes, capacity);
   }
 
   /**

@@ -7,6 +7,6 @@ rem ============================================================
 cd /d %~dp0
 IE-Platform.exe stop
 if errorlevel 1 (
-  echo Built-in stop failed; falling back to image-name kill ...
-  taskkill /F /IM IE-Platform.exe
+  echo [FAIL] Stop command failed. Check the service status and ie-platform.pid.
+  exit /b 1
 )

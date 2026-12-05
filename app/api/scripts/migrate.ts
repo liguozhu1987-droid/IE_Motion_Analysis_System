@@ -197,6 +197,7 @@ const DDL: string[] = [
   // v3.42：owner_user_id 归属人（新建库直接带列；存量库走 MIGRATIONS 补列+回填）
   `IF OBJECT_ID('t_station','U') IS NULL CREATE TABLE t_station (
     station_id NVARCHAR(32) NOT NULL PRIMARY KEY,
+    station_code NVARCHAR(32) NOT NULL,
     tenant_id NVARCHAR(32) NOT NULL DEFAULT 'DEFAULT',
     line_id NVARCHAR(32) NOT NULL,
     name NVARCHAR(64) NOT NULL,
@@ -726,10 +727,24 @@ const MIGRATIONS: string[] = [
   `IF COL_LENGTH('t_station','owner_user_id') IS NULL ALTER TABLE t_station ADD owner_user_id NVARCHAR(32) NULL`,
   `IF OBJECT_ID('t_station','U') IS NOT NULL AND COL_LENGTH('t_station','owner_user_id') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = OBJECT_ID('t_station') AND c.name = 'owner_user_id' AND c.is_nullable = 0)
    UPDATE t_station SET owner_user_id = created_by WHERE owner_user_id IS NULL`,
-  // v3.42：同名工位区分——唯一键落 (tenant_id, owner_user_id, name)，允许跨用户同名
-  `IF OBJECT_ID('t_station','U') IS NOT NULL AND COL_LENGTH('t_station','owner_user_id') IS NOT NULL
-   AND NOT EXISTS (SELECT 1 FROM sys.key_constraints WHERE name = 'UQ_station_owner_name' AND parent_object_id = OBJECT_ID('t_station'))
-   ALTER TABLE t_station ADD CONSTRAINT UQ_station_owner_name UNIQUE (tenant_id, owner_user_id, name)`,
+  // v3.68：工位业务编码与内部 station_id 分离；存量编码沿用旧 station_id。
+  `IF COL_LENGTH('t_station','station_code') IS NULL ALTER TABLE t_station ADD station_code NVARCHAR(32) NULL`,
+  `UPDATE t_station SET station_code = station_id WHERE station_code IS NULL`,
+  `IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('t_station') AND name = 'station_code' AND is_nullable = 1)
+   ALTER TABLE t_station ALTER COLUMN station_code NVARCHAR(32) NOT NULL`,
+  `IF OBJECT_ID('UQ_station_owner_name','UQ') IS NOT NULL ALTER TABLE t_station DROP CONSTRAINT UQ_station_owner_name`,
+  `IF EXISTS (SELECT 1 FROM t_station GROUP BY tenant_id, line_id, station_code HAVING COUNT(*) > 1)
+   THROW 51000, 'Duplicate station codes exist within a tenant and line; resolve them before applying UQ_station_line_code.', 1`,
+  `IF EXISTS (SELECT 1 FROM t_station GROUP BY tenant_id, line_id, name HAVING COUNT(*) > 1)
+   THROW 51001, 'Duplicate station names exist within a tenant and line; resolve them before applying UQ_station_line_name.', 1`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.key_constraints WHERE name = 'UQ_station_line_code' AND parent_object_id = OBJECT_ID('t_station'))
+   ALTER TABLE t_station ADD CONSTRAINT UQ_station_line_code UNIQUE (tenant_id, line_id, station_code)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.key_constraints WHERE name = 'UQ_station_line_name' AND parent_object_id = OBJECT_ID('t_station'))
+   ALTER TABLE t_station ADD CONSTRAINT UQ_station_line_name UNIQUE (tenant_id, line_id, name)`,
+  `IF OBJECT_ID('t_task_station','U') IS NOT NULL
+   UPDATE ts SET station_code_snapshot = s.station_code
+   FROM t_task_station ts JOIN t_station s ON s.station_id = ts.station_id AND s.tenant_id = ts.tenant_id
+   WHERE ts.station_code_snapshot IS NULL OR ts.station_code_snapshot = ts.station_id`,
   // v3.42：工位协作者（工位级 ACL 授权）+ 产线级批量授权（grantor 名下该线现有+未来工位共享给 grantee）
   `IF OBJECT_ID('t_station_collaborator','U') IS NULL CREATE TABLE t_station_collaborator (
     station_id NVARCHAR(32) NOT NULL,

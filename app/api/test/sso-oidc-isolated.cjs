@@ -24,6 +24,7 @@ const SSO_FIXTURES = [
      ('E002', 'viewer1', '访客', 'viewer1@example.com', 1, 'AD'),
      ('E003', 'newie1', '新同事', 'newie1@example.com', 1, 'AD'),
      ('E004', 'leave1', '离职员工', 'leave1@example.com', 0, 'AD'),
+     ('E010', 'profilefill', '目录姓名', 'profilefill@example.com', 1, 'AD'),
      ('E009', 'bad user!', '非法用户名', NULL, 1, 'MANUAL')`,
   `INSERT INTO CN_AME_SSO_UserMap (employee_no, system_code, local_username) VALUES
      ('E001', 'ie', 'ie1'),
@@ -35,6 +36,12 @@ const SSO_FIXTURES = [
    VALUES ('u_sso_leave', 'DEFAULT', 'leave1', '!', '离职员工', 'leave1@example.com', 'active',
      0, NULL, 0, 1, 0, NULL, NULL, 'E004', 'own', NULL, NULL, 'oidc', datetime('now'))`,
   "INSERT INTO t_user_role (user_id, role_id) VALUES ('u_sso_leave', 'r_DEFAULT_viewer')",
+  `INSERT INTO t_user (user_id, tenant_id, username, password_hash, display_name, email, status,
+     failed_count, locked_until, must_change_pwd, ai_quota, ai_quota_used, department, position,
+     employee_no, data_scope, cert_level, cert_expires_at, auth_source, created_at)
+   VALUES ('u_sso_profilefill', 'DEFAULT', 'profilefill', '!', '', NULL, 'active',
+     0, NULL, 0, 1, 0, NULL, NULL, 'E010', 'own', NULL, NULL, 'local', datetime('now'))`,
+  "INSERT INTO t_user_role (user_id, role_id) VALUES ('u_sso_profilefill', 'r_DEFAULT_viewer')",
   `INSERT INTO t_refresh_token (token_id, user_id, token_hash, expires_at, revoked, replaced_by, ip, source, created_at)
    VALUES ('rt_sso_leave', 'u_sso_leave', '${'f'.repeat(64)}', datetime('now', '+7 days'), 0, NULL, '127.0.0.1', 'oidc', datetime('now'))`,
 ];

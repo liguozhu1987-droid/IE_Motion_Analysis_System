@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { api, type DashboardSummary, type LineAnalysis, type LineSummaryRow, type Station } from '../api';
 import { useAuth } from '../auth';
 import { VA_CLASS_LABEL } from '../constants';
-import { getCurrentTaskId, taskRouteHref } from '../taskContext';
+import { getCurrentTaskId } from '../taskContext';
 
 type WorkflowStage = 'analysis' | 'waste' | 'suggestions' | 'cases' | 'compare';
 
@@ -12,6 +12,8 @@ interface Props {
   station: Station | null;
   /** 当前页面处于改善工作流的哪一步（右侧面板高亮） */
   activeStage?: WorkflowStage;
+  /** 任务上下文下允许进入的活动工位；未提供时保持非任务视图行为 */
+  allowedStationIds?: ReadonlySet<string>;
   /** L1 集团看板的当前聚合结果（group 模式数据源，由外壳统一下发） */
   dash?: DashboardSummary | null;
   /** group 模式：点击关注清单产线行进产线总览 */
@@ -42,7 +44,7 @@ const WORKFLOW: { key: WorkflowStage; route: string; n: string; label: string; d
   { key: 'compare', route: 'compare', n: '5', label: '改善对比', desc: '同来源线前后验证与收益' },
 ];
 
-export default function ContextPanel({ mode, lineId, station, activeStage, dash, onOpenLine, onOpenStation, lineRow, company, region }: Props) {
+export default function ContextPanel({ mode, lineId, station, activeStage, allowedStationIds, dash, onOpenLine, onOpenStation, lineRow, company, region }: Props) {
   const { can } = useAuth();
   const [la, setLa] = useState<LineAnalysis | null>(null);
   const [todo, setTodo] = useState<StationTodo | null>(null);
@@ -58,7 +60,7 @@ export default function ContextPanel({ mode, lineId, station, activeStage, dash,
     if (mode === 'group' || !lineId) return;
     (async () => {
       try {
-        const analysis = await api.lineAnalysis(lineId);
+        const analysis = await api.lineAnalysis(lineId, getCurrentTaskId());
         if (!alive) return;
         setLa(analysis);
         if (mode === 'station' && station && canPlan) {
@@ -142,7 +144,8 @@ export default function ContextPanel({ mode, lineId, station, activeStage, dash,
   const tt = row?.tt_s ?? station?.tt ?? null;
   /* 引擎的 bottleneck 是"最差差值"排序（可含 CT<TT 的未分解工位）；
      面板口径是"超出 TT"，这里显式过滤，避免把 CT=0 的工位误标为瓶颈。 */
-  const overBottlenecks = (la?.bottleneck ?? []).filter((b) => b.ct_s > b.tt_s);
+  const overBottlenecks = (la?.bottleneck ?? []).filter((b) =>
+    b.ct_s > b.tt_s && (!allowedStationIds || allowedStationIds.has(b.station_id)));
 
   return (
     <aside className="panel no-print">
@@ -150,7 +153,7 @@ export default function ContextPanel({ mode, lineId, station, activeStage, dash,
         <>
           <div className="panel-head">
             <div className="panel-title">{station.name}</div>
-            <div className="panel-sub mono">{station.station_id} · v{station.version}</div>
+            <div className="panel-sub mono">{station.station_code ?? station.station_id} · v{station.version}</div>
           </div>
 
           {/* 归属链：工厂 › 产线 › 工位（回答"这个工位属于哪条线、哪个厂"） */}
@@ -199,14 +202,11 @@ export default function ContextPanel({ mode, lineId, station, activeStage, dash,
 
           {canDecompose && (
             <div className="panel-sec">
-              <div className="panel-sec-t">返回准备</div>
+              <div className="panel-sec-t">改善任务</div>
               <div className="panel-actions">
                 <a className="btn sm" href={getCurrentTaskId()
-                  ? taskRouteHref(`#/workbench/${encodeURIComponent(station.station_id)}`)
-                  : '#/tasks'}>分解工作台</a>
-                <a className="btn sm" href={getCurrentTaskId()
-                  ? taskRouteHref(`#/ai-segment/${encodeURIComponent(station.station_id)}`)
-                  : '#/tasks'}>AI 自动分解</a>
+                  ? `#/tasks/${encodeURIComponent(getCurrentTaskId())}`
+                  : '#/my-workbench'}>打开任务详情</a>
               </div>
             </div>
           )}
@@ -272,7 +272,7 @@ export default function ContextPanel({ mode, lineId, station, activeStage, dash,
                     <tbody>
                       {overBottlenecks.slice(0, 3).map((b) => (
                         <tr key={b.station_id} className="pick" onClick={() => onOpenStation?.(b.station_id)}>
-                          <td>{b.name}<div className="muted mono">{b.station_id}</div></td>
+                          <td>{b.name}<div className="muted mono">{b.station_code ?? b.station_id}</div></td>
                           <td className="num" style={{ color: 'var(--red)', fontWeight: 700 }}>{b.ct_s}s</td>
                           <td className="num muted">TT {b.tt_s}s</td>
                         </tr>

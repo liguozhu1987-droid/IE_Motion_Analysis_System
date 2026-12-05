@@ -33,7 +33,7 @@ const pad2 = (n: number) => String(n).padStart(2, '0');
 
 /** 下一个可用工位编码（产线内序号；产线码即 CMC code，如 BJFA1-ST03） */
 function nextStationCode(stations: Station[], lineCode: string): string {
-  const used = new Set(stations.filter((s) => s.line_id === lineCode).map((s) => s.station_id));
+  const used = new Set(stations.filter((s) => s.line_id === lineCode).map((s) => s.station_code));
   for (let i = 1; i <= 99; i += 1) {
     const code = `${lineCode}-ST${pad2(i)}`;
     if (!used.has(code)) return code;
@@ -83,7 +83,7 @@ export default function CreateStationWizard({ open, stations, company, region, d
       setFactoryId(null); setCmcLineId(null);
       setStation({ name: editStation.name, tt: editStation.tt != null ? String(editStation.tt) : '' });
       setTtEdited(true);
-      setCodeInput(editStation.station_id);
+      setCodeInput(editStation.station_code ?? editStation.station_id);
       setError(null);
       return;
     }
@@ -192,7 +192,7 @@ export default function CreateStationWizard({ open, stations, company, region, d
       // 任务关联必须由用户明确选择；未选择时只创建工位主数据。
       const created = await api.createStationFromCmc({
         cmc_line_id: cmcLineId!,
-        station_id: codeInput.trim() || undefined,
+        station_code: codeInput.trim() || undefined,
         program_number: programNumber || undefined,
         name: station.name.trim(),
         tt: station.tt === '' ? undefined : Number(station.tt),
@@ -218,7 +218,7 @@ export default function CreateStationWizard({ open, stations, company, region, d
       <div className="modal wz" onClick={(e) => e.stopPropagation()}>
         <div className="wz-head">
           <div>
-            <h3>{editStation ? `编辑工位 · ${editStation.station_id}` : '新建分析对象'}</h3>
+            <h3>{editStation ? `编辑工位 · ${editStation.station_code ?? editStation.station_id}` : '新建分析对象'}</h3>
             <p className="muted">{editStation
               ? '仅工位名称与 TT 可修改；工位编码是全部链路的引用键、产线与项目来自产能系统，均不可改。'
               : '公司/产线/项目实时取自产能系统（CMC）；创建后可选择是否纳入当前改善任务。'}</p>

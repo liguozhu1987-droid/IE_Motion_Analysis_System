@@ -62,6 +62,7 @@ export class AnalysisService {
     const analysisStation = taskLink
       ? {
         ...station,
+        station_code: taskLink.station_code_snapshot || station.station_code,
         version: Number(taskLink.bol_version) || station.version,
         tt: taskLink.tt_snapshot ?? station.tt,
       }
@@ -193,7 +194,17 @@ export class AnalysisService {
     const allStations = await this.stationRepo.find({ line_id: lineId }, { order: { station_id: 'ASC' } });
     if (allStations.length === 0) throw new NotFoundException(`产线 ${lineId} 不存在或无工位`);
     let stations = allStations;
-    if (visibleStationIds) {
+    if (scope.task_id) {
+      const links = await this.ds.getRepository(TaskStation).find({
+        where: {
+          tenant_id: currentTenantId() ?? 'DEFAULT',
+          task_id: scope.task_id,
+          membership_status: 'active',
+        } as any,
+      });
+      const allowedIds = new Set(links.map((link) => String(link.station_id)));
+      stations = stations.filter((station) => allowedIds.has(String(station.station_id)));
+    } else if (visibleStationIds) {
       const allow = new Set(visibleStationIds);
       stations = stations.filter((s) => allow.has(s.station_id));
       if (stations.length === 0) throw new NotFoundException(`产线 ${lineId} 不在你的可见范围`);
@@ -225,6 +236,7 @@ export class AnalysisService {
         return [{
           station: {
             ...station,
+             station_code: link.station_code_snapshot || station.station_code,
             name: link.station_name_snapshot || station.name,
             version: Number(link.bol_version) || station.version,
             tt: link.tt_snapshot ?? station.tt,
@@ -285,13 +297,19 @@ export class AnalysisService {
     const seqByStation = new Map(lineStations.map(({ station, seqNo }) => [station.station_id, seqNo]));
     const orderedRows = result.rows.map((row: any, index: number) => ({
       ...row,
+      station_code: stationById.get(row.station_id)?.station_code ?? row.station_id,
       seq_no: seqByStation.get(row.station_id) || index + 1,
+    }));
+    const bottleneck = result.bottleneck.map((row: any) => ({
+      ...row,
+      station_code: stationById.get(row.station_id)?.station_code ?? row.station_id,
     }));
     // v3.3 enrich：产线元数据（名称/工艺/产品/区域/公司）——驾驶舱页头与摘要面板展示
     const meta = await this.lineMeta(lineId, stations[0]?.tenant_id);
     return {
       ...result,
       rows: orderedRows,
+      bottleneck,
       ...meta,
       element_source: source ?? 'all',
       task_scope: scopeMarker(scope),

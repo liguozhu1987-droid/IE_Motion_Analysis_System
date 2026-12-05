@@ -139,7 +139,7 @@ export default function ImprovementsPage() {
       `# 筛选条件: ${JSON.stringify(filters)}`,
       `# 导出行数: ${rows.length}  导出时间: ${new Date().toISOString()}`,
       head.join(','),
-      ...rows.map((r) => [r.imp_id, r.station_name ?? r.station_id, r.line_name ?? r.line_id ?? '', r.company ?? '', r.region ?? '',
+      ...rows.map((r) => [r.imp_id, r.station_name ?? r.station_id, r.station_code ?? r.station_id, r.line_name ?? r.line_id ?? '', r.company ?? '', r.region ?? '',
         r.project_type ?? '', r.waste_type, r.measure, r.actual_measure ?? '', r.est_save_s, r.priority, r.status, r.owner ?? '', r.due ?? ''].map(esc).join(',')),
     ];
     const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
@@ -215,7 +215,7 @@ export default function ImprovementsPage() {
                 return (
                   <tr key={r.imp_id}
                     style={ov ? { background: 'var(--red-bg)', borderLeft: '3px solid var(--red)' } : undefined}>
-                    <td>{r.station_name ?? r.station_id}<div className="muted mono">{r.station_id}</div></td>
+                    <td>{r.station_name ?? r.station_id}<div className="muted mono">{r.station_code ?? r.station_id}</div></td>
                     <td>{r.line_name ?? r.line_id ?? '—'}</td>
                     <td>
                       <span className={`tag ${r.element_source === 'ai_assisted' ? 't-blue' : r.element_source === 'manual' ? 't-amber' : 't-gray'}`}>
@@ -311,7 +311,7 @@ export default function ImprovementsPage() {
               <h3 style={{ textAlign: 'center' }}>IE 改善建议书</h3>
               <table>
                 <tbody>
-                  <tr><th style={{ width: 110 }}>工位</th><td>{report.header.station_name}（{report.header.station_id}）</td><th style={{ width: 90 }}>产线</th><td>{report.header.line_id}</td></tr>
+                  <tr><th style={{ width: 110 }}>工位</th><td>{report.header.station_name}（{report.header.station_code ?? report.header.station_id}）</td><th style={{ width: 90 }}>产线</th><td>{report.header.line_id}</td></tr>
                   <tr><th>版本</th><td>v{report.header.version}</td><th>建议编号</th><td className="mono">{report.header.imp_id}</td></tr>
                   <tr><th>状态</th><td>{report.status}</td><th>生成</th><td>{report.header.generated_by} · {report.header.generated_at.slice(0, 16).replace('T', ' ')}</td></tr>
                   {report.problem.provenance && (

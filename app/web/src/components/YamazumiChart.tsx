@@ -50,7 +50,7 @@ export default function YamazumiChart({ rows, tt }: { rows: LineRow[]; tt: numbe
               </text>
             )}
             <text x={x + bw / 2} y={H - pad.b + 14} textAnchor="middle" fontSize="10" fill="#3d4a5c">
-              {row.station_id.replace('L01-', '')}
+              {row.station_code ?? row.station_id}
             </text>
             <text x={x + bw / 2} y={H - pad.b + 27} textAnchor="middle" fontSize="9" fill="#6b7787">
               {row.ct_s}s / {row.va_pct}%

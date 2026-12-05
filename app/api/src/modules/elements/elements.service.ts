@@ -17,7 +17,6 @@ import { CycleObservationDto, ElementItemDto, SubmitElementsDto } from './dto';
 import { ELEMENT_TYPES, HANDS, VA_CLASSES, elementId, taskElementId, round2, round3, stripVaMarker, today } from '../../core/shared/util';
 import { parseCsv, toCsv } from '../../core/shared/csv';
 import { currentTenantId } from '../../tenant/tenant-context';
-import { DataScope } from '../../auth/auth-user.interface';
 import { AuthUser } from '../../auth/auth-user.interface';
 import { hasFullAccess } from '../../rbac/full-access';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
@@ -177,10 +176,14 @@ export class ElementsService {
     }
 
     const station = stationId ? await this.stations.get(stationId) : null;
-    const visibleStations = station && user
+    const visibleStations = station && user && !taskId
       ? await this.stations.listVisible(station.line_id, user.userId, user.roles, user.dataScope)
       : [];
-    const visibleStationIds = new Set((visibleStations ?? []).map((item: any) => item.station_id));
+    const visibleStationIds = new Set(
+      taskId && station && user
+        ? [stationId]
+        : (visibleStations ?? []).map((item: any) => item.station_id),
+    );
     for (const cycle of cycles) {
       if (!cycle.cycle_template_id) continue;
       const template = await this.ds.getRepository(CycleTemplate).findOne({
@@ -238,9 +241,13 @@ export class ElementsService {
 
   async listTemplates(stationId: string, user: AuthUser, taskId?: string | null) {
     const station = await this.stations.get(stationId);
-    const scope = await this.scope.resolveCurrent(stationId, taskId);
-    const visible = await this.stations.listVisible(station.line_id, user.userId, user.roles, user.dataScope);
-    const visibleIds = (visible ?? []).map((item: any) => item.station_id).filter(Boolean);
+    const taskScope = taskId
+      ? await this.scope.resolve(user, stationId, taskId)
+      : await this.scope.resolveCurrent(stationId);
+    const visibleIds = taskId
+      ? [stationId]
+      : (await this.stations.listVisible(station.line_id, user.userId, user.roles, user.dataScope))
+        .map((item: any) => item.station_id).filter(Boolean);
     if (!visibleIds.includes(stationId)) throw new NotFoundException(`工位 ${stationId} 不在当前用户可见范围`);
     const templates = await this.ds.getRepository(CycleTemplate).find({
       where: {
@@ -265,7 +272,7 @@ export class ElementsService {
     }
     return templates.map((template) => ({
       ...template,
-      same_task: template.task_id === scope.task_id,
+      same_task: template.task_id === taskScope.task_id,
       same_station: template.station_id === stationId,
       elements: elementsByTemplate.get(template.cycle_template_id) ?? [],
     }));
@@ -297,8 +304,8 @@ export class ElementsService {
    * （且未共享给他的）工位写要素/导入 CSV。此处透传给 StationsService 统一的
    * owner / admin / editor 协作者 / 产线级授权判定，与 stations.patch/remove 同口径。
    */
-  async assertWritable(stationId: string, userId: string, roles: string[]) {
-    return this.stations.assertWritable(stationId, userId, roles);
+  async assertWritable(stationId: string, user: AuthUser, taskId?: string | null) {
+    return this.stations.assertWritableInTask(stationId, user, taskId);
   }
 
   /**
@@ -308,11 +315,10 @@ export class ElementsService {
    * 且会连带触发该工位 CT 重算（recalcCt）——等于间接改写他人工位的分析结论。
    * 现按 element_id 反查所属工位 → 走 assertWritable（owner / editor 协作者 / admin）。
    */
-  async assertElementWritable(elementId: string, userId: string, roles: string[], taskId?: string | null) {
+  async assertElementWritable(elementId: string, user: AuthUser, taskId?: string | null) {
     const element = await this.repo.findOne({ element_id: elementId });
     if (!element) throw new NotFoundException(`要素 ${elementId} 不存在`);
-    await this.stations.assertWritable(element.station_id, userId, roles);
-    const scope = await this.scope.assertWritable(element.station_id, taskId);
+    const scope = await this.scope.assertWritable(element.station_id, taskId, user);
     if (element.task_id !== scope.task_id) {
       throw new NotFoundException(`要素 ${elementId} 不属于当前任务`);
     }
@@ -324,8 +330,8 @@ export class ElementsService {
    * 要素明细/导出此前只受 RBAC「element:read」保护 → 同租户任意用户可按 id 拉取他人工位要素。
    * 透传给 StationsService 的可见范围判定（owner / 协作者 / 产线共享 / data_scope）。
    */
-  async assertReadable(stationId: string, userId: string, roles: string[], scope: DataScope = 'own') {
-    return this.stations.assertReadable(stationId, userId, roles, scope);
+  async assertReadable(stationId: string, user: AuthUser, taskId?: string | null) {
+    return this.stations.assertReadableInTask(stationId, user, taskId);
   }
 
   /**
@@ -341,7 +347,7 @@ export class ElementsService {
   ) {
     const station = await this.stations.get(stationId);
     // Phase 3 / D1：显式任务优先（body.task_id / 参数），否则自动继承 / legacy 回落
-    const scope = await this.scope.assertWritable(stationId, taskId ?? payload.task_id);
+    const scope = await this.scope.assertWritable(stationId, taskId ?? payload.task_id, actor);
     let version = station.version;
     if (scope.task_id) {
       const member = await this.ds.getRepository('t_task_station').findOne({

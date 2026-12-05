@@ -114,8 +114,7 @@ export default function UserMenu() {
           ))}
 
           <div className="uc-pop-foot">
-            权限由角色决定，数据范围决定同公司内你能看到谁的工位；越权访问由服务端拦截。
-            需要调整请联系管理员。
+            如需调整可查看或分析的工位范围，请联系管理员。
           </div>
         </div>
       )}

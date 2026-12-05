@@ -174,6 +174,12 @@ async function main() {
       const l2 = await getJson(`/api/lines/summary?task_id=${encodeURIComponent(t2)}`, token);
       assert.equal(l1.status, 200); assert.equal(l2.status, 200);
       assert.notEqual(JSON.stringify(l1.data), JSON.stringify(l2.data), 'lines 未按任务过滤');
+      assert.equal(l1.data.lines.length, 1, '任务概览应仅返回任务所属产线');
+      assert.equal(Number(l1.data.lines[0].station_count), 1, '任务概览混入未纳入任务的同线工位');
+      const lineAnalysis = await getJson(`/api/lines/${lineId}/analysis?task_id=${encodeURIComponent(t1)}`, token);
+      assert.equal(lineAnalysis.status, 200, `任务产线分析失败 ${lineAnalysis.status}`);
+      assert.equal(Number(lineAnalysis.data.expected_station_count), 1, '任务产线分析混入未纳入工位');
+      assert.equal(lineAnalysis.data.rows.length, 1, '任务产线分析返回了未纳入工位');
     });
 
     /* ── A-104-4 ─────────────────────────────────────────────────── */
@@ -193,6 +199,43 @@ async function main() {
         FROM t_decomposition_task WHERE task_id = @tid`, { tid: t1 });
       const cross = await getJson(`/api/stations/${stationId}/analysis?task_id=DT-XTEST-999`, token);
       assert.equal(cross.status, 404, `跨租户期望 404，实际 ${cross.status}`);
+    });
+
+    await ok('A-104-6 任务成员可读已纳入工位，但不能读取其他任务或执行写操作', async () => {
+      if (!viewer) { console.log('    viewer1 不可用，跳过'); return; }
+      const me = await getJson('/api/auth/me', viewer);
+      assert.equal(me.status, 200);
+      const added = await postJson(`/api/tasks/${t1}/members`, {
+        user_id: me.data.userId,
+        member_role: 'viewer',
+      }, token);
+      assert.ok([200, 201].includes(added.status), `加入任务失败 ${added.status}: ${JSON.stringify(added.data)}`);
+
+      const allowed = await getJson(`/api/stations/${stationId}/analysis?task_id=${encodeURIComponent(t1)}`, viewer);
+      assert.equal(allowed.status, 200, `任务成员应可读所属任务工位，实际 ${allowed.status}`);
+      const deniedTask = await getJson(`/api/stations/${stationId}/analysis?task_id=${encodeURIComponent(t2)}`, viewer);
+      assert.equal(deniedTask.status, 404, `非成员任务应隐藏，实际 ${deniedTask.status}`);
+      const deniedWrite = await postJson(`/api/stations/${stationId}/elements/submit`, {
+        task_id: t1, cycle_count: 15, cv: 0.05, elements: elements(2),
+      }, viewer);
+      assert.equal(deniedWrite.status, 403, `viewer 成员不得写入，实际 ${deniedWrite.status}`);
+
+      const operator = await login('ie1').catch(() => null);
+      if (!operator) { console.log('    ie1 不可用，跳过 operator 正向验证'); return; }
+      const operatorMe = await getJson('/api/auth/me', operator);
+      if (!(operatorMe.data?.permissions ?? []).includes('element:write')) {
+        console.log('    ie1 不具备 element:write，跳过 operator 正向验证');
+        return;
+      }
+      const promoted = await postJson(`/api/tasks/${t1}/members`, {
+        user_id: operatorMe.data.userId,
+        member_role: 'operator',
+      }, token);
+      assert.ok([200, 201].includes(promoted.status), `operator 加入任务失败 ${promoted.status}`);
+      const operatorWrite = await postJson(`/api/stations/${stationId}/elements/submit`, {
+        task_id: t1, cycle_count: 15, cv: 0.05, elements: elements(2),
+      }, operator);
+      assert.equal(operatorWrite.status, 201, `operator 应可写所属任务，实际 ${operatorWrite.status}`);
     });
   } finally {
     await cleanup(pool, stationId).catch((e) => console.error('    清理失败：' + e.message));

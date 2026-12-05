@@ -8,6 +8,16 @@ rem    web/dist / storage / bin / config all resolve correctly
 rem    even though services default to System32 as working dir.
 rem ============================================================
 cd /d %~dp0
+if not exist "IE-Platform.exe" (
+  echo [FAIL] IE-Platform.exe is missing from this directory.
+  pause
+  exit /b 1
+)
+if not exist ".env" (
+  echo [FAIL] .env is missing. Run configure-server.ps1 from an elevated PowerShell first.
+  pause
+  exit /b 1
+)
 sc create IE-Platform binPath= "\"%~dp0IE-Platform.exe\" run" start= auto displayname= "IE-Platform"
 if errorlevel 1 (
   echo [FAIL] sc create failed - right-click this file and "Run as administrator"

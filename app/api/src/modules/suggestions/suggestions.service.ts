@@ -12,10 +12,11 @@ import { buildCandidates, buildRedlineMarkers, checkRedlines } from './engine';
 import { AdoptCandidatesDto, ImprovementQuery, UpdateImprovementDto } from './dto';
 import { round2, today } from '../../core/shared/util';
 import { StationsService } from '../stations/stations.service';
-import { DataScope } from '../../auth/auth-user.interface';
+import { AuthUser } from '../../auth/auth-user.interface';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 import { currentTenantId } from '../../tenant/tenant-context';
 import { ImprovementCase } from '../../entities/improvement-case.entity';
+import { TaskStation } from '../../entities/task-station.entity';
 
 /** 四态流转合法迁移表（v3.66 P2：新增「进行中」——待实施→进行中→已完成→已验证） */
 const ALLOWED_TRANSITIONS: Record<string, string[]> = {
@@ -143,20 +144,26 @@ export class SuggestionsService {
    * 按任务所属工位反查 → 走 StationsService.assertWritable。
    * 此前只受 RBAC「suggestion:status」保护，同租户任意用户可改他人工位任务状态。
    */
-  async assertImprovementWritable(impId: string, userId: string, roles: string[]): Promise<void> {
+  async assertImprovementWritable(impId: string, user: AuthUser, taskId?: string | null): Promise<string | null> {
     const imp = await this.impRepo.findOne({ imp_id: impId });
     if (!imp) throw new NotFoundException(`改善建议 ${impId} 不存在`);
-    await this.stations.assertWritable(imp.station_id, userId, roles);
+    const scopedTaskId = imp.task_id ?? null;
+    if (taskId && String(taskId) !== String(scopedTaskId)) throw new NotFoundException(`改善建议 ${impId} 不存在`);
+    await this.stations.assertWritableInTask(imp.station_id, user, scopedTaskId);
+    return scopedTaskId;
   }
 
   /**
    * v3.55 资源级读权校验（改善任务建议书）。
    * 按任务所属工位反查 → 走 StationsService.assertReadable。
    */
-  async assertImprovementReadable(impId: string, userId: string, roles: string[], scope: DataScope = 'own'): Promise<void> {
+  async assertImprovementReadable(impId: string, user: AuthUser, taskId?: string | null): Promise<string | null> {
     const imp = await this.impRepo.findOne({ imp_id: impId });
     if (!imp) throw new NotFoundException(`改善建议 ${impId} 不存在`);
-    await this.stations.assertReadable(imp.station_id, userId, roles, scope);
+    const scopedTaskId = imp.task_id ?? null;
+    if (taskId && String(taskId) !== String(scopedTaskId)) throw new NotFoundException(`改善建议 ${impId} 不存在`);
+    await this.stations.assertReadableInTask(imp.station_id, user, scopedTaskId);
+    return scopedTaskId;
   }
 
   /**
@@ -167,7 +174,7 @@ export class SuggestionsService {
    * v3.55：visibleStationIds 收口——只返回调用者可见工位的改善任务。
    * （此前租户内任意用户可见全部任务，含他人工位的措施/节省秒数/状态）
    */
-  async listImprovements(query: ImprovementQuery = {}, visibleStationIds: string[] | null = null) {
+  async listImprovements(query: ImprovementQuery = {}, visibleStationIds: string[] | null = null, user?: AuthUser) {
     const where: Record<string, unknown> = {};
     if (query.station_id) where.station_id = query.station_id;
     // Wave2 / #106：?task_id= 按任务过滤；不传时逐字保持原有行为（dashboard / 报表调用零变化）
@@ -175,12 +182,27 @@ export class SuggestionsService {
     if (query.status) where.status = query.status;
     if (query.project_type) where.project_type = query.project_type;
     if (query.line_id) where.station = { line_id: query.line_id };
+    let taskStationIds: Set<string> | null = null;
+    if (query.task_id) {
+      if (!user) throw new NotFoundException('分解任务不存在');
+      await this.scope.readableTask(user, query.task_id);
+      const links = await this.ds.getRepository(TaskStation).find({
+        where: {
+          tenant_id: user.tenantId,
+          task_id: query.task_id,
+          membership_status: 'active',
+        } as any,
+      });
+      taskStationIds = new Set(links.map((link) => String(link.station_id)));
+    }
     let rows = await this.impRepo.find(where, {
       order: { priority: 'DESC', created_at: 'DESC' },
       relations: ['station'],
     });
     // v3.55：可见工位收口（非全权角色）
-    if (visibleStationIds) {
+    if (taskStationIds) {
+      rows = rows.filter((r) => taskStationIds!.has(String(r.station_id)));
+    } else if (visibleStationIds) {
       const allow = new Set(visibleStationIds);
       rows = rows.filter((r) => allow.has(r.station_id));
     }
@@ -293,7 +315,11 @@ export class SuggestionsService {
         .createQueryBuilder('e')
         .select('COALESCE(SUM(e.std_time), 0)', 'ct')
         .where('e.station_id = :sid AND e.bol_version = :ver AND e.outlier_flag = 0 AND e.tenant_id = :tid',
-          { sid: imp.station_id, ver: station.version, tid: station.tenant_id });
+          {
+            sid: imp.station_id,
+            ver: await this.scope.selectedStationVersion(imp.station_id, scope.task_id, station.version),
+            tid: station.tenant_id,
+          });
       if (scope.task_id) ctQb.andWhere('e.task_id = :taskId', { taskId: scope.task_id });
       const ctAgg = await ctQb.getRawOne();
       patch.after_ct = round2(Number(ctAgg?.ct ?? 0));
@@ -319,7 +345,7 @@ export class SuggestionsService {
   }
 
   /** 建议书一页数据（前端 window.print 导出） */
-  async buildReport(impId: string, operator: string) {
+  async buildReport(impId: string, operator: string, taskId?: string | null) {
     const imp = await this.impRepo.findOne({ imp_id: impId });
     if (!imp) throw new NotFoundException(`改善建议 ${impId} 不存在`);
     const station = await this.stationRepo.findOne({ station_id: imp.station_id });
@@ -333,8 +359,10 @@ export class SuggestionsService {
       /* [task-scope:compat] 建议书按创建时记录的 element_id 精确取回（不是任务范围枚举），
          存量引用可能跨任务；t_improvement.task_id 归属属 #106，本轮不改写引用关系。 */
       const rows = await this.ds.getRepository(Element).find({
-        where: { element_id: In(ids), tenant_id: station.tenant_id },
-      });
+        where: imp.task_id
+          ? { element_id: In(ids), tenant_id: station.tenant_id, task_id: taskId ?? imp.task_id }
+          : { element_id: In(ids), tenant_id: station.tenant_id },
+      } as any);
       const byId = new Map(rows.map((r) => [r.element_id, r]));
       involved = ids.map((id) => byId.get(id)).filter(Boolean)
         .map((el) => ({
@@ -361,6 +389,7 @@ export class SuggestionsService {
     return {
       header: {
         station_id: station.station_id,
+        station_code: station.station_code,
         station_name: station.name,
         line_id: station.line_id,
         version: station.version,
@@ -400,6 +429,7 @@ export class SuggestionsService {
     return {
       imp_id: r.imp_id,
       station_id: r.station_id,
+      station_code: r.station?.station_code ?? null,
       /** Wave2 / #106：归属分解任务（兼容模式为 null，不冒充任务号） */
       task_id: r.task_id ?? null,
       /** v3.67：来源 Case（新闭环）；存量任务为 null */

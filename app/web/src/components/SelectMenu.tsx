@@ -89,6 +89,8 @@ export default function SelectMenu({ value, options, onChange, placeholder = 'è¯
     onChange(v);
   };
 
+  const portalTarget = btnRef.current?.closest('dialog[open]') ?? document.body;
+
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (!open) {
       if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') { e.preventDefault(); setOpen(true); }
@@ -154,7 +156,7 @@ export default function SelectMenu({ value, options, onChange, placeholder = 'è¯
             </div>
           ))}
         </div>,
-        document.body,
+        portalTarget,
       )}
     </>
   );

@@ -7,8 +7,11 @@ import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 
 /** 每个字段必须带装饰器：全局 ValidationPipe(whitelist:true) 会剥离无装饰器属性 */
 class CreateStationDto {
-  @IsString() @Matches(/^[A-Za-z0-9]+-ST\d{2}$/, { message: 'station_id 须符合 L01-ST01 / BJFA1-ST01 形式（产线码-ST序号）' })
-  station_id!: string;
+  @IsOptional() @IsString() @MaxLength(32)
+  station_code?: string;
+  /** 兼容旧客户端：旧 station_id 字段现在解释为工位编码 */
+  @IsOptional() @IsString() @Matches(/^[A-Za-z0-9]+-ST\d{2}$/, { message: 'station_id 须符合 L01-ST01 / BJFA1-ST01 形式（产线码-ST序号）' })
+  station_id?: string;
   @IsString() @Matches(/^[A-Za-z0-9]+$/, { message: 'line_id 须与产线码一致（L01 / BJFA1）' })
   line_id!: string;
   @IsString() @MaxLength(64) name!: string;
@@ -24,6 +27,8 @@ class CreateStationDto {
  */
 class CreateStationFromCmcDto {
   @IsNumber() cmc_line_id!: number;
+  @IsOptional() @IsString() @MaxLength(32) station_code?: string;
+  /** 兼容旧客户端：旧 station_id 字段现在解释为工位编码 */
   @IsOptional() @IsString() @MaxLength(32) station_id?: string;
   @IsOptional() @IsString() @MaxLength(32) program_number?: string;
   @IsString() @MaxLength(64) name!: string;
@@ -100,8 +105,8 @@ export class StationsController {
    */
   @Get(':id')
   @RequirePermission('station:read')
-  async get(@Param('id') id: string, @Req() req: AuthedRequest) {
-    await this.stations.assertReadable(id, req.user!.userId, req.user!.roles, req.user!.dataScope);
+  async get(@Param('id') id: string, @Query('task_id') taskId: string, @Req() req: AuthedRequest) {
+    await this.stations.assertReadableInTask(id, req.user!, taskId);
     return this.stations.get(id);
   }
 
@@ -110,13 +115,17 @@ export class StationsController {
   async create(@Body() dto: CreateStationDto, @Req() req: AuthedRequest) {
     if (dto.task_id) await this.scope.assertCanAddStation(req.user!, dto.task_id, dto.line_id);
     const station = await this.stations.create({
-      ...dto, operator: req.user!.username, tenantId: req.user!.tenantId,
+      station_code: dto.station_code?.trim() || dto.station_id?.trim() || '',
+      line_id: dto.line_id,
+      name: dto.name,
+      tt: dto.tt,
+      operator: req.user!.username, tenantId: req.user!.tenantId,
       ownerUserId: req.user!.userId,
     });
     // A-103-6：新建工位自动关联当前任务（写 t_task_station，锁 bol_version）；前端零必填步骤
     const link = await this.scope.linkNewStation(
       req.user!,
-      { station_id: station.station_id, line_id: station.line_id, name: station.name,
+      { station_id: station.station_id, station_code: station.station_code, line_id: station.line_id, name: station.name,
         version: Number(station.version) || 1, ct: station.ct ?? null, tt: station.tt ?? null },
       dto.task_id,
     );
@@ -134,7 +143,7 @@ export class StationsController {
     if (dto.task_id) await this.scope.assertCanAddStation(req.user!, dto.task_id);
     const station = await this.stations.createFromCmc({
       cmc_line_id: dto.cmc_line_id,
-      station_id: dto.station_id?.trim() || undefined,
+      station_code: dto.station_code?.trim() || dto.station_id?.trim() || undefined,
       program_number: dto.program_number?.trim() || undefined,
       name: dto.name.trim(),
       tt: dto.tt,
@@ -145,7 +154,7 @@ export class StationsController {
     // A-103-6：CMC 向导路径同样自动关联，口径与 /stations 一致
     const link = await this.scope.linkNewStation(
       req.user!,
-      { station_id: station.station_id, line_id: station.line_id, name: station.name,
+      { station_id: station.station_id, station_code: station.station_code, line_id: station.line_id, name: station.name,
         version: Number(station.version) || 1, ct: station.ct ?? null, tt: station.tt ?? null },
       dto.task_id,
     );
@@ -163,7 +172,7 @@ export class StationsController {
   @RequirePermission('station:retest')
   async startRetest(@Param('id') id: string, @Req() req: AuthedRequest, @Query('task_id') taskId?: string) {
     // v3.47 P0-B6：开复测会产生新版本并改写工位指针，属写操作，须过资源级校验
-    await this.stations.assertWritable(id, req.user!.userId, req.user!.roles);
+    await this.stations.assertWritableInTask(id, req.user!, taskId);
     return this.stations.startRetest(id, req.user!.username, taskId);
   }
 
@@ -172,7 +181,7 @@ export class StationsController {
   @RequirePermission('station:retest')
   async cancelRetest(@Param('id') id: string, @Req() req: AuthedRequest, @Query('task_id') taskId?: string) {
     // v3.47 P0-B6：作废复测会物理删除当前版本全部要素，是全系统破坏性最强的操作之一
-    await this.stations.assertWritable(id, req.user!.userId, req.user!.roles);
+    await this.stations.assertWritableInTask(id, req.user!, taskId);
     return this.stations.cancelRetest(id, req.user!.username, taskId);
   }
 
@@ -182,7 +191,7 @@ export class StationsController {
   @RequirePermission('station:read')
   async versions(@Param('id') id: string, @Req() req: AuthedRequest, @Query('task_id') taskId?: string) {
     // v3.55：版本清单含各版 CT 汇总 → 属工位级敏感数据，须过可见范围
-    await this.stations.assertReadable(id, req.user!.userId, req.user!.roles, req.user!.dataScope);
+    await this.stations.assertReadableInTask(id, req.user!, taskId);
     return this.stations.versions(id, taskId);
   }
 

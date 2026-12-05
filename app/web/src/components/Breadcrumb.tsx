@@ -86,7 +86,7 @@ export default function Breadcrumb({ page, lineId, station, sameLineStations, on
             <SelectMenu ariaLabel="切换工位" triggerClassName="crumb-switch"
               value={station!.station_id}
               onChange={(v) => onSwitchStation(v)}
-              options={sameLineStations.map((s) => ({ value: s.station_id, label: `${s.name}（${s.station_id}）` }))} />
+              options={sameLineStations.map((s) => ({ value: s.station_id, label: `${s.name}（${s.station_code ?? s.station_id}）` }))} />
           ) : (
             <span className="crumb-cur">{station!.name}</span>
           )}

@@ -10,7 +10,6 @@ import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { CurrentUser } from '../../rbac/current-user.decorator';
 import { AuthUser } from '../../auth/auth-user.interface';
 import { StationsService } from '../stations/stations.service';
-import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 
 /**
  * P3-9 浪费识别 + 改善问题清单接口（v3.45 起双来源线；全局前缀 /api）。
@@ -27,7 +26,6 @@ export class AiWasteStationController {
   constructor(
     private readonly svc: AiWasteService,
     private readonly stations: StationsService,
-    private readonly taskScope: TaskScopeService,
   ) {}
 
   /** 识别生成·AI 分解线（默认幂等；force=true 显式新建分析批次）
@@ -39,7 +37,7 @@ export class AiWasteStationController {
     @Param('stationId') stationId: string, @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string, @Query('force') force?: string,
   ) {
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
+    await this.stations.assertWritableInTask(stationId, user, taskId);
     return this.svc.generate(stationId, user.userId, 'ai_assisted', taskId, force === 'true').then((r) => r.payload);
   }
 
@@ -56,7 +54,7 @@ export class AiWasteStationController {
     @Param('stationId') stationId: string, @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string, @Query('force') force?: string,
   ) {
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
+    await this.stations.assertWritableInTask(stationId, user, taskId);
     return this.svc.generate(stationId, user.userId, 'manual', taskId, force === 'true').then((r) => r.payload);
   }
 
@@ -66,7 +64,7 @@ export class AiWasteStationController {
   @Get('latest')
   @RequirePermission('suggestion:generate')
   async latest(@Param('stationId') stationId: string, @Query() query: WasteLatestQuery, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
-    await this.stations.assertReadable(stationId, user.userId, user.roles, user.dataScope);
+    await this.stations.assertReadableInTask(stationId, user, taskId);
     return this.svc.latest(stationId, query.source, taskId);
   }
 
@@ -75,7 +73,7 @@ export class AiWasteStationController {
   @Get('batches')
   @RequirePermission('suggestion:generate')
   async batches(@Param('stationId') stationId: string, @Query() query: ListWasteBatchesQuery, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
-    await this.stations.assertReadable(stationId, user.userId, user.roles, user.dataScope);
+    await this.stations.assertReadableInTask(stationId, user, taskId);
     return this.svc.listBatches(stationId, query.source, taskId);
   }
 
@@ -90,7 +88,7 @@ export class AiWasteStationController {
   @Get('items')
   @RequirePermission('suggestion:generate')
   async items(@Param('stationId') stationId: string, @Query() query: WasteItemsQuery, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
-    await this.stations.assertReadable(stationId, user.userId, user.roles, user.dataScope);
+    await this.stations.assertReadableInTask(stationId, user, taskId);
     return this.svc.items(stationId, query.origin ?? 'all', query.scope ?? 'latest', query.source ?? 'ai_assisted', taskId);
   }
 
@@ -102,7 +100,7 @@ export class AiWasteStationController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.stations.assertReadable(stationId, user.userId, user.roles, user.dataScope);
+    await this.stations.assertReadableInTask(stationId, user, taskId);
     return this.svc.listAnalysisSets(stationId, query.source ?? 'ai_assisted', taskId);
   }
 
@@ -116,8 +114,7 @@ export class AiWasteStationController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
-    await this.taskScope.assertWritable(stationId, taskId);
+    await this.stations.assertWritableInTask(stationId, user, taskId);
     return this.svc.createAnalysisSet(stationId, user.userId, query.source ?? 'ai_assisted', taskId, body.title);
   }
 
@@ -129,7 +126,7 @@ export class AiWasteStationController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.stations.assertReadable(stationId, user.userId, user.roles, user.dataScope);
+    await this.stations.assertReadableInTask(stationId, user, taskId);
     return this.svc.analysisSetDetails(stationId, setId, taskId);
   }
 
@@ -143,8 +140,7 @@ export class AiWasteStationController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
-    await this.taskScope.assertWritable(stationId, taskId);
+    await this.stations.assertWritableInTask(stationId, user, taskId);
     return this.svc.decideAnalysisSetItem(stationId, setId, body, user.username, taskId);
   }
 
@@ -157,8 +153,7 @@ export class AiWasteStationController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
-    await this.taskScope.assertWritable(stationId, taskId);
+    await this.stations.assertWritableInTask(stationId, user, taskId);
     return this.svc.finalizeAnalysisSet(stationId, setId, user.username, taskId);
   }
 
@@ -172,8 +167,7 @@ export class AiWasteStationController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
-    await this.taskScope.assertWritable(stationId, taskId);
+    await this.stations.assertWritableInTask(stationId, user, taskId);
     return this.svc.createManualFinding(stationId, body, user.username, taskId);
   }
 
@@ -186,8 +180,7 @@ export class AiWasteStationController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
-    await this.taskScope.assertWritable(stationId, taskId);
+    await this.stations.assertWritableInTask(stationId, user, taskId);
     return this.svc.createManualIssue(stationId, body, user.username, taskId);
   }
 
@@ -203,7 +196,6 @@ export class AiWasteStationController {
     @Query('task_id') taskId?: string,
   ) {
     await this.stations.assertWritable(stationId, user.userId, user.roles);
-    await this.taskScope.assertWritable(stationId, taskId);
     return this.svc.archiveKb(stationId, body ?? {}, user.username);
   }
 
@@ -214,7 +206,6 @@ export class AiWasteManualController {
   constructor(
     private readonly svc: AiWasteService,
     private readonly stations: StationsService,
-    private readonly taskScope: TaskScopeService,
   ) {}
 
   /**
@@ -223,14 +214,16 @@ export class AiWasteManualController {
    */
   private async assertFindingWritable(id: string, user: AuthUser, taskId?: string) {
     const stationId = await this.svc.stationIdOfFinding(id);
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
-    await this.taskScope.assertWritable(stationId, taskId);
+    const itemTaskId = await this.svc.taskIdOfFinding(id);
+    if (taskId && String(taskId) !== String(itemTaskId)) throw new ForbiddenException('该浪费点不属于指定任务');
+    await this.stations.assertWritableInTask(stationId, user, itemTaskId);
   }
 
   private async assertIssueWritable(id: string, user: AuthUser, taskId?: string) {
     const stationId = await this.svc.stationIdOfIssue(id);
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
-    await this.taskScope.assertWritable(stationId, taskId);
+    const itemTaskId = await this.svc.taskIdOfIssue(id);
+    if (taskId && String(taskId) !== String(itemTaskId)) throw new ForbiddenException('该改善措施不属于指定任务');
+    await this.stations.assertWritableInTask(stationId, user, itemTaskId);
   }
 
   /** 编辑人工浪费点（AI 产出不可编辑 → 409） */
@@ -312,7 +305,6 @@ export class AiWasteIssueController {
   constructor(
     private readonly svc: AiWasteService,
     private readonly stations: StationsService,
-    private readonly taskScope: TaskScopeService,
   ) {}
 
   /**
@@ -330,9 +322,10 @@ export class AiWasteIssueController {
     @Query('task_id') taskId?: string,
   ) {
     const stationId = await this.svc.stationIdOfIssue(id);
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
-    await this.taskScope.assertWritable(stationId, taskId);
-    return this.svc.settle(id, body.status, user.username, taskId);
+    const itemTaskId = await this.svc.taskIdOfIssue(id);
+    if (taskId && String(taskId) !== String(itemTaskId)) throw new ForbiddenException('该问题条目不属于指定任务');
+    await this.stations.assertWritableInTask(stationId, user, itemTaskId);
+    return this.svc.settle(id, body.status, user.username, itemTaskId);
   }
 
   @Post('issues/:id/review')
@@ -345,8 +338,9 @@ export class AiWasteIssueController {
     @Query('task_id') taskId?: string,
   ) {
     const stationId = await this.svc.stationIdOfIssue(id);
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
-    await this.taskScope.assertWritable(stationId, taskId);
-    return this.svc.review(id, body.verdict, body.note, user.username, taskId);
+    const itemTaskId = await this.svc.taskIdOfIssue(id);
+    if (taskId && String(taskId) !== String(itemTaskId)) throw new ForbiddenException('该问题条目不属于指定任务');
+    await this.stations.assertWritableInTask(stationId, user, itemTaskId);
+    return this.svc.review(id, body.verdict, body.note, user.username, itemTaskId);
   }
 }

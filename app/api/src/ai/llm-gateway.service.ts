@@ -24,6 +24,14 @@ export interface LlmUsageContext {
 export interface LlmChatOptions {
   maxTokens?: number;
   temperature?: number;
+  responseFormat?: {
+    type: 'json_schema';
+    json_schema: {
+      name: string;
+      strict: true;
+      schema: Record<string, unknown>;
+    };
+  };
   /** 单次请求超时覆盖；默认仍使用全局 AI_TIMEOUT_MS。 */
   timeoutMs?: number;
   /** 端点覆盖（ai-suggest 模块用 AI_LLM_* 独立端点；缺省用全局 AI_* 配置） */
@@ -44,6 +52,7 @@ export interface LlmChatResponse {
   text: string;
   tokensUsed: number;
   finishReason: string | null;
+  responseFormatApplied: boolean;
 }
 
 export class LlmOutputTruncatedError extends Error {
@@ -79,6 +88,12 @@ function readUsage(raw: any): TokenUsage {
   };
 }
 
+function unsupportedResponseFormat(status: number, body: string): boolean {
+  return (status === 400 || status === 422)
+    && /response[_ ]format|json[_ ]schema|structured output/i.test(body)
+    && /unsupported|not supported|does not support|unknown|unrecognized|not allowed|invalid/i.test(body);
+}
+
 /**
  * LLM 网关：OpenAI 兼容协议（内网 vLLM/Ollama / Azure OpenAI / 公网 API 可配置切换）。
  * 硬性约束：AI_ENABLED=false 时全功能可用，本服务直接拒绝（调用方降级为模板）。
@@ -88,6 +103,7 @@ export class LlmGatewayService {
   private readonly log = new Logger('LlmGateway');
   private failStreak = 0;
   private circuitOpenUntil = 0;
+  private readonly unsupportedJsonSchemaModels = new Set<string>();
 
   constructor(
     @Inject(APP_CONFIG) private readonly cfg: AppConfig,
@@ -111,7 +127,11 @@ export class LlmGatewayService {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     // v3.36：推理模型思维链开关——disableThinking 时带 thinking 参数；网关不识别该参数会 400，回落重试不带
-    const buildBody = (withThinking: boolean) => {
+    const schemaCacheKey = `${baseUrl.replace(/\/+$/, '')}|${model}`;
+    let responseFormatEnabled = Boolean(
+      opts.responseFormat && !this.unsupportedJsonSchemaModels.has(schemaCacheKey),
+    );
+    const buildBody = (withThinking: boolean, withResponseFormat: boolean) => {
       const body: Record<string, unknown> = {
         model,
         messages,
@@ -119,6 +139,7 @@ export class LlmGatewayService {
         temperature: opts.temperature ?? 0.3,
       };
       if (withThinking && opts.disableThinking) body.thinking = { type: 'disabled' };
+      if (withResponseFormat && opts.responseFormat) body.response_format = opts.responseFormat;
       return JSON.stringify(body);
     };
     const doFetch = (payload: string) => fetch(`${baseUrl}/chat/completions`, {
@@ -149,12 +170,13 @@ export class LlmGatewayService {
       }
       const requestId = res.headers.get('x-request-id');
       if (!res.ok) {
+        const errorText = await res.text();
         await this.usage.recordSafe(opts.usage, {
           provider: 'openai_compatible', model, internalRetry, requestId,
           status: 'error', httpStatus: res.status, latencyMs: Date.now() - started,
           errorCode: `HTTP_${res.status}`, usage: null,
         });
-        return { res, data: null as any, usage: null as TokenUsage | null };
+        return { res, data: null as any, usage: null as TokenUsage | null, errorText };
       }
       try {
         const data = await res.json() as any;
@@ -165,7 +187,7 @@ export class LlmGatewayService {
           status: 'success', httpStatus: res.status, latencyMs: Date.now() - started,
           usage: tokenUsage,
         });
-        return { res, data, usage: tokenUsage };
+        return { res, data, usage: tokenUsage, errorText: '' };
       } catch (e) {
         await this.usage.recordSafe(opts.usage, {
           provider: 'openai_compatible', model, internalRetry, requestId,
@@ -177,10 +199,28 @@ export class LlmGatewayService {
     };
 
     try {
-      let result = await execute(buildBody(true), 0);
+      let internalRetry = 0;
+      let thinkingEnabled = Boolean(opts.disableThinking);
+      let result = await execute(buildBody(thinkingEnabled, responseFormatEnabled), internalRetry);
+      const retryWithoutSchemaIfRejected = async () => {
+        if (
+          result.res.ok
+          || !responseFormatEnabled
+          || !unsupportedResponseFormat(result.res.status, result.errorText)
+        ) return;
+        this.unsupportedJsonSchemaModels.add(schemaCacheKey);
+        this.log.warn(`LLM 端点不支持 JSON Schema 输出，后续请求将使用严格 JSON 解析（model=${model}）`);
+        responseFormatEnabled = false;
+        internalRetry += 1;
+        result = await execute(buildBody(thinkingEnabled, false), internalRetry);
+      };
+      await retryWithoutSchemaIfRejected();
       // thinking 参数不被识别（常见 400 invalid parameter）→ 去掉重试一次；两次都是真实调用，分别统计
-      if (!result.res.ok && result.res.status === 400 && opts.disableThinking) {
-        result = await execute(buildBody(false), 1);
+      if (!result.res.ok && result.res.status === 400 && opts.disableThinking && thinkingEnabled) {
+        thinkingEnabled = false;
+        internalRetry += 1;
+        result = await execute(buildBody(thinkingEnabled, responseFormatEnabled), internalRetry);
+        await retryWithoutSchemaIfRejected();
       }
       if (!result.res.ok) throw new Error(`LLM HTTP ${result.res.status}`);
       const data = result.data;
@@ -193,7 +233,12 @@ export class LlmGatewayService {
         throw new LlmOutputTruncatedError(opts.maxTokens ?? 512, result.usage?.total ?? 0);
       }
       this.failStreak = 0;
-      return { text, tokensUsed: result.usage?.total ?? 0, finishReason };
+      return {
+        text,
+        tokensUsed: result.usage?.total ?? 0,
+        finishReason,
+        responseFormatApplied: responseFormatEnabled,
+      };
     } catch (e) {
       this.failStreak++;
       if (this.failStreak >= 5) {

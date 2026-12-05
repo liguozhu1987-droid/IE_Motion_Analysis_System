@@ -74,6 +74,8 @@ discovery/JWKS 缓存 10 分钟（验签失败强制刷新一次 JWKS）；OTK 6
    - 工号属于另一个人 → employee_conflict（拒绝而非自动改绑）
    - 非 active → account_inactive
 6. 未命中 + 允许自动建档 → 建号 + 默认角色 viewer                         → provision_failed / username_invalid
+
+Microsoft 云 SSO 若作为上游身份提供方，仍须通过兼容的 OIDC 登录与准入组声明；本项目继续以只读中央人员目录校验在职状态、登录名/工号和自动建档资格，不直接按云端 token 自行创建账号。
 ```
 
 所有拒绝都写 `t_audit_log`（`sso.login_rejected`，`entity_id` = login_name），前端展示为
@@ -104,6 +106,8 @@ OIDC 开启时启动即跑一次，随后每小时；只处理 `auth_source='oid
 | D10 | 中央表查无此人 → 拒绝并记审计 | `central_not_found` + `sso.login_rejected` |
 | D11 | 离职标记禁用、不删账号；复用每小时任务 | 见 §1.5 |
 | D12 | 一期 state/OTK 用进程内存 | `OidcStateStore`；**上 IIS/ARR 或多实例前必须落库** |
+| D13 | SSO 用户基本资料只补空、不覆盖本地维护值 | 首次建档复制中央目录姓名/有效邮箱；既有账号登录时仅补空白姓名/邮箱；用户管理页可维护本地资料 |
+| D14 | 邮件周报必须有登记邮箱 | 缺邮箱不得订阅；管理员清空邮箱时自动取消周报订阅 |
 
 > D9 的别名兼容：隔离基座的既有套件注入 `REGISTER_ENABLED=true`，配置读取
 > `AUTH_REGISTRATION_ENABLED ?? REGISTER_ENABLED ?? 'false'`，因此老套件不退化。
@@ -149,7 +153,7 @@ AUTH_LOCAL_LOGIN_ENABLED=true
 AUTH_REGISTRATION_ENABLED=false
 AUTH_OIDC_ISSUER=
 AUTH_OIDC_CLIENT_ID=ie-platform
-AUTH_OIDC_CLIENT_SECRET=      # 只由部署环境注入，不入库、不入文档
+AUTH_OIDC_CLIENT_SECRET=
 AUTH_OIDC_REDIRECT_URI=       # 生产必须固定；留空则按请求 Host 推导（仅单机/测试）
 AUTH_OIDC_REQUIRED_GROUP=app-ie
 AUTH_OIDC_AUTO_PROVISION=true

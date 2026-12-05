@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, In } from 'typeorm';
 import { Counter, register } from 'prom-client';
@@ -9,6 +9,8 @@ import { TtlCache } from '../../core/shared/ttl-cache';
 import { APP_CONFIG, AppConfig } from '../../core/config/configuration';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 import { NO_SCOPE, matchesTask } from '../../core/task-scope/task-scope';
+import { DecompositionTask } from '../../entities/decomposition-task.entity';
+import { TaskStation } from '../../entities/task-station.entity';
 
 /**
  * 集团综合驾驶舱聚合服务（v3.3）。
@@ -142,7 +144,21 @@ export class DashboardService {
     if (tenantIds.length > 0) lineWhere.tenant_id = In(tenantIds);
     if (f.process) lineWhere.process_type = f.process;
     if (f.product_type) lineWhere.product_type = f.product_type;
-    const lines = tenantIds.length > 0 ? ((await lineRepo.find({ where: lineWhere, order: { line_id: 'ASC' } })) as any[]) : [];
+    let lines = tenantIds.length > 0 ? ((await lineRepo.find({ where: lineWhere, order: { line_id: 'ASC' } })) as any[]) : [];
+    let taskLinks: TaskStation[] = [];
+    let taskLineId: string | null = null;
+    if (taskId) {
+      const task = await this.ds.getRepository(DecompositionTask).findOne({
+        where: { task_id: taskId, tenant_id: tenantScope?.[0] ?? tenantIds[0] } as any,
+      });
+      if (!task) throw new NotFoundException('分解任务不存在');
+      taskLineId = String(task.line_id);
+      taskLinks = await this.ds.getRepository(TaskStation).find({
+        where: { tenant_id: task.tenant_id, task_id: taskId, membership_status: 'active' } as any,
+        order: { seq_no: 'ASC' },
+      });
+      lines = lines.filter((line) => String(line.tenant_id) === String(task.tenant_id) && String(line.line_id) === taskLineId);
+    }
 
     // 2'. 大区/公司派生（CMC 优先）+ region/company 内存筛选
     const lineOrg = await this.resolveLineOrg(lines, tenantMap);
@@ -158,9 +174,19 @@ export class DashboardService {
       ? ((await stationRepo.find({ where: { tenant_id: In(tenantIds) }, order: { station_id: 'ASC' } })) as any[])
       : [];
     const visibleSet = visibleStationIds ? new Set(visibleStationIds) : null;
-    const scopedStations = visibleSet
-      ? allStations.filter((s) => visibleSet.has(s.station_id))
-      : allStations;
+    const taskLinksByStation = new Map(taskLinks.map((link) => [String(link.station_id), link]));
+    const scopedStations = allStations.filter((station) => {
+      if (taskId) return taskLinksByStation.has(String(station.station_id)) && String(station.line_id) === taskLineId;
+      return !visibleSet || visibleSet.has(station.station_id);
+    }).map((station) => {
+      const link = taskLinksByStation.get(String(station.station_id));
+      return link ? {
+        ...station,
+        version: Number(link.bol_version) || station.version,
+        ct: link.ct_snapshot ?? station.ct,
+        tt: link.tt_snapshot ?? station.tt,
+      } : station;
+    });
     const scoped = scopedStations.filter((s) => allowedLines.has(lineKey(s.tenant_id, s.line_id)));
     const stationMap = new Map(scoped.map((s) => [s.station_id as string, s]));
 
@@ -199,6 +225,7 @@ export class DashboardService {
     const impWhere: Record<string, unknown> = {};
     if (tenantIds.length > 0) impWhere.tenant_id = In(tenantIds);
     if (f.project) impWhere.project_type = f.project;
+    if (taskId) impWhere.task_id = taskId;
     const imps = tenantIds.length > 0
       ? ((await impRepo.find({ where: impWhere })) as any[]).filter((i) => metrics.has(i.station_id))
       : [];

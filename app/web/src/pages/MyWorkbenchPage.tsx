@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { api, ApiError, type LineSummaryRow, type Station, type WorkbenchDigestPreference, type WorkbenchResponse, type WorkbenchTask, type WorkbenchTodo } from '../api';
+import { api, ApiError, type LineSummaryRow, type TaskStationCandidate, type WorkbenchDigestPreference, type WorkbenchResponse, type WorkbenchTask, type WorkbenchTodo } from '../api';
 import { useAuth } from '../auth';
 import SelectMenu from '../components/SelectMenu';
 import { setCurrentTaskId } from '../taskContext';
 
 interface Props {
   lines: LineSummaryRow[];
-  stations: Station[];
 }
+
+type CmcLine = Awaited<ReturnType<typeof api.cmc.lines>>[number];
 
 const STATUS_LABEL: Record<string, string> = {
   draft: '草稿',
@@ -19,7 +20,7 @@ const STATUS_LABEL: Record<string, string> = {
 
 const PAGE_SIZE = 20;
 
-export default function MyWorkbenchPage({ lines, stations }: Props) {
+export default function MyWorkbenchPage({ lines }: Props) {
   const { can } = useAuth();
   const [scope, setScope] = useState<'owned' | 'participating' | 'all'>('owned');
   const [queryInput, setQueryInput] = useState('');
@@ -36,22 +37,25 @@ export default function MyWorkbenchPage({ lines, stations }: Props) {
   const [createError, setCreateError] = useState<string | null>(null);
   const [taskName, setTaskName] = useState('');
   const [lineId, setLineId] = useState('');
+  const [cmcLines, setCmcLines] = useState<CmcLine[]>([]);
+  const [lineLoading, setLineLoading] = useState(false);
+  const [lineLoadError, setLineLoadError] = useState<string | null>(null);
+  const [lineStations, setLineStations] = useState<TaskStationCandidate[]>([]);
+  const [stationLoading, setStationLoading] = useState(false);
+  const [stationLoadError, setStationLoadError] = useState<string | null>(null);
   const [periodStart, setPeriodStart] = useState('');
   const [periodEnd, setPeriodEnd] = useState('');
   const [stationIds, setStationIds] = useState<Set<string>>(new Set());
   const createDialogRef = useRef<HTMLDialogElement>(null);
 
-  const lineOptions = useMemo(() => {
-    const available = new Set(stations.map((station) => station.line_id));
-    return lines.filter((line) => available.has(line.line_id))
-      .map((line) => ({ value: line.line_id, label: `${line.line_name} (${line.line_id})` }));
-  }, [lines, stations]);
-  const lineStations = useMemo(
-    () => stations.filter((station) => station.line_id === lineId)
-      .sort((a, b) => a.station_id.localeCompare(b.station_id)),
-    [lineId, stations],
+  const lineOptions = useMemo(
+    () => cmcLines.map((line) => ({
+      value: line.code,
+      label: `${line.name} (${line.code})`,
+      hint: `${line.factory_name} · ${line.process_type}`,
+    })),
+    [cmcLines],
   );
-
   useEffect(() => {
     const dialog = createDialogRef.current;
     if (!dialog) return;
@@ -60,8 +64,46 @@ export default function MyWorkbenchPage({ lines, stations }: Props) {
   }, [createOpen]);
 
   useEffect(() => {
-    if (!lineId && lineOptions[0]) setLineId(lineOptions[0].value);
+    if (!createOpen) return;
+    let alive = true;
+    setCmcLines([]);
+    setLineId('');
+    setLineLoading(true);
+    setLineLoadError(null);
+    api.cmc.lines()
+      .then((availableLines) => { if (alive) setCmcLines(availableLines); })
+      .catch((err: unknown) => {
+        if (alive) setLineLoadError(err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => { if (alive) setLineLoading(false); });
+    return () => { alive = false; };
+  }, [createOpen]);
+
+  useEffect(() => {
+    if (lineOptions[0] && !lineOptions.some((option) => option.value === lineId)) {
+      setLineId(lineOptions[0].value);
+    }
   }, [lineId, lineOptions]);
+
+  useEffect(() => {
+    if (!createOpen || !lineId) {
+      setLineStations([]);
+      setStationLoading(false);
+      setStationLoadError(null);
+      return;
+    }
+    let alive = true;
+    setLineStations([]);
+    setStationLoading(true);
+    setStationLoadError(null);
+    api.taskStationCandidates(lineId, null)
+      .then((candidates) => { if (alive) setLineStations(candidates); })
+      .catch((err: unknown) => {
+        if (alive) setStationLoadError(err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => { if (alive) setStationLoading(false); });
+    return () => { alive = false; };
+  }, [createOpen, lineId]);
 
   useEffect(() => {
     setStationIds(new Set());
@@ -115,7 +157,8 @@ export default function MyWorkbenchPage({ lines, stations }: Props) {
 
   const createTask = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!taskName.trim() || !lineId || createBusy) return;
+    if (!taskName.trim() || !lineOptions.some((option) => option.value === lineId)
+      || lineLoading || lineLoadError || stationLoading || stationLoadError || createBusy) return;
     if (periodStart && periodEnd && periodStart > periodEnd) {
       setCreateError('观测时间段起始日不能晚于结束日');
       return;
@@ -160,8 +203,8 @@ export default function MyWorkbenchPage({ lines, stations }: Props) {
   };
 
   const todoLink = (task: WorkbenchTask, todo: WorkbenchTodo) => (
-    <a className="btn primary sm" href={todo.href} key={`${task.task_id}:${todo.kind}`}>
-      {todo.label}
+    <a className="btn primary sm" href={`#/tasks/${encodeURIComponent(task.task_id)}`} key={`${task.task_id}:${todo.kind}`}>
+      打开任务
     </a>
   );
 
@@ -171,7 +214,7 @@ export default function MyWorkbenchPage({ lines, stations }: Props) {
         <div>
           <div className="eyebrow">My Workspace</div>
           <h1>我的工作台</h1>
-          <p>从你创建、负责或参与的任务继续工作；工位数据仍受原有权限控制。</p>
+          <p>查看你创建、负责或参与的改善任务和待办。</p>
         </div>
         {can('element:write') && (
           <button className="btn primary" type="button" onClick={() => setCreateOpen(true)}>创建改善任务</button>
@@ -327,7 +370,13 @@ export default function MyWorkbenchPage({ lines, stations }: Props) {
             <label className="task-field">
               <span>活动产线 <b aria-hidden="true">*</b></span>
               <SelectMenu ariaLabel="活动产线" value={lineId} onChange={setLineId}
-                options={lineOptions} disabled={lineOptions.length === 0} />
+                options={lineOptions}
+                disabled={lineLoading || !!lineLoadError || lineOptions.length === 0}
+                placeholder={lineLoading ? '正在加载 CMC 产线…' : lineLoadError ? '加载失败'
+                  : lineOptions.length === 0 ? '没有启用的 CMC 产线' : '请选择活动产线'} />
+              {lineLoadError && <small className="task-error-inline" role="alert">
+                加载 CMC 产线失败：{lineLoadError}。请关闭窗口后重试。
+              </small>}
             </label>
             <label className="task-field">
               <span>开始日期</span>
@@ -343,15 +392,19 @@ export default function MyWorkbenchPage({ lines, stations }: Props) {
               <strong>纳入工位</strong>
               <span className="muted">已选 {stationIds.size} / {lineStations.length} · 可稍后在任务详情维护</span>
             </div>
-            {lineStations.length === 0 ? (
-              <div className="task-empty">该产线暂无可见工位，需先在产线总览创建工位。</div>
+            {stationLoading ? (
+              <div className="task-empty">正在加载所选产线工位…</div>
+            ) : stationLoadError ? (
+              <div className="task-error-inline" role="alert">加载工位失败：{stationLoadError}。请重新选择产线后重试。</div>
+            ) : lineStations.length === 0 ? (
+              <div className="task-empty">该产线暂无工位，可先创建零工位草稿，之后再创建并纳入工位。</div>
             ) : (
               <div className="task-station-grid">
                 {lineStations.map((station) => (
                   <label key={station.station_id} className="task-check-row">
                     <input type="checkbox" checked={stationIds.has(station.station_id)}
                       onChange={() => toggleStation(station.station_id)} />
-                    <span className="mono">{station.station_id}</span>
+                    <span className="mono">{station.station_code}</span>
                     <span>{station.name}</span>
                   </label>
                 ))}
@@ -364,7 +417,8 @@ export default function MyWorkbenchPage({ lines, stations }: Props) {
             <div className="task-create-actions">
               <button className="btn" type="button" onClick={() => setCreateOpen(false)}>取消</button>
               <button className="btn primary" type="submit"
-                disabled={createBusy || !taskName.trim() || !lineId}>
+                disabled={createBusy || lineLoading || !!lineLoadError || stationLoading || !!stationLoadError || !taskName.trim()
+                  || !lineOptions.some((option) => option.value === lineId)}>
                 {createBusy ? '创建中…' : '创建草稿任务'}
               </button>
             </div>

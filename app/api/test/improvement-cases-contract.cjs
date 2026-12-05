@@ -181,7 +181,8 @@ async function main() {
   const workbenchTask = workbench.data?.items?.find((item) => item.task_id === taskId);
   ok('工作台汇总仅展示可访问任务的待审项', workbench.status === 200
     && workbenchTask?.pending_case_count >= 1
-    && workbenchTask?.todo_items?.some((todo) => todo.kind === 'review_cases'), workbenchTask);
+    && workbenchTask?.todo_items?.some((todo) => todo.kind === 'review_cases'
+      && todo.href === `#/tasks/${encodeURIComponent(taskId)}`), workbenchTask);
 
   const rejectDraft = await call('POST', `/improvement-cases/${first.case_id}/review`, {
     token, body: { decision: 'accepted' },

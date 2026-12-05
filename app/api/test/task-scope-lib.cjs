@@ -92,6 +92,7 @@ async function cleanup(pool, stationId) {
     for (const t of tables) await exec(pool, `DELETE FROM ${t} WHERE station_id = @sid`, { sid: stationId }).catch(() => {});
   }
   await exec(pool, `DELETE FROM t_element WHERE task_id IN (SELECT task_id FROM t_decomposition_task WHERE name LIKE N'${PREFIX}%')`).catch(() => {});
+  await exec(pool, `DELETE FROM t_task_member WHERE task_id IN (SELECT task_id FROM t_decomposition_task WHERE name LIKE N'${PREFIX}%')`).catch(() => {});
   await exec(pool, `DELETE FROM t_task_station WHERE task_id IN (SELECT task_id FROM t_decomposition_task WHERE name LIKE N'${PREFIX}%')`).catch(() => {});
   await exec(pool, `DELETE FROM t_decomposition_task WHERE name LIKE N'${PREFIX}%' OR task_id = 'DT-XTEST-999'`).catch(() => {});
 }

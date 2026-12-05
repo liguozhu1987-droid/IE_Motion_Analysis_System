@@ -4,12 +4,22 @@ import * as path from 'path';
 /**
  * 视频派生容量参数（P0-1）——单一事实来源。
  *
- * 项目铁律：不猜数字。现场未确认的参数（磁盘预算、转码并发、超时）一律不写死成"生效配置"：
- *  - 缺失/非法 → 返回 null 或保守默认，并由 worker 在启动期显式 warn；
- *  - `/api/videos/storage` 回显 configured 标记，运维能一眼看出"参数还没配"；
- *  - 只有用户显式写入 .env 的值才作为阈值参与告警/淘汰。
+ * 项目铁律：不猜数字。未确认的磁盘预算、转码并发、超时一律不写成"生效配置"；
+ * 源容量与最低空闲空间例外：用户已确认 5GB/5GB，缺省时采用该确认值：
+ *  - 源视频上限/最低空闲空间：缺失采用用户确认的 5GB，非法返回 null 并拒绝上传；
+ *  - 其他未经现场确认的参数：缺失/非法返回 null 或保守默认，并由 worker 显式 warn；
+ *  - `/api/videos/storage` 回显 configured 标记，运维能一眼看出"参数还没显式配置"；
+ *  - 未确认的派生预算只在显式配置后参与治理；源容量与最低余量使用已确认值。
  */
 export interface CapacityConfig {
+  /** Source video total limit (GB); missing uses the user-confirmed 5 GB, invalid is null */
+  sourceMaxGb: number | null;
+  sourceMaxGbRaw: string;
+  sourceMaxGbConfigured: boolean;
+  /** Minimum free space on the video volume (GB); missing uses the user-confirmed 5 GB, invalid is null */
+  minFreeGb: number | null;
+  minFreeGbRaw: string;
+  minFreeGbConfigured: boolean;
   /** 派生目录上限（GB）；null = 未配置或非法 → 磁盘治理整体关闭 */
   maxGb: number | null;
   maxGbRaw: string;
@@ -52,6 +62,10 @@ function positive(raw: string | undefined): number | null {
 }
 
 export function loadCapacityConfig(env: NodeJS.ProcessEnv = process.env): CapacityConfig {
+  const sourceMaxGbRaw = (env.VIDEO_SOURCE_MAX_GB ?? '').trim();
+  const sourceMaxGbParsed = positive(sourceMaxGbRaw);
+  const minFreeGbRaw = (env.VIDEO_MIN_FREE_GB ?? '').trim();
+  const minFreeGbParsed = positive(minFreeGbRaw);
   const maxGbRaw = (env.VIDEO_DERIVED_MAX_GB ?? '').trim();
   const maxGb = positive(maxGbRaw);
   const concRaw = (env.VIDEO_DERIVE_CONCURRENCY ?? '').trim();
@@ -67,6 +81,12 @@ export function loadCapacityConfig(env: NodeJS.ProcessEnv = process.env): Capaci
   const retryRaw = (env.VIDEO_RETENTION_NOTIFY_RETRY_HOURS ?? '').trim();
   const retry = positive(retryRaw);
   return {
+    sourceMaxGb: sourceMaxGbRaw ? sourceMaxGbParsed : 5,
+    sourceMaxGbRaw,
+    sourceMaxGbConfigured: sourceMaxGbParsed != null,
+    minFreeGb: minFreeGbRaw ? minFreeGbParsed : 5,
+    minFreeGbRaw,
+    minFreeGbConfigured: minFreeGbParsed != null,
     maxGb,
     maxGbRaw,
     maxGbConfigured: maxGb != null,

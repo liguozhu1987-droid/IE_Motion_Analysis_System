@@ -28,6 +28,16 @@ export class TasksController {
     return this.tasks.workbench(q, user);
   }
 
+  @Get('station-candidates')
+  @RequirePermission('element:write')
+  async stationCandidates(
+    @Query('line_id') lineId: string,
+    @Query('task_id') taskId: string,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.tasks.stationCandidates(lineId, user, taskId);
+  }
+
   @Get(':id')
   @RequirePermission('element:read')
   async detail(@Param('id') id: string, @CurrentUser() user: AuthUser) {

@@ -14,8 +14,12 @@
     "test:ms16": "node test/ms16.test.cjs",
     "test:ai-segment-thresholds": "node test/ai-segment-thresholds.test.cjs",
     "test:ai-segment-write-validation": "node test/ai-segment-write-validation.test.cjs",
+    "test:ai-segment-edit": "node test/ai-segment-edit.test.cjs",
+    "test:workbench-csv": "node test/workbench-csv.test.cjs",
+    "test:task-station-navigation": "node test/task-station-navigation.test.cjs",
     "test:ai-segment-environment-guard": "node test/ai-segment-environment-guard.test.cjs",
     "test:css-classes": "node test-css-classes.cjs",
+    "test:select-menu-dialog": "node test-select-menu-dialog.cjs",
     "test:batch-export:ui": "node test-batch-export-ui.cjs",
     "test:gate": "node ../../scripts/gates/run-gates.cjs",
     "test:eval": "node ../../scripts/gates/run-eval-gate.cjs"

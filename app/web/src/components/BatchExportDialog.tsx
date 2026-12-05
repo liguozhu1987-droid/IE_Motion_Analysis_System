@@ -422,7 +422,7 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
                   <label key={s.station_id} className={`be-row${on ? '' : ' be-row-off'}`}>
                     <input className="be-check" type="checkbox" checked={on} disabled={busy}
                       onChange={() => toggle(s.station_id)} />
-                    <span className="be-row-code mono">{s.station_id}</span>
+                    <span className="be-row-code mono">{s.station_code ?? s.station_id}</span>
                     <span className="be-row-name">{s.name}</span>
                     <span className="be-row-stats">
                       {locked !== undefined ? `锁定 v${locked}` : `v${st.version}`} · {st.count > 0 ? `${st.count} 要素` : '未分解'} · CT {st.ct.toFixed(1)}s

@@ -28,7 +28,7 @@ export class AiInsightController {
     @Query('task_id') taskId?: string,
     @Query('source') source?: string,
   ) {
-    await this.stations.assertReadable(id, user.userId, user.roles, user.dataScope);
+    await this.stations.assertReadableInTask(id, user, taskId);
     return this.insight.diagnose(id, taskId, source === 'manual' || source === 'ai_assisted' ? source : undefined);
   }
 
@@ -39,7 +39,7 @@ export class AiInsightController {
     @Body() body: { v1?: string; v2?: string; task_id?: string; source?: string },
     @CurrentUser() user: AuthUser,
   ) {
-    await this.stations.assertReadable(id, user.userId, user.roles, user.dataScope);
+    await this.stations.assertReadableInTask(id, user, body.task_id);
     const source = body?.source === 'manual' || body?.source === 'ai_assisted' ? body.source : undefined;
     return this.insight.interpretDiff(id, body?.v1, body?.v2, body?.task_id, source);
   }

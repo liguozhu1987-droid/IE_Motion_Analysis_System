@@ -259,7 +259,7 @@ export default function DiffPage({ stationId, vA, vB, taskId }: { stationId: str
         <div className="diffp-title">
           <a href={taskRouteHref(`#/workbench/${stationId}`, taskId)} className="diffp-back">← 工作台</a>
           <h1>版本 Diff</h1>
-          <span className="sub mono">{station.station_id} · {station.name}</span>
+          <span className="sub mono">{station.station_code ?? station.station_id} · {station.name}</span>
         </div>
         <div className="diffp-versions">
           {/* Phase 3 #107：跨任务对比任务选择（自绘 SelectMenu）；本工位无任务时不渲染，保持旧 UI */}

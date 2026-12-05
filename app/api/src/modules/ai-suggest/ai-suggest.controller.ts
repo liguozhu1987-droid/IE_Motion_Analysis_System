@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, forwardRef, Get, HttpCode, Inject, Param, Post, Put, Query, Req } from '@nestjs/common';
+import { Body, Controller, Delete, forwardRef, Get, HttpCode, Inject, NotFoundException, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { AiSuggestService } from './ai-suggest.service';
 import {
   AdoptAiSuggestionDto, CreateDictDto, CreateLlmProfileDto, GenerateSuggestionsQuery, ListSuggestionsQuery,
@@ -35,7 +35,7 @@ export class AiSuggestStationController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
+    await this.stations.assertWritableInTask(stationId, user, taskId);
     this.svc.setUserFlags(user.userId, user.roles, user.permissions);
     return this.svc.generate(stationId, user.userId, (query.source as any) ?? 'mixed', taskId).then((r) => r.payload);
   }
@@ -51,7 +51,7 @@ export class AiSuggestStationController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.stations.assertReadable(stationId, user.userId, user.roles, user.dataScope);
+    await this.stations.assertReadableInTask(stationId, user, taskId);
     return this.svc.list(stationId, query.version, undefined, query.source as any, taskId);
   }
 }
@@ -71,9 +71,13 @@ export class AiSuggestionController {
    * 路径参数是 suggestion_id 而非 station_id，此前无任何资源级校验，
    * 同租户任意有 suggestion:generate 的人都能采纳/否决**他人工位**的 AI 建议。
    */
-  private async assertSuggestionWritable(id: string, user: AuthUser) {
+  private async assertSuggestionWritable(id: string, user: AuthUser, taskId?: string) {
     const stationId = await this.svc.stationIdOfSuggestion(id);
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
+    const suggestionTaskId = await this.svc.taskIdOfSuggestion(id);
+    if (taskId && String(taskId) !== String(suggestionTaskId)) {
+      throw new NotFoundException(`AI 建议 ${id} 不存在`);
+    }
+    await this.stations.assertWritableInTask(stationId, user, suggestionTaskId);
   }
 
   /** 送入闭环：红线未确认 422 REDLINE_CONFIRM_REQUIRED；Case 审核通过后才创建执行任务 */
@@ -86,7 +90,7 @@ export class AiSuggestionController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.assertSuggestionWritable(id, user);
+    await this.assertSuggestionWritable(id, user, taskId);
     return this.cases.adoptAiSuggestion(id, body.confirmations, user.username, taskId);
   }
 
@@ -100,7 +104,7 @@ export class AiSuggestionController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.assertSuggestionWritable(id, user);
+    await this.assertSuggestionWritable(id, user, taskId);
     return this.svc.reject(id, user.username, body.reason, body.reason_code, taskId);
   }
 }

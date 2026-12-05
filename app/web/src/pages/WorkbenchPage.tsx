@@ -7,6 +7,7 @@ import { useAuth } from '../auth';
 import { HAND_LABEL, PX_PER_SEC, THERBLIG_GROUPS, TYPE_DEFAULTS, VA_CLASS_LABEL, stdTime, today } from '../constants';
 import { buildPreview, motionFormatHint, parseDescToFields, parseFormat, reachOptionsFor, useMotionStandard, type MotionEntry } from '../motionStandard';
 import { carryLevel, extractObject, isNewCycleBreak, objectFieldName } from '../actionCarryover';
+import { buildWorkbenchDraftCsv } from '../workbench-csv';
 import TypeSelect from '../components/TypeSelect';
 import AutoBanner from '../components/AutoBanner';
 import AiCallBanner from '../components/AiCallBanner';
@@ -137,10 +138,6 @@ function writeStoredDraft(
 function clearStoredDraft(stationId: string, taskId?: string): void {
   if (!taskId) return;
   try { localStorage.removeItem(draftKeyOf(stationId, taskId)); } catch { /* ignore */ }
-}
-
-function csvCell(value: unknown): string {
-  return `"${String(value ?? '').replace(/"/g, '""')}"`;
 }
 
 function newCycleId(): string {
@@ -438,7 +435,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   /** 使时间段连续：右键时间线片段后弹出，记录目标片段 + 鼠标坐标（null=关闭）。对齐其起点到相邻上一片段止点 */
   const [contiguousTarget, setContiguousTarget] = useState<{ el: Draft; x: number; y: number } | null>(null);
   /** 复用来源：同线其他工位（有要素的） */
-  const [siblings, setSiblings] = useState<{ station_id: string; name: string; element_count: number }[]>([]);
+  const [siblings, setSiblings] = useState<{ station_id: string; station_code?: string; name: string; element_count: number }[]>([]);
   const [reuseMode, setReuseMode] = useState<'append' | 'replace'>('append');
   /** 复用是否连带评比/宽放（默认不连带——防跨工位 ST 虚假一致，复用后须按本工位重新评定） */
   const [reuseCopyRating, setReuseCopyRating] = useState(false);
@@ -2143,28 +2140,16 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
 
   const exportDraftCsv = () => {
     try {
-      const { elements } = buildPayload();
-      const stationCode = loaded?.station.station_id ?? stationId;
-      const cyclesById = new Map(cycleObservations.map((cycle) => [cycle.cycle_id, cycle]));
-      const rows: unknown[][] = [
-        ['工位编码', '版本', '循环号', '循环起点ms', '循环止点ms', '循环状态', '纳入统计', '循环原因', '模板ID', '模板名称', '样本覆盖理由', '序号', '手别', '类型', '描述', '时长s', 'VA类别', '异常标记', '异常原因', '评比', '宽放', '标准工时', '起点ms'],
-        ...elements.map((el) => [
-          stationCode, loaded?.station.version ?? '',
-          cyclesById.get(el.cycle_id ?? '')?.cycle_no ?? '',
-          cyclesById.get(el.cycle_id ?? '')?.start_ms ?? '',
-          cyclesById.get(el.cycle_id ?? '')?.end_ms ?? '',
-          cyclesById.get(el.cycle_id ?? '')?.status ?? '',
-          cyclesById.get(el.cycle_id ?? '')?.include_in_stats ?? '',
-          cyclesById.get(el.cycle_id ?? '')?.reason ?? '',
-          cyclesById.get(el.cycle_id ?? '')?.cycle_template_id ?? '',
-          cyclesById.get(el.cycle_id ?? '')?.template_name ?? '',
-          sampleOverrideReason,
-          el.seq, el.hand, el.type, el.desc, el.dur_s, el.va_class,
-          el.outlier_flag, el.outlier_reason ?? '', el.rating, el.allowance,
-          stdTime(el.dur_s, el.rating, el.allowance), el.start_ms,
-        ]),
-      ];
-      const csv = `\uFEFF${rows.map((row) => row.map(csvCell).join(',')).join('\r\n')}`;
+      const stationCode = loaded?.station.station_code ?? loaded?.station.station_id ?? stationId;
+      const csv = buildWorkbenchDraftCsv({
+        stationCode,
+        version: loaded?.station.version,
+        elements: draft,
+        cycles: cycleObservations,
+        templates: cycleTemplates,
+        sampleOverrideReason,
+        standardTime: (element) => stdTime(element.dur_s, element.rating, element.allowance),
+      });
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -2174,7 +2159,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setFlash(`已导出当前草稿（${elements.length} 条，包含未提交修改）`);
+      setFlash(`已导出当前草稿（${draft.length} 条，包含未提交修改）`);
       window.setTimeout(() => setFlash(null), 2500);
     } catch (err) {
       setError(`CSV 导出失败：${(err as Error).message}`);
@@ -2536,7 +2521,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         if (!alive) return;
         setSiblings(la.rows
           .filter((r) => r.station_id !== loaded.station.station_id && r.element_count > 0)
-          .map((r) => ({ station_id: r.station_id, name: r.name, element_count: r.element_count })));
+          .map((r) => ({ station_id: r.station_id, station_code: r.station_code, name: r.name, element_count: r.element_count })));
       })
       .catch(() => { if (alive) setSiblings([]); });
     return () => { alive = false; };
@@ -2676,7 +2661,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         <div className="wb-id">
           <h1>{loaded.station.name}</h1>
           <div className="wb-meta mono">
-            {loaded.station.station_id} <i>·</i>{' '}
+            {loaded.station.station_code ?? loaded.station.station_id} <i>·</i>{' '}
             <b className={`wb-line-badge ${loaded.line}`}
               title={loaded.line === 'ai' ? 'AI 自动分解版本（人工内容不能提交到此版本）' : '人工分解版本'}>
               {loaded.line === 'ai' ? 'A' : 'M'}-{String(loaded.lineNo).padStart(2, '0')}
@@ -3865,7 +3850,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               {siblings.map((sb) => (
                 <button key={sb.station_id} className="rz-row" disabled={reuseBusy}
                   onClick={() => void applyReuse({ kind: 'station', stationId: sb.station_id, name: sb.name })}>
-                  <span className="rz-name">{sb.name} <span className="mono muted">{sb.station_id}</span></span>
+                  <span className="rz-name">{sb.name} <span className="mono muted">{sb.station_code ?? sb.station_id}</span></span>
                   <span className="muted">{sb.element_count} 要素</span>
                   <span className="rz-go">复用 →</span>
                 </button>

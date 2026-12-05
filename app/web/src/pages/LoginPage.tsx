@@ -151,9 +151,9 @@ export default function LoginPage() {
         <details className="login-notice">
           <summary>登录须知</summary>
           <ul className="login-rules">
-            <li>本地账号连续输错 5 次将锁定 15 分钟；统一身份账号由 Keycloak 策略控制</li>
-            <li>本地账号首次登录必须修改初始密码（至少 8 位，含字母和数字）；统一身份账号不强制本地改密</li>
-            <li>数据可见范围由角色与行级授权共同决定，越权访问会被拦截并留痕</li>
+            <li>本地账号连续输错 5 次将锁定 15 分钟</li>
+            <li>本地账号首次登录需修改初始密码（至少 8 位，含字母和数字）</li>
+            <li>登录后仅可访问已获授权的页面和数据</li>
           </ul>
         </details>
 

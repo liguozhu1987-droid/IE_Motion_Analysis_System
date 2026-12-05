@@ -58,7 +58,8 @@ async function main() {
   const myWorkbench = await request('GET', '/tasks/workbench?scope=owned&page=1&limit=20', token);
   check('我的工作台列出负责人任务和启动待办', myWorkbench.status === 200
     && myWorkbench.data?.items?.some((item) => item.task_id === created.data.task_id
-      && item.todo_items?.some((todo) => todo.kind === 'start_task')), myWorkbench);
+      && item.todo_items?.some((todo) => todo.kind === 'start_task'
+        && todo.href === `#/tasks/${taskId}`)), myWorkbench);
   const digestDefault = await request('GET', '/me/workbench/digest', token);
   check('每周邮件摘要默认关闭且账号邮箱配置可见', digestDefault.status === 200
     && digestDefault.data?.enabled === false
@@ -166,6 +167,11 @@ async function main() {
   check('草稿任务可重新纳入可见工位', added.status === 201 && Number(added.data?.added) === 1, added);
   const started = await request('POST', `/tasks/${taskId}/start`, token, {});
   check('草稿可开始并变为进行中', started.status === 201 && started.data?.status === 'active', started);
+  const activeWorkbench = await request('GET', '/tasks/workbench?scope=owned&page=1&limit=20', token);
+  check('进行中分解待办仍进入任务详情', activeWorkbench.status === 200
+    && activeWorkbench.data?.items?.some((item) => item.task_id === created.data.task_id
+      && item.todo_items?.some((todo) => todo.kind === 'decompose'
+        && todo.href === `#/tasks/${taskId}`)), activeWorkbench);
   const emptyLineAnalysis = await request(
     'GET',
     `/lines/${encodeURIComponent(station.data.line_id)}/analysis?task_id=${encodeURIComponent(created.data.task_id)}`,

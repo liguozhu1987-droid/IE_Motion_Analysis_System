@@ -114,7 +114,7 @@ export default function AnalysisPage({
       <div>
         <div className="page-head">
           <h1>{station.name} · 分析结果</h1>
-          <span className="sub mono">{station.station_id} · v{station.version} · {station.line_id} · 任务 {taskLabel}</span>
+          <span className="sub mono">{station.station_code ?? station.station_id} · v{station.version} · {station.line_id} · 任务 {taskLabel}</span>
           {can('analysis:read') && <a className="btn sm" href={lineAnalysisHref}>查看产线分析 →</a>}
         </div>
         {error && <div className="error-banner">{error}</div>}
@@ -149,7 +149,7 @@ export default function AnalysisPage({
     <div>
       <div className="page-head">
         <h1>{station.name} · 分析结果</h1>
-        <span className="sub mono">{station.station_id} · {station.line_id} · 任务 {taskLabel} · v{station.version} · {sourceLabel}</span>
+        <span className="sub mono">{station.station_code ?? station.station_id} · {station.line_id} · 任务 {taskLabel} · v{station.version} · {sourceLabel}</span>
         <span className="tag t-blue">第 1 步 / 5</span>
         <span className="muted" style={{ fontSize: 12 }}>产出：CT / VA / 规则浪费 · 下一步 → 浪费识别</span>
         <div className="spacer" />

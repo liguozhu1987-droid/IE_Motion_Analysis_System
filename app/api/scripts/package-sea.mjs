@@ -35,11 +35,14 @@ const require = createRequire(import.meta.url);
 const postject = require('postject');
 
 const apiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const projectRoot = path.resolve(apiRoot, '..', '..');
 const workDir = path.join(apiRoot, 'build', 'sea');
 const bundleFile = path.join(workDir, 'ie-platform.bundle.cjs');
 const blobFile = path.join(workDir, 'sea-prep.blob');
 const exeName = 'IE-Platform.exe';
 const exeFile = path.join(workDir, exeName);
+const releaseName = 'IE-Platform-v1.0.1';
+const releaseDir = path.join(projectRoot, 'deliverables', releaseName);
 
 function fail(msg) {
   console.error(`[package-sea] ${msg}`);
@@ -49,6 +52,7 @@ function fail(msg) {
 if (process.platform !== 'win32') fail('本打包脚本面向 Windows Server 部署，仅支持 win32');
 if (process.arch !== 'x64') fail(`仅支持 x64，当前 ${process.arch}`);
 if (!fs.existsSync(path.join(apiRoot, 'dist', 'src', 'cli.js'))) fail('缺少 dist/src/cli.js，请先执行 npx tsc -p tsconfig.json');
+if (fs.existsSync(releaseDir)) fail(`发布目录已存在：${releaseDir}；请归档旧包或提升版本号后再构建`);
 
 // 0) 清理工作目录（幂等重打）
 fs.rmSync(workDir, { recursive: true, force: true });
@@ -65,10 +69,12 @@ await build({
   outfile: bundleFile,
   keepNames: true,
   // ffmpeg-static：videos.service.ts 有 try/catch 兜底，缺失即跳过（转码改由随包 bin/ffmpeg.exe 提供）；
+  // @xenova/transformers：浪费向量后端按需加载，缺失时由服务回退到关键词召回；
   // @nestjs 三个可选适配器：@nestjs/core 经 optionalRequire/loadPackage 惰性加载且 try/catch 兜底，
   // 本项目纯 HTTP 服务不启用 websockets/microservices，外置后运行期 require 失败即静默回落。
   external: [
     'ffmpeg-static',
+    '@xenova/transformers',
     '@nestjs/websockets/socket-module',
     '@nestjs/microservices/microservices-module',
     '@nestjs/microservices',
@@ -101,40 +107,50 @@ await postject.inject(exeFile, 'NODE_SEA_BLOB', fs.readFileSync(blobFile), {
 // 4) 自检：产物能跑 version 子命令（不碰数据库/网络，最轻量验证）
 console.log('[package-sea] 4/4 自检 …');
 const out = execFileSync(exeFile, ['version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-if (!/^IE-Platform /.test(String(out).trim())) fail(`自检异常输出：${out}`);
+if (!String(out).trim().startsWith('IE-Platform 1.0.1 ')) fail(`自检异常输出：${out}`);
 const sizeMb = (fs.statSync(exeFile).size / 1024 / 1024).toFixed(1);
 console.log(`[package-sea] 完成：${exeFile}（${sizeMb} MB）`);
 console.log(`[package-sea] 自检输出：${String(out).trim()}`);
 
-// 5) 组装发布包（deliverables/IE-Platform-v1.0.0/）
+// 5) 组装发布包（deliverables/IE-Platform-v1.0.1/）
 console.log('[package-sea] 5/5 组装发布包 …');
-const projectRoot = path.resolve(apiRoot, '..', '..');
-const releaseName = 'IE-Platform-v1.0.0';
-const releaseDir = path.join(projectRoot, 'deliverables', releaseName);
-fs.rmSync(releaseDir, { recursive: true, force: true });
 fs.mkdirSync(releaseDir, { recursive: true });
+const apiReleaseDir = path.join(releaseDir, 'app', 'api');
 const cpTree = (src, dest) => fs.cpSync(src, dest, { recursive: true });
 const cpFile = (src, dest) => {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.copyFileSync(src, dest);
 };
 
-cpFile(exeFile, path.join(releaseDir, exeName));                                    // 主程序
-cpFile(path.join(apiRoot, 'bin', 'ffmpeg.exe'), path.join(releaseDir, 'bin', 'ffmpeg.exe'));
-cpTree(path.join(apiRoot, '..', 'config', 'rules'), path.join(releaseDir, 'config', 'rules'));
-cpFile(path.join(apiRoot, '..', 'config', 'benefit_params.json'), path.join(releaseDir, 'config', 'benefit_params.json'));
-cpTree(path.join(apiRoot, '..', 'web', 'dist'), path.join(releaseDir, 'web', 'dist')); // 前端（exe 托管）
+cpFile(exeFile, path.join(apiReleaseDir, exeName));                                 // 主程序
+cpFile(path.join(apiRoot, 'bin', 'ffmpeg.exe'), path.join(apiReleaseDir, 'bin', 'ffmpeg.exe'));
+cpTree(path.join(apiRoot, '..', 'config', 'rules'), path.join(releaseDir, 'app', 'config', 'rules'));
+cpFile(path.join(apiRoot, '..', 'config', 'benefit_params.json'), path.join(releaseDir, 'app', 'config', 'benefit_params.json'));
+cpTree(path.join(apiRoot, '..', 'web', 'dist'), path.join(apiReleaseDir, 'web', 'dist')); // 前端（exe 托管）
 for (const d of ['storage/videos', 'logs']) {
-  fs.mkdirSync(path.join(releaseDir, d), { recursive: true });
-  fs.writeFileSync(path.join(releaseDir, d, '.gitkeep'), '');
+  fs.mkdirSync(path.join(apiReleaseDir, d), { recursive: true });
+  fs.writeFileSync(path.join(apiReleaseDir, d, '.gitkeep'), '');
 }
-cpFile(path.join(apiRoot, 'packaging', 'env.template'), path.join(releaseDir, '.env')); // 含真实值，开箱即跑
-for (const f of ['start.bat', 'stop.bat', 'install-service.bat', 'uninstall-service.bat', '部署与使用说明.md']) {
-  cpFile(path.join(apiRoot, 'packaging', f), path.join(releaseDir, f));
+cpFile(path.join(apiRoot, '.env.example'), path.join(apiReleaseDir, '.env.example'));
+cpFile(path.join(apiRoot, 'configure-server.ps1'), path.join(apiReleaseDir, 'configure-server.ps1'));
+for (const f of ['start.bat', 'stop.bat', 'install-service.bat', 'uninstall-service.bat']) {
+  cpFile(path.join(apiRoot, 'packaging', f), path.join(apiReleaseDir, f));
 }
+for (const f of ['2026-11-06-auth-sso.sql', '2026-11-06-video-retention.sql']) {
+  cpFile(path.join(projectRoot, 'deploy', 'sql', 'manual', f), path.join(releaseDir, 'deploy', 'sql', 'manual', f));
+}
+cpFile(path.join(apiRoot, 'packaging', '部署与使用说明.md'), path.join(releaseDir, '部署与使用说明.md'));
+const sourceCommit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: projectRoot, encoding: 'utf8' }).trim();
+const sourceWorktree = execFileSync('git', ['status', '--porcelain'], { cwd: projectRoot, encoding: 'utf8' }).trim()
+  ? 'modified'
+  : 'clean';
+fs.writeFileSync(path.join(releaseDir, 'RELEASE-MANIFEST.txt'),
+  `version=${releaseName}\nsource_commit=${sourceCommit}\nsource_worktree=${sourceWorktree}\nnode_runtime=${process.version}\nplatform=${process.platform}-${process.arch}\n`,
+  'utf8');
 
-const pkgSizeMb = (fs.statSync(exeFile).size + fs.statSync(path.join(releaseDir, 'bin', 'ffmpeg.exe')).size
-  + dirSize(path.join(releaseDir, 'web', 'dist'))) / 1024 / 1024;
+const pkgSizeMb = (fs.statSync(path.join(apiReleaseDir, exeName)).size
+  + fs.statSync(path.join(apiReleaseDir, 'bin', 'ffmpeg.exe')).size
+  + dirSize(path.join(apiReleaseDir, 'web', 'dist'))) / 1024 / 1024;
 function dirSize(dir) {
   let total = 0;
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {

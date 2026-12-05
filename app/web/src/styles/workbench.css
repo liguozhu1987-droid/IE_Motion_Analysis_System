@@ -51,10 +51,13 @@ kbd {
   height: calc(100vh - 48px); max-height: calc(100vh - 48px);
   min-height: 0; overflow: hidden;
 }
-.wb-route > main.container { flex: 1; min-height: 0; display: flex; }
+.wb-route > main.container { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 /* 工作台收紧容器内边距（旧 18/44 → 8/10）：把竖向空间全部让给作业区 */
 main.container-wide { padding: 6px 10px 8px; }
 .container-wide > .wb { flex: 1; min-width: 0; min-height: 0; }
+.wb-route > main.container > .task-context-banner {
+  flex: 0 0 auto; margin: 0 0 2px; padding: 4px 8px; font-size: 11px; line-height: 1.3;
+}
 
 .wb {
   display: flex; flex-direction: column; gap: 6px;

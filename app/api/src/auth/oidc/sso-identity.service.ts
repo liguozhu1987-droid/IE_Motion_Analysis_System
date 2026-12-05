@@ -27,6 +27,7 @@ export interface SsoIdentity {
 }
 
 const DEFAULT_TENANT = 'DEFAULT';
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /**
  * 统一身份解析（交底书 §6.4 顺序的本地实现）：
@@ -101,12 +102,19 @@ export class SsoIdentityService {
       }
       if (String(user.status) !== 'active') throw this.rejectOf(loginName, 'account_inactive', ip, { username: user.username, status: user.status });
 
-      /* 首次以 SSO 身份进入的本地账号：绑定工号 + 标记来源（只用于 /auth/me 展示与离职回写范围） */
-      if (!user.employee_no || user.auth_source !== 'oidc') {
-        await userRepo.update({ user_id: user.user_id }, {
-          employee_no: central.employee_no,
-          auth_source: 'oidc',
-        } as any);
+      /* 首次以 SSO 身份进入的本地账号：绑定工号与来源；中央目录只补齐空白资料，不覆盖本地维护值。 */
+      const patch: Record<string, string> = {};
+      if (!user.employee_no) patch.employee_no = central.employee_no;
+      if (user.auth_source !== 'oidc') patch.auth_source = 'oidc';
+      if (!String(user.display_name ?? '').trim()) {
+        patch.display_name = String(central.display_name ?? '').trim().slice(0, 32) || localUsername;
+      }
+      if (!String(user.email ?? '').trim()) {
+        const email = this.emailFromCentral(central, loginName);
+        if (email) patch.email = email;
+      }
+      if (Object.keys(patch).length > 0) {
+        await userRepo.update({ user_id: user.user_id }, patch as any);
         this.loader.invalidate(user.user_id);
       }
       this.audit.record(
@@ -138,8 +146,8 @@ export class SsoIdentityService {
         user_id: userId,
         tenant_id: DEFAULT_TENANT,
         username,
-        display_name: String(central.display_name ?? username).slice(0, 32),
-        email: central.email ?? null,
+        display_name: String(central.display_name ?? '').trim().slice(0, 32) || username,
+        email: this.emailFromCentral(central, loginName),
         password_hash: '!', // 非 bcrypt 哈希：本地密码登录会被明确拒绝并提示走 SSO
         status: 'active',
         must_change_pwd: 0, // D7：SSO 用户跳过强制改密
@@ -161,6 +169,16 @@ export class SsoIdentityService {
     this.audit.record(null, 'sso.login', 'user', userId, null,
       { loginName, employeeNo: central.employee_no, provisioned: true }, ip);
     return { userId, username, tenantId: DEFAULT_TENANT, provisioned: true };
+  }
+
+  private emailFromCentral(central: SsoUser, loginName: string): string | null {
+    const email = String(central.email ?? '').trim();
+    if (!email) return null;
+    if (email.length > 128 || !EMAIL_PATTERN.test(email)) {
+      this.log.warn(`中央人员 ${loginName} 邮箱格式不合法，未写入本地资料`);
+      return null;
+    }
+    return email;
   }
 
   private minimalUser(user: any, central: SsoUser): AuthUser {

@@ -177,7 +177,7 @@ export default function ComparePage({ stationId, taskId: initialTaskId }: { stat
     <div>
       <div className="page-head">
         <h1>{data.station.name} · 改善前后对比</h1>
-        <span className="sub mono">{data.station.station_id} · v{data.prev.version} → v{data.curr.version} · {data.station.line_id} · {lineLabel}</span>
+        <span className="sub mono">{data.station.station_code ?? data.station.station_id} · v{data.prev.version} → v{data.curr.version} · {data.station.line_id} · {lineLabel}</span>
         <span className="tag t-blue">第 5 步 / 5</span>
         <span className="muted" style={{ fontSize: 12 }}>产出：同来源线前后验证 / 收益 · 闭环完成</span>
         <div className="spacer" />

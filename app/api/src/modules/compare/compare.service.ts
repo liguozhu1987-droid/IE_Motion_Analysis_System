@@ -284,7 +284,7 @@ export class CompareService {
     }
 
     return {
-      station: { station_id: station.station_id, name: station.name, line_id: station.line_id, tt_s: station.tt },
+      station: { station_id: station.station_id, station_code: station.station_code, name: station.name, line_id: station.line_id, tt_s: station.tt },
       /** 本次对比所属来源线（ai / manual）；两条线不混合 */
       source_line: currMeta.line,
       available_lines: this.availableLines(versions),

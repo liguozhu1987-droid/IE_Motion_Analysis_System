@@ -320,7 +320,7 @@ export default function LineAnalysisPage({
                   <tbody>
                     {bottlenecks.map((row) => (
                       <tr key={row.station_id}>
-                        <td>{row.name}<span className="muted mono"> {row.station_id}</span></td>
+                        <td>{row.name}<span className="muted mono"> {row.station_code ?? row.station_id}</span></td>
                         <td className="num">{row.ct_s}s</td>
                         <td className="num">{row.tt_s}s</td>
                         <td className="num" style={{ color: 'var(--red)' }}>+{(row.ct_s - row.tt_s).toFixed(2)}s</td>
@@ -348,7 +348,7 @@ export default function LineAnalysisPage({
                   {analysis.rows.map((row) => (
                     <tr key={row.station_id}>
                       <td className="num">{row.seq_no}</td>
-                      <td><a href={stationAnalysisHref(row.station_id)}>{row.name}</a><span className="muted mono"> {row.station_id}</span></td>
+                      <td><a href={stationAnalysisHref(row.station_id)}>{row.name}</a><span className="muted mono"> {row.station_code ?? row.station_id}</span></td>
                       <td className="num">v{row.version}</td>
                       <td className="num">{row.ct_s}s</td>
                       <td className="num">{row.tt_s}s</td>

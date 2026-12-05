@@ -67,7 +67,7 @@ export default function StationTree(props: Props) {
     return lineList.filter((l) => {
       if (l.line_name.toLowerCase().includes(kw) || l.line_id.toLowerCase().includes(kw)) return true;
       // 工位名命中时保留其产线
-      return (grouped.get(l.line_id) ?? []).some((s) => s.name.toLowerCase().includes(kw) || s.station_id.toLowerCase().includes(kw));
+      return (grouped.get(l.line_id) ?? []).some((s) => s.name.toLowerCase().includes(kw) || (s.station_code ?? s.station_id).toLowerCase().includes(kw));
     });
   }, [lineList, kw, grouped]);
 
@@ -190,7 +190,7 @@ export default function StationTree(props: Props) {
                       <div key={s.station_id}
                         className={`tree-station${active ? ' on' : ''}`}
                         onClick={() => props.onOpenStation(s.station_id)}
-                        title={`${s.name}（${s.station_id}）${decomposed ? ` · CT ${ct}s` : ' · 未分解'}`}>
+                        title={`${s.name}（${s.station_code ?? s.station_id}）${decomposed ? ` · CT ${ct}s` : ' · 未分解'}`}>
                         <span className={`dot dot-${dot}`} />
                         <span className="tree-station-name">{s.name}</span>
                         {tier !== 'viewer' && decomposed && <span className="tree-ct">{ct!.toFixed(1)}s</span>}

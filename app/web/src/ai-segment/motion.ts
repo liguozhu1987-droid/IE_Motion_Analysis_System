@@ -253,8 +253,10 @@ export async function analyzeMotion(
       };
       environmentSamples.push(environmentSample);
       if (environmentSamples.length > 3) environmentSamples.shift();
-      const environmentIssue = detectMotionEnvironmentIssue(environmentSamples);
-      if (environmentIssue) throw new MotionEnvironmentGuardError(environmentIssue);
+      if (!opts.skipEnvironmentGuard) {
+        const environmentIssue = detectMotionEnvironmentIssue(environmentSamples);
+        if (environmentIssue) throw new MotionEnvironmentGuardError(environmentIssue);
+      }
 
       points.push({
         t: tMs,

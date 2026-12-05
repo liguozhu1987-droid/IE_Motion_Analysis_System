@@ -1,12 +1,12 @@
 /**
- * P3-9 浪费识别系统提示词（prompt_version='WV8'，问题粒度与单循环分析）。
+ * P3-9 浪费识别系统提示词（prompt_version='WV9'，问题粒度、单循环分析与严格 JSON 输出）。
  *
  * 语料基础：平台既有 6 类浪费触发器（waste_triggers WT01-WT12）+ ECRS 四动作。
  * 硬约束（铁律②继承）：输出严格 JSON；禁止输出任何秒数/百分比/优先级数字——
  * involved_s/pct_of_ct/severity/est_save_s/priority/tier 全部由服务端计算。
  *
  * 边界声明：本提示词服务于工位动作要素表的浪费识别（P3-9 AI 自动分解线 +
- * v3.45 手工分解线，两线共用 WV8 单一语境，由 decomposition_source 标注来源），
+ * v3.45 手工分解线，两线共用 WV9 单一语境，由 decomposition_source 标注来源），
  * 与分解工作台 AI 建议模块（ai-suggest）互不引用。
  */
 
@@ -58,8 +58,47 @@ VA（增值）动作允许的 ECRS 以本次请求中的结构化校验策略为
 不得在 element_seqs 中引用，仅可作为识别线索——引用异常点序号的条目无效，
 异常点也不得计入任何时长/占比类结论。
 
-【输出格式】严格 JSON 对象（不是数组）：
-{"findings":[{"element_seqs":[序号],"waste_type":"白名单中文名","evidence":"遵循当前策略长度，逐条按#seq「原文连续片段」引用每个关联要素"}],"issues":[{"element_seqs":[序号],"waste_type":"白名单中文名或待现场确认","problem":"问题或待验证疑点","ecrs":"E|C|R|S","suggestion":"拟定建议或待确认说明","five_w":{"assessment_status":"supported|needs_confirmation","evidence":"逐条按#seq「原文连续片段」引用关联要素；描述缺失时说明缺失","what":"问题是什么","why":"为什么存在或待验证原因","where":"发生在哪里","when":"何时发生","who":"谁执行/影响谁","how":"如何发生（机制/条件）","how_much":"影响描述，不输出数字","action_economy":{"quantity":"具体方向或暂无明确方向","distance":"具体方向或暂无明确方向","ease":"具体方向或暂无明确方向","both_hands":"具体方向或暂无明确方向"},"improvement_dimensions":{"workplace":"现场物品布置拟案","body":"身体运用拟案","tools":"工具设备拟案"},"feasibility":"A|B|C|D|NA","feasibility_basis":"判级依据；无工艺证据时说明待核实条件","measure_status":"拟定，待现场验证|待现场确认，不拟定措施"}}]}
+【严格 JSON 输出格式】
+- 只输出一个完整 JSON 对象；禁止 Markdown 代码围栏、注释、前后说明文字。
+- 顶层只能有 findings 与 issues 两个数组键；每个成员的键必须与下面示例一致，不得增删或改名。
+- 所有键名和字符串值使用双引号；字符串中的双引号、反斜线和换行必须按 JSON 规则转义；禁止尾随逗号、单引号、NaN、undefined。
+- element_seqs 只放输入表中存在的整数序号；其余字段按示例对应的字符串、数组或对象类型输出。
+- 示例本身是语法有效的 JSON，仅展示结构；示例内容是占位说明，不得当作本次分析事实复制。
+{
+  "findings": [],
+  "issues": [{
+    "element_seqs": [1],
+    "waste_type": "待现场确认",
+    "problem": "该步骤的实际作业方法尚待现场核实",
+    "ecrs": "S",
+    "suggestion": "补充现场作业条件后再确认措施",
+    "five_w": {
+      "assessment_status": "needs_confirmation",
+      "evidence": "#1「描述缺失」",
+      "what": "该步骤的实际作业内容尚不明确",
+      "why": "现有记录不足以判断问题成因",
+      "where": "发生位置需结合工位现场确认",
+      "when": "发生时机需结合实际作业确认",
+      "who": "执行人员及影响对象需现场确认",
+      "how": "当前记录未说明具体作业机制",
+      "how_much": "当前无法可靠描述影响程度",
+      "action_economy": {
+        "quantity": "暂无明确方向",
+        "distance": "暂无明确方向",
+        "ease": "暂无明确方向",
+        "both_hands": "暂无明确方向"
+      },
+      "improvement_dimensions": {
+        "workplace": "待确认现场物品布置",
+        "body": "待确认身体运用方式",
+        "tools": "待确认工具设备条件"
+      },
+      "feasibility": "NA",
+      "feasibility_basis": "缺少工艺证据，暂不判级",
+      "measure_status": "待现场确认，不拟定措施"
+    }
+  }]
+}
 - element_seqs 只能引用输入要素表中存在的 seq；findings 与 issues 数量遵循本次结构化校验策略
 - issues 必须共同覆盖全部正常要素；每个正常 seq 至少出现一次，不允许出现异常点 seq
 - findings.evidence 与 supported issue 的 five_w.evidence 必须对每个引用 seq 各包含至少一段连续原文锚点；缺少描述时不能判 supported
@@ -67,6 +106,107 @@ VA（增值）动作允许的 ECRS 以本次请求中的结构化校验策略为
 - five_w 必填且所有字段完整；只写定性，禁止具体秒数/百分比/金额
 
 【绝对禁止】输出任何秒数/百分比/严重度/优先级/预计节省数字——浪费时长、占比、严重度、优先级、预计节省全部由服务端计算，输出即作废。除 JSON 外不要输出任何其他文字。`;
+
+const schemaObject = (properties: Record<string, unknown>) => ({
+  type: 'object',
+  properties,
+  required: Object.keys(properties),
+  additionalProperties: false,
+});
+const schemaString = { type: 'string' };
+const schemaElementSeqs = { type: 'array', items: { type: 'integer' } };
+const schemaFiveW = schemaObject({
+  assessment_status: { type: 'string', enum: ['supported', 'needs_confirmation'] },
+  evidence: schemaString,
+  what: schemaString,
+  why: schemaString,
+  where: schemaString,
+  when: schemaString,
+  who: schemaString,
+  how: schemaString,
+  how_much: schemaString,
+  action_economy: schemaObject({
+    quantity: schemaString,
+    distance: schemaString,
+    ease: schemaString,
+    both_hands: schemaString,
+  }),
+  improvement_dimensions: schemaObject({
+    workplace: schemaString,
+    body: schemaString,
+    tools: schemaString,
+  }),
+  feasibility: { type: 'string', enum: ['A', 'B', 'C', 'D', 'NA'] },
+  feasibility_basis: schemaString,
+  measure_status: schemaString,
+});
+const WASTE_JSON_SCHEMA = schemaObject({
+  findings: {
+    type: 'array',
+    items: schemaObject({
+      element_seqs: schemaElementSeqs,
+      waste_type: schemaString,
+      evidence: schemaString,
+    }),
+  },
+  issues: {
+    type: 'array',
+    items: schemaObject({
+      element_seqs: schemaElementSeqs,
+      waste_type: schemaString,
+      problem: schemaString,
+      ecrs: { type: 'string', enum: ['E', 'C', 'R', 'S'] },
+      suggestion: schemaString,
+      five_w: schemaFiveW,
+    }),
+  },
+});
+
+export const WASTE_RESPONSE_FORMAT = {
+  type: 'json_schema' as const,
+  json_schema: {
+    name: 'ai_waste_analysis',
+    strict: true as const,
+    schema: WASTE_JSON_SCHEMA,
+  },
+};
+
+export type WasteLlmPayload = { findings: unknown[]; issues: unknown[] };
+
+function matchesSchema(value: unknown, schema: Record<string, any>): boolean {
+  if (schema.type === 'object') {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+    const object = value as Record<string, unknown>;
+    const properties = schema.properties as Record<string, Record<string, any>>;
+    if (!Array.isArray(schema.required)
+      || !schema.required.every((key: string) => Object.prototype.hasOwnProperty.call(object, key))) return false;
+    if (schema.additionalProperties === false
+      && Object.keys(object).some((key) => !Object.prototype.hasOwnProperty.call(properties, key))) return false;
+    return Object.entries(properties).every(([key, childSchema]) => matchesSchema(object[key], childSchema));
+  }
+  if (schema.type === 'array') {
+    return Array.isArray(value) && value.every((item) => matchesSchema(item, schema.items));
+  }
+  if (schema.type === 'integer') return Number.isSafeInteger(value);
+  if (schema.type === 'string') {
+    return typeof value === 'string' && (!Array.isArray(schema.enum) || schema.enum.includes(value));
+  }
+  return false;
+}
+
+function parseWastePayload(candidate: string): WasteLlmPayload | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch {
+    return null;
+  }
+  return matchesSchema(parsed, WASTE_JSON_SCHEMA) ? parsed as WasteLlmPayload : null;
+}
+
+export function parseStrictWasteJson(text: string): WasteLlmPayload | null {
+  return parseWastePayload(String(text ?? '').trim());
+}
 
 /** 紧凑要素负载 */
 export interface WasteCompactElement {
@@ -169,19 +309,13 @@ export function buildWasteUserPrompt(payload: WasteUserPayload): string {
   return lines.join('\n');
 }
 
-/** 从 LLM 文本提取 JSON 对象（容忍 markdown 围栏/前后缀文本） */
-export function extractJsonObject(text: string): { findings?: any[]; issues?: any[] } | null {
+/** 兼容模式：从 Markdown 围栏或前后缀文本中提取符合契约的 JSON 对象。 */
+export function extractJsonObject(text: string): WasteLlmPayload | null {
   const t = String(text ?? '').replace(/```json/gi, '```').trim();
   const fenced = /```([\s\S]*?)```/.exec(t);
   const candidate = fenced ? fenced[1] : t;
   const start = candidate.indexOf('{');
   const end = candidate.lastIndexOf('}');
   if (start < 0 || end <= start) return null;
-  try {
-    const parsed = JSON.parse(candidate.slice(start, end + 1));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-    return null;
-  } catch {
-    return null;
-  }
+  return parseWastePayload(candidate.slice(start, end + 1));
 }

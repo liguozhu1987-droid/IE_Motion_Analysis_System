@@ -103,6 +103,19 @@ function optionalPositiveInt(raw: string | undefined): number | null {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
 }
 
+function databasePassword(env: NodeJS.ProcessEnv): string {
+  const encoded = env.DB_PASS_BASE64?.trim();
+  if (!encoded) return env.DB_PASS ?? '';
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
+    throw new Error('环境变量 DB_PASS_BASE64 不是有效的 Base64');
+  }
+  const bytes = Buffer.from(encoded, 'base64');
+  if (bytes.toString('base64') !== encoded) {
+    throw new Error('环境变量 DB_PASS_BASE64 不是规范的 Base64');
+  }
+  return bytes.toString('utf8');
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const dbType = (env.DB_TYPE ?? 'sqlite') as 'mssql' | 'sqlite';
   const cfg: AppConfig = {
@@ -114,7 +127,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     dbPort: Number(env.DB_PORT ?? 1433),
     dbName: env.DB_NAME ?? 'IEPlatform',
     dbUser: env.DB_USER ?? 'ie_app',
-    dbPass: env.DB_PASS ?? '',
+    dbPass: databasePassword(env),
     dbEncrypt: (env.DB_ENCRYPT ?? 'true') === 'true',
     // 50 人同时在线口径（原 20）：稳态并发查询约 10~15，30 留一倍余量；
     // SQL Server 默认 max worker/连接上限 100，30 远不会撞顶，也不会把连接数吃满

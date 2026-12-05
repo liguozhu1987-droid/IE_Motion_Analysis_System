@@ -75,7 +75,7 @@ export class BatchExportService {
         throw new BadRequestException(`任务 ${task.task_no} 不属于产线 ${q.line_id}`);
       }
       const links = await this.ds.getRepository(TaskStation).find({
-        where: { tenant_id: user.tenantId, task_id: task.task_id },
+        where: { tenant_id: user.tenantId, task_id: task.task_id, membership_status: 'active' } as any,
         order: { seq_no: 'ASC' },
       } as any);
       if (!links.length) throw new BadRequestException(`任务 ${task.task_no} 未关联任何工位`);
@@ -94,10 +94,12 @@ export class BatchExportService {
     if (candidates.length === 0) {
       throw new BadRequestException(`产线 ${q.line_id} 不存在或没有工位`);
     }
-    const visibleAll = await this.stations.filterVisible(
-      candidates, user.userId, user.roles, user.dataScope, user.tenantId,
-    ) as any[];
-    // 任务模式再与任务关联工位取交集：不可见 / 不属于该任务的工位都不进文件
+    const visibleAll = task
+      ? candidates
+      : await this.stations.filterVisible(
+        candidates, user.userId, user.roles, user.dataScope, user.tenantId,
+      ) as any[];
+    // 任务模式由任务可读性与活动工位成员关系授权，不依赖工位全局 ACL
     const visible = task
       ? visibleAll.filter((s) => linkByStation.has(String(s.station_id)))
       : visibleAll;

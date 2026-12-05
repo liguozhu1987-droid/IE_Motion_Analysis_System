@@ -1,5 +1,5 @@
 import { Body, Controller, Get, HttpCode, Param, Patch, Post, Put, Query, Req } from '@nestjs/common';
-import { ArrayMinSize, IsArray, IsEmail, IsIn, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { ArrayMinSize, IsArray, IsEmail, IsIn, IsOptional, IsString, Matches, MaxLength, MinLength, ValidateIf } from 'class-validator';
 import { UsersService } from './users.service';
 import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { SkipAudit } from '../../audit/skip-audit.decorator';
@@ -14,6 +14,7 @@ class UserQueryDto {
   /** v3.58：按角色筛选（"谁有这个角色"）+ 按资质状态筛选（资质台账） */
   @IsOptional() @IsString() @MaxLength(32) role?: string;
   @IsOptional() @IsIn(['none', 'valid', 'expiring', 'expired']) certStatus?: string;
+  @IsOptional() @IsIn(['missing', 'present']) emailStatus?: string;
 }
 
 class CreateUserDto {
@@ -33,7 +34,7 @@ class CreateUserDto {
 
 class UpdateUserDto {
   @IsString() @IsOptional() @MaxLength(32) displayName?: string;
-  @IsEmail() @IsOptional() @MaxLength(128) email?: string;
+  @ValidateIf((_object, value) => value !== '') @IsEmail() @IsOptional() @MaxLength(128) email?: string;
   @IsOptional() @IsIn(['active', 'disabled']) status?: string;
   /**
    * v3.58：停用「当前登录管理员本人」的显式确认位。

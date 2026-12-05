@@ -33,7 +33,7 @@ export class SuggestionsController {
     @Query('task_id') taskId?: string,
     @Query('source') source?: string,
   ) {
-    await this.stations.assertWritable(id, user.userId, user.roles);
+    await this.stations.assertWritableInTask(id, user, taskId);
     return this.suggestions.generateCandidates(id, taskId, parseSource(source));
   }
 
@@ -41,7 +41,7 @@ export class SuggestionsController {
   @Post('adopt')
   @RequirePermission('suggestion:adopt')
   async adopt(@Param('id') id: string, @Body() body: AdoptCandidatesDto, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
-    await this.stations.assertWritable(id, user.userId, user.roles);
+    await this.stations.assertWritableInTask(id, user, taskId);
     return this.suggestions.adoptCandidates(id, body, taskId);
   }
 }
@@ -79,8 +79,10 @@ export class ImprovementsController {
     if (projectType) query.project_type = projectType;
     if (process) query.process = process;
     if (productType) query.product_type = productType;
-    const visibleIds = await this.stations.visibleStationIds(user.userId, user.roles, user.tenantId, user.dataScope);
-    return this.suggestions.listImprovements(query, visibleIds);
+    const visibleIds = taskId
+      ? null
+      : await this.stations.visibleStationIds(user.userId, user.roles, user.tenantId, user.dataScope);
+    return this.suggestions.listImprovements(query, visibleIds, user);
   }
 
   /**
@@ -92,24 +94,24 @@ export class ImprovementsController {
   @Patch(':impId/status')
   @RequirePermission('suggestion:status')
   async updateStatus(@Param('impId') impId: string, @Body() body: UpdateStatusDto, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
-    await this.suggestions.assertImprovementWritable(impId, user.userId, user.roles);
-    return this.suggestions.updateStatus(impId, body.status, taskId);
+    const scopedTaskId = await this.suggestions.assertImprovementWritable(impId, user, taskId);
+    return this.suggestions.updateStatus(impId, body.status, scopedTaskId);
   }
 
   /** 建议书一页数据（v3.55：按可见范围校验——含问题描述与收益估算） */
   @Get(':impId/report')
   @RequirePermission('suggestion:generate')
-  async report(@Param('impId') impId: string, @CurrentUser() user: AuthUser) {
-    await this.suggestions.assertImprovementReadable(impId, user.userId, user.roles, user.dataScope);
-    return this.suggestions.buildReport(impId, user.username);
+  async report(@Param('impId') impId: string, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
+    const scopedTaskId = await this.suggestions.assertImprovementReadable(impId, user, taskId);
+    return this.suggestions.buildReport(impId, user.username, scopedTaskId);
   }
 
   /** 编辑改善任务（v3.66 P2）：责任人/截止日期/实际措施/状态（待实施→进行中→已完成→已验证） */
   @Patch(':impId')
   @RequirePermission('suggestion:status')
   async updateImprovement(@Param('impId') impId: string, @Body() body: UpdateImprovementDto, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
-    await this.suggestions.assertImprovementWritable(impId, user.userId, user.roles);
-    return this.suggestions.updateImprovement(impId, body, taskId);
+    const scopedTaskId = await this.suggestions.assertImprovementWritable(impId, user, taskId);
+    return this.suggestions.updateImprovement(impId, body, scopedTaskId);
   }
 
   /** v3.66 P2：超期任务数（供前端 badge 显示） */

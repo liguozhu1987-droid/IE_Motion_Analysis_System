@@ -4,6 +4,7 @@ import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { CurrentUser } from '../../rbac/current-user.decorator';
 import { AuthUser } from '../../auth/auth-user.interface';
 import { StationsService } from '../stations/stations.service';
+import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 
 /**
  * 综合看板（v3.3 集团驾驶舱；v3.42 改名并全角色开放，决策 #1）。
@@ -23,6 +24,7 @@ export class DashboardController {
   constructor(
     private readonly dashboard: DashboardService,
     private readonly stations: StationsService,
+    private readonly taskScope: TaskScopeService,
   ) {}
 
   /** v3.42：跨租户权限 = 与工位 ACL 的全权角色集一致 */
@@ -42,13 +44,16 @@ export class DashboardController {
     @Query('task_id') task_id: string | undefined,
     @CurrentUser() user: AuthUser | null,
   ) {
+    if (user && task_id) {
+      await this.taskScope.readableTask(user, task_id);
+    }
     const visibleIds = user
-      ? await this.stations.visibleStationIds(user.userId, user.roles, user.tenantId, user.dataScope)
+      ? task_id ? null : await this.stations.visibleStationIds(user.userId, user.roles, user.tenantId, user.dataScope)
       : null;
     return this.dashboard.summary(
       { region, company, process, product_type, project },
       user?.tenantId ?? 'DEFAULT',
-      this.crossTenant(user),
+      task_id ? false : this.crossTenant(user),
       visibleIds,
       task_id,
     );

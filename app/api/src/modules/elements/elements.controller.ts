@@ -28,7 +28,7 @@ export class ElementsController {
     @Query('version') version?: string,
     @Query('task_id') taskId?: string,
   ) {
-    await this.elements.assertReadable(id, user.userId, user.roles, user.dataScope);
+    await this.elements.assertReadable(id, user, taskId);
     return this.elements.list(id, version ? Number(version) : undefined, taskId);
   }
 
@@ -39,7 +39,7 @@ export class ElementsController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.elements.assertReadable(id, user.userId, user.roles, user.dataScope);
+    await this.elements.assertReadable(id, user, taskId);
     return this.elements.listTemplates(id, user, taskId);
   }
 
@@ -47,7 +47,7 @@ export class ElementsController {
   @RequirePermission('element:write')
   async validate(@Param('id') id: string, @Body() body: SubmitElementsDto, @CurrentUser() user: AuthUser) {
     // v3.55：纯校验（不落库）但会暴露工位存在性并返回该工位的校验规则 → 按读权限收口
-    await this.elements.assertReadable(id, user.userId, user.roles, user.dataScope);
+    await this.elements.assertReadable(id, user, body.task_id);
     return this.elements.validate(id, body, user);
   }
 
@@ -55,14 +55,14 @@ export class ElementsController {
   @RequirePermission('element:write')
   async submit(@Param('id') id: string, @Body() body: SubmitElementsDto, @CurrentUser() user: AuthUser) {
     // v3.47 P0-B6：RBAC 之上补资源级校验（这个工位归不归你管）
-    await this.elements.assertWritable(id, user.userId, user.roles);
+    await this.elements.assertWritable(id, user, body.task_id);
     return this.elements.submit(id, body, user.username, body.task_id, user);
   }
 
   @Post('import')
   @RequirePermission('element:write')
   async importCsv(@Param('id') id: string, @Body() body: ImportCsvDto, @CurrentUser() user: AuthUser) {
-    await this.elements.assertWritable(id, user.userId, user.roles);
+    await this.elements.assertWritable(id, user, body.task_id);
     return this.elements.importCsv(id, body.csv, user.username, body.task_id);
   }
 
@@ -72,7 +72,7 @@ export class ElementsController {
   @Header('Content-Disposition', 'attachment; filename="elements.csv"')
   async exportCsv(@Param('id') id: string, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
     // v3.55：导出与列表同敏感度，须过可见范围
-    await this.elements.assertReadable(id, user.userId, user.roles, user.dataScope);
+    await this.elements.assertReadable(id, user, taskId);
     return this.elements.exportCsv(id, taskId);
   }
 
@@ -85,7 +85,7 @@ export class ElementsController {
   @Patch(':elementId/va-class')
   @RequirePermission('element:va-override')
   async updateVAClass(@Param('elementId') elementId: string, @Body() body: UpdateVaClassDto, @CurrentUser() user: AuthUser) {
-    await this.elements.assertElementWritable(elementId, user.userId, user.roles, body.task_id);
+    await this.elements.assertElementWritable(elementId, user, body.task_id);
     return this.elements.updateVAClass(elementId, body, user.username, body.task_id);
   }
 
@@ -93,7 +93,7 @@ export class ElementsController {
   @Post(':elementId/va-confirm')
   @RequirePermission('element:va-override')
   async confirmVAClass(@Param('elementId') elementId: string, @Body() body: ConfirmVaClassDto, @CurrentUser() user: AuthUser) {
-    await this.elements.assertElementWritable(elementId, user.userId, user.roles, body.task_id);
+    await this.elements.assertElementWritable(elementId, user, body.task_id);
     return this.elements.confirmVAClass(elementId, body, user.username, body.task_id);
   }
 }

@@ -14,6 +14,17 @@ const isActive = (t: DecompositionTask) => String(t.status) === 'active' && t.ro
 const isLegacy = (t: DecompositionTask) => t.round_type === 'legacy';
 
 /**
+ * 聚合读默认任务：同一工位/产线允许归属多个生效任务（任务+工位才是数据主键），
+ * 未显式指定 task_id 时按创建时间取最新一个，避免把整张看板打成 409。
+ * 单工位读写仍要求显式指定，不在此处放宽。
+ */
+const latestTask = (tasks: DecompositionTask[]): DecompositionTask =>
+  [...tasks].sort((a, b) => {
+    const diff = new Date(b.created_at as any).getTime() - new Date(a.created_at as any).getTime();
+    return diff !== 0 ? diff : String(b.task_id).localeCompare(String(a.task_id));
+  })[0];
+
+/**
  * Phase 3 / Wave 1 · 任务上下文解析服务（D1）。
  *
  * 之所以做成只依赖 DataSource 的 @Global 服务：StationsService 也要用它给新建工位
@@ -53,6 +64,7 @@ export class TaskScopeService {
         tenant_id: currentTenantId() ?? 'DEFAULT',
         task_id: taskId,
         station_id: stationId,
+        membership_status: 'active',
       },
     } as any);
     if (!member) throw new NotFoundException(`工位 ${stationId} 不属于任务 ${taskId}`);
@@ -75,23 +87,23 @@ export class TaskScopeService {
    * an active task and an active task-station membership. Unscoped legacy writes remain
    * available only for stations that have never been assigned to a task.
    */
-  async assertWritable(stationId: string, explicit?: string | null): Promise<TaskScope> {
-    const tenantId = currentTenantId() ?? 'DEFAULT';
-    const user = currentTaskUser();
+  async assertWritable(stationId: string, explicit?: string | null, actor?: AuthUser): Promise<TaskScope> {
+    const user = actor ?? currentTaskUser();
     if (!user) throw new ForbiddenException('无法校验当前用户的任务写入权限');
+    const tenantId = user.tenantId ?? currentTenantId() ?? 'DEFAULT';
     const requestScope = currentTaskScope();
     const taskId = explicit || (requestScope?.source === 'explicit' ? requestScope.task_id : null);
     if (!taskId) {
       throw new ConflictException('写入必须指定改善任务 task_id；历史兼容视图为只读');
     }
-    const scope = await this.resolveCurrent(stationId, taskId);
+    const scope = await this.resolve(user, stationId, taskId);
     if (scope.task_id) {
       const task = await assertTaskOperable(this.ds, scope.task_id, user);
       if (String(task.tenant_id) !== String(tenantId) || task.status !== 'active' || task.round_type === 'legacy') {
         throw new ConflictException(`任务「${scope.task_no ?? scope.task_id}」不是进行中状态，不能写入`);
       }
       const member = await this.ds.getRepository(TaskStation).findOne({
-        where: { tenant_id: tenantId, task_id: task.task_id, station_id: stationId },
+        where: { tenant_id: tenantId, task_id: task.task_id, station_id: stationId, membership_status: 'active' },
       } as any);
       if (!member || member.membership_status === 'withdrawn') {
         throw new ConflictException(`工位 ${stationId} 不是任务 ${task.task_no} 的活动成员，不能写入`);
@@ -136,19 +148,21 @@ export class TaskScopeService {
       const readable = await readableTasks(this.ds, tasks, user);
       const candidates = readable.filter((task) => !isLegacy(task));
       if (candidates.length) {
-        throw new ConflictException({
-          message: `产线 ${lineId} 有改善任务，请显式指定 task_id；历史兼容视图为只读`,
-          candidates: candidates.map((t) => ({ task_id: t.task_id, task_no: t.task_no, name: t.name, status: t.status })),
-        });
-      }
-      if (tasks.some((task) => !isLegacy(task))) {
+        // 多生效任务并存是合法数据形态：聚合读默认取最新任务，显式 task_id 仍优先
+        scope = scopeOf(latestTask(candidates), 'inherited');
+      } else if (tasks.some((task) => !isLegacy(task))) {
         throw new ConflictException('该产线存在改善任务，但当前用户无权访问；请联系任务负责人');
+      } else {
+        const legacy = readable.find(isLegacy);
+        scope = legacy ? scopeOf(legacy, 'legacy-fallback') : NO_SCOPE;
       }
-      const legacy = readable.find(isLegacy);
-      scope = legacy ? scopeOf(legacy, 'legacy-fallback') : NO_SCOPE;
     }
     markTaskScope(scope);
     return scope;
+  }
+
+  async readableTask(user: AuthUser, taskId: string): Promise<DecompositionTask> {
+    return findReadableTask(this.ds, taskId, user);
   }
 
   /**
@@ -188,7 +202,7 @@ export class TaskScopeService {
    */
   async linkNewStation(
     user: AuthUser,
-    station: { station_id: string; line_id: string; name: string; version: number; ct?: number | null; tt?: number | null },
+    station: { station_id: string; station_code: string; line_id: string; name: string; version: number; ct?: number | null; tt?: number | null },
     explicit?: string | null,
   ): Promise<{ task_id: string | null; linked: boolean; source: TaskScopeSource }> {
     if (!explicit) return { task_id: null, linked: false, source: 'none' };
@@ -208,7 +222,7 @@ export class TaskScopeService {
         task_id: scope.task_id,
         station_id: station.station_id,
         tenant_id: user.tenantId,
-        station_code_snapshot: station.station_id,
+        station_code_snapshot: station.station_code,
         station_name_snapshot: station.name,
         bol_version: Number(station.version) || 1,
         ct_snapshot: station.ct ?? null,
@@ -230,6 +244,15 @@ export class TaskScopeService {
       if (String(station.line_id) !== String(t.line_id)) {
         throw new BadRequestException(`任务 ${t.task_no} 不属于产线 ${station.line_id}`);
       }
+      const membership = await this.ds.getRepository(TaskStation).findOne({
+        where: {
+          tenant_id: user.tenantId,
+          task_id: t.task_id,
+          station_id: stationId,
+          membership_status: 'active',
+        } as any,
+      });
+      if (!membership) throw new NotFoundException(`工位 ${stationId} 不属于任务 ${t.task_no}`);
       return scopeOf(t, 'explicit');
     }
     const station = await this.ds.getRepository(Station).findOne({
@@ -270,10 +293,8 @@ export class TaskScopeService {
       const active = readable.filter(isActive);
       if (active.length === 1) return scopeOf(active[0], 'inherited');
       if (active.length > 1) {
-        throw new ConflictException({
-          message: `工位 ${stationId} 归属多个生效分解任务，聚合读取无法自动选择`,
-          candidates: active.map((t) => ({ task_id: t.task_id, task_no: t.task_no, name: t.name })),
-        });
+        // 多任务共享工位是合法数据形态：聚合读默认取最新任务，显式 task_id 由调用方传入
+        return scopeOf(latestTask(active), 'inherited');
       }
       if (activeAll.length > 0) return BLOCKED_SCOPE;
       const all = await this.tasksOfLine(user.tenantId, station.line_id);

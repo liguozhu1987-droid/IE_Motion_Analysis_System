@@ -95,7 +95,7 @@ export default function MasterDataPage() {
     const k = qStation.trim().toLowerCase();
     return stations
       .filter((s) => !selectedLineCode || s.line_id === selectedLineCode)
-      .filter((s) => !k || [s.station_id, s.name, s.line_id].join(' ').toLowerCase().includes(k));
+      .filter((s) => !k || [s.station_code, s.name, s.line_id].join(' ').toLowerCase().includes(k));
   }, [stations, qStation, selectedLineCode]);
 
   const startEdit = (s: Station) => {
@@ -111,7 +111,7 @@ export default function MasterDataPage() {
     try {
       await api.updateStation(s.station_id, { name: editName.trim() || s.name, tt: tt ?? undefined });
       setEditing(null);
-      setMsg(`已更新工位 ${s.station_id}`);
+      setMsg(`已更新工位 ${s.station_code ?? s.station_id}`);
       void reload();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : (err as Error).message);
@@ -122,7 +122,7 @@ export default function MasterDataPage() {
     if (!deleting) return;
     try {
       await api.deleteStation(deleting.station_id);
-      setMsg(`已删除工位 ${deleting.station_id}（含全部版本要素与改善记录）`);
+      setMsg(`已删除工位 ${deleting.station_code ?? deleting.station_id}（含全部版本要素与改善记录）`);
       setDeleting(null); setDeleteConfirm('');
       window.dispatchEvent(new CustomEvent('stations:changed'));
       void reload();
@@ -263,7 +263,7 @@ export default function MasterDataPage() {
             <tbody>
               {filteredStations.map((s) => (
                 <tr key={s.station_id}>
-                  <td><code>{s.station_id}</code></td>
+                  <td><code>{s.station_code ?? s.station_id}</code></td>
                   {editing === s.station_id ? (
                     <>
                       <td><input value={editName} onChange={(e) => setEditName(e.target.value)} style={{ width: 150 }} /></td>
@@ -308,7 +308,7 @@ export default function MasterDataPage() {
         <div className="modal-mask" onClick={() => setDeleting(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 460 }}>
             <div className="wz-head">
-              <div><h3>删除工位 {deleting.station_id}</h3></div>
+              <div><h3>删除工位 {deleting.station_code ?? deleting.station_id}</h3></div>
               <button className="wz-x" onClick={() => setDeleting(null)} aria-label="关闭">×</button>
             </div>
             <div style={{ padding: '4px 20px 16px' }}>
@@ -319,11 +319,11 @@ export default function MasterDataPage() {
                 <li>全部分解版本及动作要素（含视频标注）</li>
                 <li>全部改善记录（{deleting.name}）</li>
               </ul>
-              <p className="muted" style={{ fontSize: 13 }}>请输入工位编码 <code>{deleting.station_id}</code> 以确认：</p>
-              <input value={deleteConfirm} onChange={(e) => setDeleteConfirm(e.target.value)} style={{ width: '100%' }} placeholder={deleting.station_id} />
+              <p className="muted" style={{ fontSize: 13 }}>请输入工位编码 <code>{deleting.station_code ?? deleting.station_id}</code> 以确认：</p>
+              <input value={deleteConfirm} onChange={(e) => setDeleteConfirm(e.target.value)} style={{ width: '100%' }} placeholder={deleting.station_code ?? deleting.station_id} />
               <div className="row" style={{ justifyContent: 'flex-end', marginTop: 12, gap: 8 }}>
                 <button className="btn" onClick={() => setDeleting(null)}>取消</button>
-                <button className="btn danger" disabled={deleteConfirm !== deleting.station_id} onClick={() => void doDelete()}>确认删除</button>
+                <button className="btn danger" disabled={deleteConfirm !== (deleting.station_code ?? deleting.station_id)} onClick={() => void doDelete()}>确认删除</button>
               </div>
             </div>
           </div>

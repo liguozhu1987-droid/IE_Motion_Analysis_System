@@ -118,7 +118,7 @@ export default function ShareDialog({ open, station, lines, onClose, onChanged }
           <div>
             <h3 style={{ margin: 0 }}>共享与协作</h3>
             <p className="muted" style={{ margin: '2px 0 0' }}>
-              {station ? `工位：${station.name}（${station.station_id}）` : '产线级批量授权'}
+              {station ? `工位：${station.name}（${station.station_code ?? station.station_id}）` : '产线级批量授权'}
             </p>
           </div>
           <button className="btn ghost sm" onClick={onClose} aria-label="关闭">×</button>

@@ -10,7 +10,10 @@ const {
 } = require('../dist/src/core/rules/ai-waste-validation-policy.js');
 const {
   WASTE_SYSTEM_PROMPT,
+  WASTE_RESPONSE_FORMAT,
   buildWasteUserPrompt,
+  extractJsonObject,
+  parseStrictWasteJson,
 } = require('../dist/src/modules/ai-waste/prompt.js');
 const {
   selectWasteAnalysisCycle,
@@ -95,7 +98,7 @@ const reviewPolicy = {
   ),
 };
 
-assert.equal(WASTE_PROMPT_VERSION, 'WV8');
+assert.equal(WASTE_PROMPT_VERSION, 'WV9');
 assert.equal(FAIL_CLOSED_WASTE_VALIDATION_POLICY.thresholds.issuesTotalMax, 24);
 assert.equal(FAIL_CLOSED_WASTE_VALIDATION_POLICY.thresholds.issueElementsPerProblemRecommendedMax, 3);
 assert(FAIL_CLOSED_WASTE_VALIDATION_POLICY.issueGranularity.splitDimensions.includes('方向/角度'));
@@ -113,6 +116,28 @@ assert.match(WASTE_SYSTEM_PROMPT, /assessment_status/);
 assert.match(WASTE_SYSTEM_PROMPT, /findings 与 issues 数量遵循本次结构化校验策略/);
 assert.match(WASTE_SYSTEM_PROMPT, /历史人工反馈/);
 assert.match(WASTE_SYSTEM_PROMPT, /不得只因浪费类型、动作名称或动词相同就合并/);
+assert.match(WASTE_SYSTEM_PROMPT, /只输出一个完整 JSON 对象/);
+assert.match(WASTE_SYSTEM_PROMPT, /禁止 Markdown 代码围栏/);
+const jsonExampleStart = WASTE_SYSTEM_PROMPT.indexOf('{\n  "findings": []');
+const jsonExampleEnd = WASTE_SYSTEM_PROMPT.indexOf('\n- element_seqs', jsonExampleStart);
+assert(jsonExampleStart >= 0 && jsonExampleEnd > jsonExampleStart);
+const jsonExample = JSON.parse(WASTE_SYSTEM_PROMPT.slice(jsonExampleStart, jsonExampleEnd));
+assert.deepEqual(Object.keys(jsonExample), ['findings', 'issues']);
+assert.equal(jsonExample.issues[0].five_w.assessment_status, 'needs_confirmation');
+assert.equal(WASTE_RESPONSE_FORMAT.type, 'json_schema');
+assert.equal(WASTE_RESPONSE_FORMAT.json_schema.strict, true);
+assert.equal(WASTE_RESPONSE_FORMAT.json_schema.schema.additionalProperties, false);
+assert.deepEqual(Object.keys(parseStrictWasteJson(JSON.stringify(jsonExample))), ['findings', 'issues']);
+assert.equal(parseStrictWasteJson(`\`\`\`json\n${JSON.stringify(jsonExample)}\n\`\`\``), null);
+assert.deepEqual(
+  Object.keys(extractJsonObject(`结果如下：\n\`\`\`json\n${JSON.stringify(jsonExample)}\n\`\`\``)),
+  ['findings', 'issues'],
+);
+assert.equal(extractJsonObject(JSON.stringify({ ...jsonExample, unexpected: true })), null);
+const prototypeKeyPayload = JSON.parse(JSON.stringify(jsonExample));
+Object.defineProperty(prototypeKeyPayload, '__proto__', { value: true, enumerable: true });
+assert.equal(parseStrictWasteJson(JSON.stringify(prototypeKeyPayload)), null);
+assert.equal(parseStrictWasteJson(JSON.stringify({ ...jsonExample, issues: [{}] })), null);
 assert.match(WASTE_SYSTEM_PROMPT, /转身 180° 与转身 90° 应分别识别/);
 assert.match(WASTE_SYSTEM_PROMPT, /只分析该循环/);
 
@@ -250,7 +275,7 @@ assert.match(missingElement.batchBlocked, /全要素分析覆盖不完整/);
 const missingDimension = issue([1, 2, 3], '动作浪费', 'S');
 delete missingDimension.five_w.improvement_dimensions.tools;
 const incomplete = checkWastePayload([], [missingDimension], ctx);
-assert.match(incomplete.batchBlocked, /WV8 缺少完整分析字段/);
+assert.match(incomplete.batchBlocked, /WV9 缺少完整分析字段/);
 
 const unanchored = issue([1], '持住', 'E', 'D');
 unanchored.five_w.evidence = '仅凭感觉认为动作可能存在浪费';
@@ -282,7 +307,7 @@ const vaElimination = checkWastePayload([], [
   issue([2], '搬运', 'E', 'D'),
   issue([3], '动作浪费', 'S'),
 ], ctx);
-assert.match(vaElimination.batchBlocked, /WV8/);
+assert.match(vaElimination.batchBlocked, /WV9/);
 assert.match(vaElimination.batchBlocked, /全要素分析覆盖不完整/);
 assert(vaElimination.trace.some((entry) => entry.rule === 'W2.1' && entry.hit));
 
@@ -400,7 +425,7 @@ assert.equal(ref(1, 'E', 'D'), 4);
 assert.equal(ref(3, 'S', 'A'), 0);
 assert.equal(ref(3, 'S', 'D'), 2);
 
-console.log('AI waste analysis WV8: PASS');
+console.log('AI waste analysis WV9: PASS');
 
 void (async () => {
   const { AiWasteService } = require('../dist/src/modules/ai-waste/ai-waste.service.js');
@@ -502,6 +527,7 @@ void (async () => {
 
   let capturedTimeout;
   let capturedMaxTokens;
+  let capturedResponseFormat;
   const timeoutService = Object.create(AiWasteService.prototype);
   timeoutService.cfg = { aiWasteTimeoutMs: 180000 };
   timeoutService.wasteWhitelist = () => ['持住'];
@@ -511,6 +537,7 @@ void (async () => {
     chat: async (_messages, options) => {
       capturedTimeout = options.timeoutMs;
       capturedMaxTokens = options.maxTokens;
+      capturedResponseFormat = options.responseFormat;
       throw new Error('test intercept');
     },
   };
@@ -526,6 +553,42 @@ void (async () => {
   ), /test intercept/);
   assert.equal(capturedTimeout, 180000);
   assert.equal(capturedMaxTokens, 12000);
+  assert.equal(capturedResponseFormat.type, 'json_schema');
+  assert.equal(capturedResponseFormat.json_schema.strict, true);
+
+  let taskLookup;
+  let analyzedScope;
+  const availabilityService = Object.create(AiWasteService.prototype);
+  availabilityService.ds = {
+    getRepository: (entity) => {
+      assert.equal(entity.name, 'TaskStation');
+      return {
+        findOne: async (options) => {
+          taskLookup = options;
+          return { bol_version: 7, tt_snapshot: 35 };
+        },
+      };
+    },
+  };
+  availabilityService.analysis = {
+    analyzeStationAtVersion: async (...args) => {
+      analyzedScope = args;
+      return { elements: [
+        { source: 'manual', outlier_flag: 0 },
+        { source: 'manual', outlier_flag: 1 },
+        { source: 'ai_assisted', outlier_flag: 0 },
+      ] };
+    },
+  };
+  const sourceAvailability = await availabilityService.sourceAvailability({
+    station_id: 'S1', tenant_id: 'T1', version: 3, tt: 20,
+  }, 'TASK1');
+  assert.deepEqual(sourceAvailability, { manual: 1, ai_assisted: 1 });
+  assert.deepEqual(taskLookup.where, { tenant_id: 'T1', task_id: 'TASK1', station_id: 'S1' });
+  assert.equal(analyzedScope[0].version, 7);
+  assert.equal(analyzedScope[0].tt, 35);
+  assert.equal(analyzedScope[1], 7);
+  assert.equal(analyzedScope[2], 'TASK1');
 
   const retryService = Object.create(AiWasteService.prototype);
   retryService.cfg = { aiWasteTimeoutMs: 180000 };
@@ -565,6 +628,45 @@ void (async () => {
   assert(retryOptions[1].maxTokens > retryOptions[0].maxTokens);
   assert.deepEqual(recordedBatchTokenTotals, [4500, 4520]);
 
+  const formatRepairService = Object.create(AiWasteService.prototype);
+  formatRepairService.cfg = { aiWasteTimeoutMs: 180000 };
+  formatRepairService.wasteWhitelist = () => ['持住'];
+  formatRepairService.searchKb = async () => ({ lines: [] });
+  formatRepairService.recentWasteRejectHints = async () => [];
+  formatRepairService.batchRepo = {
+    update: async () => {},
+    transaction: async (run) => run({ save: async (_entity, row) => row }),
+  };
+  const formatRepairMessages = [];
+  let formatRepairCalls = 0;
+  formatRepairService.llm = {
+    chat: async (messages) => {
+      formatRepairMessages.push(messages);
+      formatRepairCalls += 1;
+      if (formatRepairCalls === 1) {
+        return { text: '{"findings": [], "issues": [', tokensUsed: 40, finishReason: 'stop' };
+      }
+      return {
+        text: JSON.stringify({ findings: [], issues: [issue([1], '持住', 'S')] }),
+        tokensUsed: 25,
+        finishReason: 'stop',
+      };
+    },
+  };
+  const formatRepaired = await formatRepairService.runLlmAndValidate(
+    { station_id: 'S1', tenant_id: 'T1', line_id: 'L1', tt: 0 },
+    'B2F', 'U1',
+    [{ seq: 1, type: '持住', va_effective: 'NVA', dur_s: 1, hand: 'R', desc: '手持住零件' }],
+    1, [], 'manual',
+    { baseUrl: 'http://127.0.0.1', apiKey: 'test-key', model: 'test-model' },
+    FAIL_CLOSED_WASTE_VALIDATION_POLICY,
+  );
+  assert.equal(formatRepaired.issues.length, 1);
+  assert.equal(formatRepaired.tokensUsed, 65);
+  assert.equal(formatRepairCalls, 2);
+  assert.match(formatRepairMessages[1][formatRepairMessages[1].length - 1].content, /上一轮原始回复/);
+  assert.match(formatRepairMessages[1][formatRepairMessages[1].length - 1].content, /JSON/);
+
   const repairService = Object.create(AiWasteService.prototype);
   repairService.cfg = { aiWasteTimeoutMs: 180000 };
   repairService.wasteWhitelist = () => ['持住'];
@@ -583,7 +685,7 @@ void (async () => {
     chat: async (_messages, options) => {
       repairOptions.push(options);
       const invalid = issue([1], '持住', 'S');
-      if (repairOptions.length === 1) invalid.ecrs = 'EC';
+      if (repairOptions.length === 1) invalid.element_seqs = [999];
       return {
         text: JSON.stringify({ findings: [], issues: [invalid] }),
         tokensUsed: 15,
@@ -705,6 +807,92 @@ void (async () => {
   }, 'reviewer');
   assert.equal(wasteFeedbackCalls.length, 1);
   console.log('AI waste feedback isolation: PASS');
+
+  const { LlmGatewayService } = require('../dist/src/ai/llm-gateway.service.js');
+  const gatewayUsage = { recordSafe: async () => undefined };
+  const gatewayConfig = {
+    aiEnabled: true,
+    aiTimeoutMs: 5000,
+    aiBaseUrl: 'http://127.0.0.1',
+    aiKey: 'test-key',
+    aiModel: 'test-model',
+  };
+  const originalFetch = global.fetch;
+  const requests = [];
+  const mockResponse = (status, data) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    json: async () => data,
+    text: async () => JSON.stringify(data),
+  });
+  try {
+    global.fetch = async (_url, init) => {
+      const request = JSON.parse(init.body);
+      requests.push(request);
+      if (requests.length === 1) {
+        return mockResponse(400, {
+          error: { message: 'response_format json_schema is not supported by this endpoint' },
+        });
+      }
+      return mockResponse(200, {
+        choices: [{ message: { content: JSON.stringify(jsonExample) }, finish_reason: 'stop' }],
+        usage: { total_tokens: 10 },
+      });
+    };
+    const gateway = new LlmGatewayService(gatewayConfig, gatewayUsage);
+    const gatewayOptions = {
+      endpoint: { baseUrl: 'http://127.0.0.1', apiKey: 'test-key', model: 'schema-fallback-test' },
+      responseFormat: WASTE_RESPONSE_FORMAT,
+      disableThinking: true,
+    };
+    const fallbackResult = await gateway.chat([{ role: 'user', content: 'test' }], gatewayOptions);
+    assert.ok(requests[0].response_format, 'first request attempts JSON Schema output');
+    assert.equal(requests[0].response_format.json_schema.strict, true);
+    assert.equal(requests[1].response_format, undefined, 'unsupported schema retries once without response_format');
+    assert.deepEqual(requests[1].thinking, { type: 'disabled' });
+    assert.equal(fallbackResult.responseFormatApplied, false);
+    await gateway.chat([{ role: 'user', content: 'test again' }], gatewayOptions);
+    assert.equal(requests[2].response_format, undefined, 'unsupported model capability is cached');
+
+    const supportedRequests = [];
+    global.fetch = async (_url, init) => {
+      supportedRequests.push(JSON.parse(init.body));
+      return mockResponse(200, {
+        choices: [{ message: { content: JSON.stringify(jsonExample) }, finish_reason: 'stop' }],
+        usage: { total_tokens: 10 },
+      });
+    };
+    const supportedGateway = new LlmGatewayService(gatewayConfig, gatewayUsage);
+    const supportedResult = await supportedGateway.chat(
+      [{ role: 'user', content: 'test supported schema' }],
+      {
+        ...gatewayOptions,
+        endpoint: { ...gatewayOptions.endpoint, model: 'schema-supported-test' },
+      },
+    );
+    assert.ok(supportedRequests[0].response_format, 'supported endpoint receives JSON Schema');
+    assert.equal(supportedResult.responseFormatApplied, true);
+
+    let unrelatedErrorRequests = 0;
+    global.fetch = async () => {
+      unrelatedErrorRequests += 1;
+      return mockResponse(400, { error: { message: 'model identifier was not found' } });
+    };
+    const unrelatedErrorGateway = new LlmGatewayService(gatewayConfig, gatewayUsage);
+    await assert.rejects(
+      unrelatedErrorGateway.chat([{ role: 'user', content: 'test unrelated error' }], {
+        ...gatewayOptions,
+        disableThinking: false,
+        endpoint: { ...gatewayOptions.endpoint, model: 'schema-generic-error-test' },
+      }),
+      /LLM HTTP 400/,
+    );
+    assert.equal(unrelatedErrorRequests, 1, 'unrelated HTTP 400 does not retry without response_format');
+  } finally {
+    global.fetch = originalFetch;
+  }
+  console.log('LLM JSON Schema fallback: PASS');
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

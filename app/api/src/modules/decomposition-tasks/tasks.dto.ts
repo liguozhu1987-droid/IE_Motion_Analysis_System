@@ -90,7 +90,7 @@ export class CreateTaskDto {
   @MaxLength(64)
   project_no_snapshot?: string;
 
-  /** 纳入任务的工位；省略 = 该产线全部可见工位（后端仍逐工位 assertReadable） */
+  /** 纳入任务的工位；省略 = 该产线全部工位，所选工位仅在该任务范围授权 */
   @IsOptional()
   @IsArray()
   @IsString({ each: true })

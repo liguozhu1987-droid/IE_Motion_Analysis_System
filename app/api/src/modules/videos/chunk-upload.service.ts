@@ -77,6 +77,11 @@ export class ChunkUploadService {
     }
     const ext = (path.extname(meta.originalname || '') || '.mp4').toLowerCase().slice(0, 8);
     const tmpDir = path.resolve(process.cwd(), 'storage', 'videos', 'tmp');
+    let mergedSize = 0;
+    for (let i = 0; i < p.chunkTotal; i++) {
+      mergedSize += fs.statSync(path.join(dir, `${i}.part`)).size;
+    }
+    this.videos.assertUploadDiskReserve(tmpDir, mergedSize);
     const merged = path.join(tmpDir, `up_${Date.now()}_${Math.random().toString(36).slice(2, 8)}${ext}`);
     // 顺序合并（P0 串行上传；temp+concat 天然支持后续并行/乱序/续传演进，契约参数不变）
     const out = fs.openSync(merged, 'w');

@@ -5,6 +5,7 @@ import { Tenant } from './tenant.entity';
 @Entity({ name: 't_station' })
 export class Station {
   @PrimaryColumn({ length: 32 }) station_id: string;
+  @Column({ length: 32 }) station_code: string;
   @Column({ length: 32 }) tenant_id: string;
   @ManyToOne(() => Tenant) @JoinColumn({ name: 'tenant_id' }) tenant: Tenant;
   @Column({ length: 32 }) line_id: string;

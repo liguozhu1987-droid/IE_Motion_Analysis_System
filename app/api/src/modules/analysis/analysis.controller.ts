@@ -27,7 +27,7 @@ export class StationAnalysisController {
     @Query('task_id') taskId?: string,
     @Query('source') source?: string,
   ) {
-    await this.stations.assertReadable(id, user.userId, user.roles, user.dataScope);
+    await this.stations.assertReadableInTask(id, user, taskId);
     return this.analysis.analyzeStation(id, taskId, parseSource(source));
   }
 }
@@ -52,7 +52,9 @@ export class LineAnalysisController {
     @Query('task_id') taskId?: string,
     @Query('source') source?: string,
   ) {
-    const visibleIds = await this.stations.visibleStationIds(user.userId, user.roles, user.tenantId, user.dataScope);
+    const visibleIds = taskId
+      ? undefined
+      : await this.stations.visibleStationIds(user.userId, user.roles, user.tenantId, user.dataScope);
     return this.analysis.analyzeLine(lineId, visibleIds, taskId, parseSource(source));
   }
 }

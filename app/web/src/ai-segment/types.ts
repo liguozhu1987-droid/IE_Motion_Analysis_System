@@ -60,6 +60,8 @@ export interface AnalyzeOptions {
   roi?: Roi;
   /** v3.44 P2-1 功能区子区（相对 ROI 的矩形 + 名称）；配置后启用 HOI 对象推断，缺省关闭 */
   zones?: RoiZone[];
+  /** v3.44+ 忽略环境护栏（仅 motion 模式）：true 时不因疑似机位漂移/光照变化中止分析 */
+  skipEnvironmentGuard?: boolean;
   signal?: AbortSignal;
   onProgress?: (p: AnalyzeProgress) => void;
 }

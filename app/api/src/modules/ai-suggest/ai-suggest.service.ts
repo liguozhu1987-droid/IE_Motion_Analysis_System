@@ -1256,6 +1256,16 @@ export class AiSuggestService {
     return s.station_id;
   }
 
+  async taskIdOfSuggestion(suggestionId: string): Promise<string | null> {
+    const suggestion = await this.suggRepo.findOne({ suggestion_id: suggestionId } as any);
+    if (!suggestion) throw new NotFoundException(`AI 建议 ${suggestionId} 不存在`);
+    if (!suggestion.batch_id) return null;
+    const batch = await this.ds.getRepository(AiSuggestionBatch).findOne({
+      where: { batch_id: suggestion.batch_id },
+    } as any);
+    return batch?.task_id ?? null;
+  }
+
   /** 否决：status='已否决'+reviewed_by/at；原因码（R1–R8）写入 reject_reason 前缀，供后续结构化汇总 */
   async reject(suggestionId: string, operator: string, reason?: string, reasonCode?: string, explicitTaskId?: string | null) {
     await this.assertEnabled();

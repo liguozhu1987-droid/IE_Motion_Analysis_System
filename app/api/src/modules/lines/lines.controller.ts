@@ -8,8 +8,8 @@ import { round1, round2 } from '../../core/shared/util';
 import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { CurrentUser } from '../../rbac/current-user.decorator';
 import { AuthUser } from '../../auth/auth-user.interface';
-import { DataScope } from '../../auth/auth-user.interface';
 import { Line } from '../../entities/line.entity';
+import { TaskStation } from '../../entities/task-station.entity';
 import { StationsService } from '../stations/stations.service';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 import { NO_SCOPE, matchesTask } from '../../core/task-scope/task-scope';
@@ -74,7 +74,7 @@ export class LinesController {
   @Get('summary')
   @RequirePermission('station:read')
   async summary(@CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
-    return this.build(user.tenantId, user.userId, user.roles, user.dataScope, taskId);
+    return this.build(user, taskId);
   }
 
   /**
@@ -175,7 +175,8 @@ export class LinesController {
    * userId/roles/scope 传入时，只统计调用者可见的工位——
    * 产线的平衡率/VA%/工位数等指标全部基于可见工位重算，不泄露他人工位分析结果。
    */
-  private async build(tenantId: string, userId?: string, roles?: string[], scope: DataScope = 'own', taskId?: string | null) {
+  private async build(user: AuthUser, taskId?: string | null) {
+    const tenantId = user.tenantId;
     const stationRepo = this.ds.getRepository('t_station');
     const elementRepo = this.ds.getRepository('t_element');
     const lineRepo = this.ds.getRepository('t_line');
@@ -184,9 +185,31 @@ export class LinesController {
 
     const tenant = (await tenantRepo.findOneBy({ tenant_id: tenantId } as any)) as any;
     let stations = (await stationRepo.find({ where: { tenant_id: tenantId }, order: { station_id: 'ASC' } })) as any[];
-    // v3.55：可见范围收口（非全权角色）
-    if (userId && roles) {
-      const visibleIds = await this.stations.visibleStationIds(userId, roles, tenantId, scope);
+    let lines = (await lineRepo.find({ where: { tenant_id: tenantId } })) as any[];
+    let taskLinks: TaskStation[] = [];
+    if (taskId) {
+      const task = await this.scope.readableTask(user, taskId);
+      taskLinks = await this.ds.getRepository(TaskStation).find({
+        where: { tenant_id: tenantId, task_id: taskId, membership_status: 'active' } as any,
+        order: { seq_no: 'ASC' },
+      });
+      const allowedIds = new Set(taskLinks.map((link) => String(link.station_id)));
+      stations = stations
+        .filter((station) => String(station.line_id) === String(task.line_id) && allowedIds.has(String(station.station_id)))
+        .map((station) => {
+          const link = taskLinks.find((item) => String(item.station_id) === String(station.station_id));
+          return link ? {
+            ...station,
+            name: link.station_name_snapshot || station.name,
+            version: Number(link.bol_version) || station.version,
+            ct: link.ct_snapshot ?? station.ct,
+            tt: link.tt_snapshot ?? station.tt,
+          } : station;
+        });
+      lines = lines.filter((line) => String(line.line_id) === String(task.line_id));
+    } else {
+      // v3.55：可见范围收口（非全权角色）
+      const visibleIds = await this.stations.visibleStationIds(user.userId, user.roles, tenantId, user.dataScope);
       if (visibleIds !== null) {
         const allow = new Set(visibleIds);
         stations = stations.filter((s) => allow.has(s.station_id));
@@ -196,10 +219,13 @@ export class LinesController {
       return { company: tenant?.name ?? tenantId, region: tenant?.region ?? null, lines: [] as LineSummaryRow[] };
     }
 
-    const [lines, elements, imps] = await Promise.all([
-      lineRepo.find({ where: { tenant_id: tenantId } }) as Promise<any[]>,
+    const [elements, imps] = await Promise.all([
       elementRepo.find({ where: { station_id: In(stations.map((s) => s.station_id)) } }) as Promise<any[]>,
-      impRepo.find({ where: { tenant_id: tenantId, status: '待实施' } }) as Promise<any[]>,
+      impRepo.find({
+        where: taskId
+          ? { tenant_id: tenantId, status: '待实施', task_id: taskId }
+          : { tenant_id: tenantId, status: '待实施' },
+      } as any) as Promise<any[]>,
     ]);
     const lineMeta = new Map(lines.map((l) => [l.line_id as string, l]));
     // Phase 3：按各工位任务上下文过滤（一次解析、缓存到 Map），避免跨任务要素混入产线概览

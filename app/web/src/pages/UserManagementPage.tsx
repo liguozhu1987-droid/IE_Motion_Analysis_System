@@ -35,6 +35,7 @@ export default function UserManagementPage() {
   /** v3.58：角色维度 + 资质状态维度筛选与台账汇总 */
   const [roleFilter, setRoleFilter] = useState('');
   const [certFilter, setCertFilter] = useState('');
+  const [emailFilter, setEmailFilter] = useState('');
   const [summary, setSummary] = useState<UserSummaryVo | null>(null);
   const [deptBulkOpen, setDeptBulkOpen] = useState(false);
   const [deptBulkRoles, setDeptBulkRoles] = useState<string[]>([]);
@@ -56,7 +57,8 @@ export default function UserManagementPage() {
   });
   const [profileTarget, setProfileTarget] = useState<AdminUserVo | null>(null);
   const [profileForm, setProfileForm] = useState({
-    department: '', position: '', employeeNo: '', dataScope: 'own', certLevel: '', certExpiresAt: '',
+    displayName: '', email: '', department: '', position: '', employeeNo: '',
+    dataScope: 'own', certLevel: '', certExpiresAt: '',
   });
   const [approveTarget, setApproveTarget] = useState<AdminUserVo | null>(null);
   const [approveRoles, setApproveRoles] = useState<string[]>([]);
@@ -90,6 +92,7 @@ export default function UserManagementPage() {
           department: deptFilter || undefined,
           role: roleFilter || undefined,
           certStatus: certFilter || undefined,
+          emailStatus: emailFilter || undefined,
         }),
         api.resetRequests(),
       ]);
@@ -105,7 +108,7 @@ export default function UserManagementPage() {
     } catch (err) {
       setError((err as Error).message);
     }
-  }, [status, keyword, deptFilter, roleFilter, certFilter, canRoleRead]);
+  }, [status, keyword, deptFilter, roleFilter, certFilter, emailFilter, canRoleRead]);
 
   useEffect(() => { void load(); }, [load]);
 
@@ -233,6 +236,13 @@ export default function UserManagementPage() {
                 { value: 'expired', label: '已过期' },
                 { value: 'none', label: '未认证' },
               ]} />
+            <SelectMenu ariaLabel="按邮箱登记状态筛选" value={emailFilter} triggerStyle={{ width: 150 }}
+              onChange={(v) => setEmailFilter(v)}
+              options={[
+                { value: '', label: '全部邮箱状态' },
+                { value: 'missing', label: '未登记邮箱' },
+                { value: 'present', label: '已登记邮箱' },
+              ]} />
             {canWrite && deptFilter && (
               <button className="btn sm" disabled={busy}
                 onClick={() => { setDeptBulkRoles(['ie_engineer']); setDeptBulkOpen(true); }}>
@@ -240,7 +250,7 @@ export default function UserManagementPage() {
               </button>
             )}
             <input
-              placeholder="搜索用户名 / 显示名 / 工号 / 岗位"
+              placeholder="搜索用户名 / 姓名 / 邮箱 / 工号 / 岗位"
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
               style={{ width: 240 }}
@@ -263,6 +273,7 @@ export default function UserManagementPage() {
                 ))}
                 {summary.certExpired > 0 && <span className="tag t-red">资质过期 {summary.certExpired}</span>}
                 {summary.certExpiring > 0 && <span className="tag t-amber">资质临期 {summary.certExpiring}</span>}
+                {summary.missingEmail > 0 && <span className="tag t-amber">未登记邮箱 {summary.missingEmail}</span>}
                 {summary.byRole.slice(0, 6).map((r) => (
                   <span key={r.code} className="tag t-blue">
                     {roleOptions.find((o) => o.code === r.code)?.name ?? r.code} {r.count}
@@ -307,7 +318,18 @@ export default function UserManagementPage() {
                         checked={selected.includes(u.userId)}
                         onChange={() => toggle(selected, u.userId, setSelected)} /></td>}
                       <td>{u.username}{u.employeeNo && <div className="muted" style={{ fontSize: 11 }}>工号 {u.employeeNo}</div>}</td>
-                      <td>{u.displayName}<div className="muted" style={{ fontSize: 11 }}>{u.email ?? ''}</div></td>
+                      <td>
+                        {u.displayName || <span className="muted">未填写姓名</span>}
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          {u.email?.trim() || <span className="tag t-amber">未登记邮箱</span>}
+                        </div>
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          {u.authSource === 'oidc' ? '统一身份' : '本地账号'}
+                          {u.taskDigestEnabled && (u.email?.trim()
+                            ? ' · 工作台周报已订阅'
+                            : ' · 周报订阅缺少邮箱')}
+                        </div>
+                      </td>
                       <td>
                         {u.department ?? <span className="muted">未填</span>}
                         {u.position && <div className="muted" style={{ fontSize: 11 }}>{u.position}</div>}
@@ -332,6 +354,19 @@ export default function UserManagementPage() {
                       <td>{statusTag(u.status)}{u.mustChangePwd && <span className="tag t-gray" style={{ marginLeft: 4 }}>待改密</span>}</td>
                       <td>
                         <div className="row tight">
+                          {canWrite && (
+                            <button className="btn sm" disabled={busy}
+                              onClick={() => {
+                                setProfileTarget(u);
+                                setProfileForm({
+                                  displayName: u.displayName ?? '', email: u.email ?? '',
+                                  department: u.department ?? '', position: u.position ?? '',
+                                  employeeNo: u.employeeNo ?? '', dataScope: u.dataScope ?? 'own',
+                                  certLevel: u.certLevel ?? '',
+                                  certExpiresAt: u.certExpiresAt ? String(u.certExpiresAt).slice(0, 10) : '',
+                                });
+                              }}>资料</button>
+                          )}
                           {canWrite && u.status === 'pending' && (
                             <>
                               <button className="btn sm primary" disabled={busy}
@@ -344,8 +379,6 @@ export default function UserManagementPage() {
                             <>
                               <button className="btn sm" disabled={busy}
                                 onClick={() => { setRolesTarget(u); setRolesSel([...u.roles]); }}>角色</button>
-                              <button className="btn sm" disabled={busy}
-                                onClick={() => { setProfileTarget(u); setProfileForm({ department: u.department ?? '', position: u.position ?? '', employeeNo: u.employeeNo ?? '', dataScope: u.dataScope ?? 'own', certLevel: u.certLevel ?? '', certExpiresAt: u.certExpiresAt ? String(u.certExpiresAt).slice(0, 10) : '' }); }}>档案</button>
                               <button className="btn sm" disabled={busy}
                                 onClick={() => { setPermTarget(u); setPermVo(null); void api.userPermissions(u.userId).then(setPermVo).catch((e) => setError((e as Error).message)); }}>权限</button>
                               <button className="btn sm danger" disabled={busy}
@@ -496,11 +529,22 @@ export default function UserManagementPage() {
         </div>
       )}
 
-      {/* —— 弹窗：人员档案（部门/岗位/工号/数据范围/资质） —— */}
+      {/* —— 弹窗：用户资料与人员档案 —— */}
       {profileTarget && (
         <div className="modal-mask" onClick={closeAll}>
-          <div className="modal" style={{ width: 520 }} onClick={(e) => e.stopPropagation()}>
-            <h3>人员档案：{profileTarget.username}</h3>
+          <div className="modal" style={{ width: 640 }} onClick={(e) => e.stopPropagation()}>
+            <h3>用户资料：{profileTarget.username}</h3>
+            <div className="row">
+              <div className="field" style={{ flex: 1 }}>
+                <label>显示姓名</label>
+                <input value={profileForm.displayName} onChange={(e) => setProfileForm({ ...profileForm, displayName: e.target.value })} />
+              </div>
+              <div className="field" style={{ flex: 1 }}>
+                <label>联系邮箱（邮件通知地址）</label>
+                <input type="email" autoComplete="email" value={profileForm.email}
+                  onChange={(e) => setProfileForm({ ...profileForm, email: e.target.value })} />
+              </div>
+            </div>
             <div className="row">
               <div className="field" style={{ flex: 1 }}>
                 <label>部门</label>
@@ -547,12 +591,18 @@ export default function UserManagementPage() {
                 <input type="date" value={profileForm.certExpiresAt} onChange={(e) => setProfileForm({ ...profileForm, certExpiresAt: e.target.value })} />
               </div>
             </div>
-            <div className="hint">数据范围与资质等级目前为「标注 + 排序/提醒」用途，用于人员分工与复训提醒；后续接入行级过滤时据此生效。</div>
+            <div className="hint">
+              账号来源：{profileTarget.authSource === 'oidc' ? '统一身份（中央目录）' : '本地账号'}。
+              SSO 登录仅补齐空白姓名/邮箱，不覆盖已维护值；清空邮箱会自动取消工作台邮件周报订阅。
+              数据范围与资质等级用于人员分工与复训提醒。
+            </div>
             {error && <div className="error-banner">{error}</div>}
             <div className="row">
               <button className="btn primary" disabled={busy}
                 onClick={() => void run(async () => {
                   await api.updateUser(profileTarget.userId, {
+                    displayName: profileForm.displayName.trim(),
+                    email: profileForm.email.trim(),
                     department: profileForm.department.trim(),
                     position: profileForm.position.trim(),
                     employeeNo: profileForm.employeeNo.trim(),
@@ -560,7 +610,9 @@ export default function UserManagementPage() {
                     certLevel: profileForm.certLevel || undefined,
                     certExpiresAt: profileForm.certExpiresAt || undefined,
                   });
-                  setNotice(`已更新 ${profileTarget.username} 的人员档案`);
+                  setNotice(!profileForm.email.trim() && profileTarget.taskDigestEnabled
+                    ? `已更新 ${profileTarget.username} 的资料；邮箱已清空并自动取消工作台邮件周报订阅`
+                    : `已更新 ${profileTarget.username} 的用户资料`);
                   closeAll();
                 })}>保存</button>
               <button className="btn" onClick={closeAll}>取消</button>

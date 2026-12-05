@@ -1,6 +1,17 @@
 import { ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus, Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 
+/** 无显式 error 字段时按状态码给业务化标题，避免 409/400 被显示成「服务器内部错误」 */
+const STATUS_TITLE: Record<number, string> = {
+  400: '请求参数非法',
+  401: '未认证',
+  403: '无权限访问',
+  404: '资源不存在',
+  409: '数据冲突',
+  422: '业务校验未通过',
+  429: '请求过于频繁',
+};
+
 /** 全局异常过滤器：统一错误体 { title, status, detail, request_id }（与 MVP 口径一致） */
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
@@ -24,7 +35,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       else if (body && typeof body === 'object') {
         const b = body as any;
         detail = Array.isArray(b.message) ? b.message.join('; ') : b.message ?? b.error ?? '';
-        title = b.error ?? title;
+        title = STATUS_TITLE[status] ?? b.error ?? title;
         // 业务校验错误清单（V1/V2/V3/IMPORT 编码）随统一信封透传，前端逐条定位
         if (Array.isArray(b.errors)) payload.errors = b.errors;
         if (Array.isArray(b.warnings)) payload.warnings = b.warnings;

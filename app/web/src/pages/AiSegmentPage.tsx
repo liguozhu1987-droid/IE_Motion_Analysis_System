@@ -10,12 +10,18 @@
  *  - AI 只产「候选」，类型恒为弱建议，必须人工逐条确认后才落库
  *  - 落库保留候选真实起点；同手重叠时整批阻止写入，等待人工修正（服务端 V2 不放宽）
  */
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, fetchVideoBlob, type Element, type Station } from '../api';
 import { getCurrentTaskId, taskRouteHref } from '../taskContext';
 import { TYPE_DEFAULTS } from '../constants';
 import { analyzeVideo } from '../ai-segment/segmentation';
 import { analyzeMotion, MOTION_SAMPLE_MS } from '../ai-segment/motion';
+import {
+  isValidManualSegmentRange,
+  nextCandidateId,
+  normalizeSegmentBoundary,
+  splitSegmentRangeAt,
+} from '../ai-segment/segment-edit';
 import { MotionEnvironmentGuardError } from '../ai-segment/environment-guard';
 import { HAND_LABEL, DEFAULT_ROI, type AnalyzePhase, type Hand, type Roi, type RoiZone, type Tier } from '../ai-segment/types';
 import {
@@ -107,6 +113,37 @@ const MIN_SEG_EDIT_MS = 100;
 const stripTimesOf = (r: { start_ms: number; end_ms: number }) =>
   [r.start_ms + 80, Math.round((r.start_ms + r.end_ms) / 2), Math.max(0, r.end_ms - 80)];
 
+/* ── 候选分布时间轴：按手别分泳道，叠加刻度尺 ──
+ * 单手/双手候选过去全画在同一条轨道上，时间重叠时互相遮挡；分道后一眼能看出左右手各自分布。 */
+const TIMELINE_LANES: Array<{ hand: Hand; label: string }> = [
+  { hand: 'L', label: '左手' },
+  { hand: 'B', label: '双手' },
+  { hand: 'R', label: '右手' },
+];
+
+/** 刻度间隔：短片段看秒，长视频看分钟，避免标签挤成一片 */
+function timelineStepSeconds(durationMs: number): number {
+  const secs = durationMs / 1000;
+  if (secs <= 30) return 1;
+  if (secs <= 90) return 5;
+  if (secs <= 300) return 10;
+  if (secs <= 900) return 30;
+  return 60;
+}
+
+function tickLabel(sec: number): string {
+  if (sec < 60) return `${sec}s`;
+  return `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, '0')}`;
+}
+
+/** 播放位置 M:SS.d（与原生控制条同一口径，但常驻可见） */
+function formatClock(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 100) * 100);
+  const m = Math.floor(total / 60000);
+  const s = (total % 60000) / 1000;
+  return `${m}:${s.toFixed(1).padStart(4, '0')}`;
+}
+
 /* ── 分析结果本地暂存（v3.60）：AI 候选只在点「写入新版本」后才入库，
  * 之前只存在页面内存里——刷新/HMR/切页即丢。这里按工位把候选草稿存 localStorage，
  * 刷新后自动恢复，降低人工确认过程中的丢失风险。 */
@@ -171,6 +208,10 @@ interface Row {
   desc: string;
   /** 是否纳入本次写入 */
   include: boolean;
+  /** 由用户手工标记起止创建，而非算法输出 */
+  manual?: boolean;
+  /** 片段边界由人工拆分；原 AI 来源和建议值仍保留 */
+  manualSplit?: boolean;
   /** 低置信原因 */
   reason?: string;
   /** v3.43 浪费规则直判提示（等待/双手不平衡，规则读段特征，只提示人工终裁） */
@@ -396,6 +437,8 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
   const [videoFrom, setVideoFrom] = useState<'local' | 'server' | null>(null);
   const [durationMs, setDurationMs] = useState(0);
   const [playhead, setPlayhead] = useState(0);
+  const playerStageRef = useRef<HTMLElement | null>(null);
+  const segmentBodyRef = useRef<HTMLDivElement | null>(null);
 
   /* ── 段级循环预览 + 边界微调：selId=当前选中候选（停止播放后仍保留，便于继续调边界） ── */
   const [selId, setSelId] = useState<string | null>(null);
@@ -408,10 +451,41 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
   const dragRef = useRef<{ id: string; edge: 'start' | 'end'; startX: number; startMs: number; endMs: number } | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
 
+  /** 时间轴泳道收起状态：收起后隐藏该手别轨道与左侧标签，图例标签可随时展开 */
+  const [collapsedLanes, setCollapsedLanes] = useState<Hand[]>([]);
+  const toggleLane = (hand: Hand) =>
+    setCollapsedLanes((prev) => (prev.includes(hand) ? prev.filter((h) => h !== hand) : [...prev, hand]));
+
   const [rows, setRows] = useState<Row[]>([]);
+  const [splitUndo, setSplitUndo] = useState<{
+    beforeRows: Row[];
+    afterRows: Row[];
+    originalId: string;
+  } | null>(null);
+  const [manualStartMs, setManualStartMs] = useState<number | null>(null);
+  const [segmentNotice, setSegmentNotice] = useState<string | null>(null);
+  const [boundaryEdit, setBoundaryEdit] = useState<{ id: string; edge: 'start' | 'end'; value: string } | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [phase, setPhase] = useState<AnalyzePhase>('load');
   const [progress, setProgress] = useState({ processedMs: 0, totalMs: 0, detected: 0 });
+
+  useLayoutEffect(() => {
+    const stage = playerStageRef.current;
+    const body = segmentBodyRef.current;
+    if (!stage || !body) return;
+
+    const syncStageHeight = () => {
+      body.style.setProperty('--aip-player-stage-height', `${stage.getBoundingClientRect().height}px`);
+    };
+    syncStageHeight();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(syncStageHeight);
+    observer?.observe(stage);
+    window.addEventListener('resize', syncStageHeight);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', syncStageHeight);
+    };
+  }, []);
   /** 分析后统计：hand=检出帧/采样帧；motion 不做手部识别（detected=null） */
   const [analysisStats, setAnalysisStats] = useState<{
     detected: number | null;
@@ -423,12 +497,15 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
   const [analyzed, setAnalyzed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [skipCovered, setSkipCovered] = useState(false);
+  /** v3.44+ 忽略环境护栏（仅 motion 模式）：临时绕开疑似机位漂移/光照变化的误报 */
+  const [skipGuard, setSkipGuard] = useState(false);
   const [detector, setDetector] = useState<Detector>(() => {    try { return localStorage.getItem(DETECTOR_KEY) === 'hand' ? 'hand' : 'motion'; } catch { return 'motion'; }
   });
   /** 切换检测方式：另一种算法的结果不能混用，故连同结果一起清空 */
   const pickDetector = (d: Detector) => {
     setDetector(d);
     setRows([]); setAnalyzed(false); setError(null); setSaved(null); setAlignRes(null);
+    setManualStartMs(null); setSegmentNotice(null); setBoundaryEdit(null);
     setAnalysisStats(null);
     try { localStorage.setItem(DETECTOR_KEY, d); } catch { /* 隐私模式忽略 */ }
   };
@@ -726,6 +803,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     try { localStorage.removeItem(draftKeyOf(stationId)); } catch { /* 忽略 */ }
     setRows([]); setAnalyzed(false); setAnalysisStats(null); setDraftInfo(null);
     setSelId(null); setPreviewId(null); previewRef.current = null;
+    setManualStartMs(null); setSegmentNotice(null); setBoundaryEdit(null);
   };
 
   useEffect(() => () => {
@@ -749,6 +827,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     setServerFileName(null);
     setRows([]); setAnalyzed(false); setError(null); setSaved(null); setConfirming(false); setAlignRes(null);
     setAnalysisStats(null);
+    setManualStartMs(null); setSegmentNotice(null); setBoundaryEdit(null);
   };
 
   /** 把服务器视频安进来：拉 blob → object URL（与本地文件同一条分析链路） */
@@ -768,6 +847,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     setServerFileName(serverName ?? null);
     setRows([]); setAnalyzed(false); setConfirming(false); setAlignRes(null);
     setAnalysisStats(null);
+    setManualStartMs(null); setSegmentNotice(null); setBoundaryEdit(null);
   };
 
   /** v3.39：从服务器载入（手机拍片 → 上传 → 分析）。上传带进度；传完服务端还要探测/转码。 */
@@ -843,6 +923,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     }
     setError(null); setSaved(null); setConfirming(false);
     setRows([]); setAnalyzed(false);
+    setManualStartMs(null); setSegmentNotice(null); setBoundaryEdit(null);
     setAnalysisStats(null);
     /* 重新分析前退出段级预览：播放与抽帧都要独占 currentTime */
     previewRef.current = null;
@@ -866,6 +947,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
       const opts = {
         reserved: skipCovered ? covered : [],
         classificationThresholds: classificationConfig?.thresholds,
+        skipEnvironmentGuard: skipGuard,   // v3.44+ 忽略环境护栏（仅 motion 模式生效）
         roi: roiDraft ?? undefined,   // v3.43：逐工位操作区（未标定回退内置默认）
         zones: zonesDraft ?? undefined,   // v3.44 P2-1：功能区子区（HOI 对象层；未配置=关闭）
         signal: ac.signal,
@@ -909,12 +991,32 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
   const patchDesc = (id: string, desc: string) => patch(id, { desc, autoDesc: false });
 
   const included = rows.filter((r) => r.include).sort((a, b) => a.start_ms - b.start_ms);
+  const selectedRow = rows.find((r) => r.id === selId);
+  const canSplitSelected = Boolean(selectedRow
+    && playhead - selectedRow.start_ms >= MIN_SEG_EDIT_MS
+    && selectedRow.end_ms - playhead >= MIN_SEG_EDIT_MS);
+  const canUndoSplit = Boolean(splitUndo && rows === splitUndo.afterRows);
+  const incompleteManualSegments = included.filter((r) => r.manual && (!r.type.trim() || !r.desc.trim()));
   const candidateOverlaps = findSameHandOverlaps(included);
   const sameHandOverlapMessage = candidateOverlaps.length > 0
     ? `同手候选时间重叠 ${candidateOverlaps.length} 处（${candidateOverlaps.slice(0, 3).map((item) => `${HAND_LABEL[item.hand]} ${item.previousId}→${item.nextId} ${item.overlapMs}ms`).join('；')}）。整批写入已阻止；请在时间轴拖动边界或合并后重试。`
     : null;
   const totalDur = round2(included.reduce((s, r) => s + durOf(r), 0));
   const maxEnd = existing.reduce((m, el) => Math.max(m, el.start_ms + Math.round(el.dur_s * 1000)), 0);
+
+  const tickStep = timelineStepSeconds(durationMs);
+  const tickMarks = useMemo(() => {
+    if (durationMs <= 0) return [] as number[];
+    const maxSec = durationMs / 1000;
+    const out: number[] = [];
+    for (let i = 0; i * tickStep <= maxSec + 0.001; i += 1) out.push(i * tickStep);
+    return out;
+  }, [durationMs, tickStep]);
+  const handCounts = useMemo(() => {
+    const counts: Record<Hand, number> = { L: 0, B: 0, R: 0 };
+    for (const r of rows) counts[r.hand] += 1;
+    return counts;
+  }, [rows]);
 
   const buildPayload = () => buildAiSegmentElementPayload(included, TYPE_DEFAULTS);
 
@@ -926,6 +1028,11 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
    */
   const doWrite = async () => {
     if (!station || included.length === 0) return;
+    if (incompleteManualSegments.length > 0) {
+      setConfirming(false);
+      setError(`人工新增片段 ${incompleteManualSegments.map((r) => r.id.toUpperCase()).join('、')} 尚未填写作业类型或作业内容。`);
+      return;
+    }
     if (candidateOverlaps.length > 0) {
       setConfirming(false);
       setError(sameHandOverlapMessage);
@@ -1071,7 +1178,8 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
       candidates: [...rows].sort((a, b) => a.start_ms - b.start_ms).map((r) => ({
         id: r.id, start_ms: r.start_ms, end_ms: r.end_ms, hand: r.hand,
         conf: r.conf, tier: r.tier, type: r.type, desc: r.desc,
-        object: r.object, dest: r.dest, sop: r.sop,
+        object: r.object, dest: r.dest, sop: r.sop, manual: r.manual ?? false,
+        manual_split: r.manualSplit ?? false,
         waste_hints: r.waste ?? [],
       })),
     };
@@ -1117,6 +1225,151 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     void v.play().catch(() => undefined);
   };
 
+  const formatSeconds = (ms: number) => (ms / 1000).toFixed(2);
+
+  const commitBoundaryEdit = (id: string, edge: 'start' | 'end') => {
+    if (!boundaryEdit || boundaryEdit.id !== id || boundaryEdit.edge !== edge) return;
+    const raw = boundaryEdit.value.trim();
+    const value = Number(raw);
+    const row = rows.find((r) => r.id === id);
+    setBoundaryEdit(null);
+    if (!row || !raw || !Number.isFinite(value) || value < 0) {
+      setSegmentNotice('起止时间需填写为非负秒数；片段边界未更改。');
+      return;
+    }
+
+    const requestedMs = Math.round(value * 1000);
+    let normalized: ReturnType<typeof normalizeSegmentBoundary>;
+    try {
+      normalized = normalizeSegmentBoundary(row, edge, requestedMs, durationMs, MIN_SEG_EDIT_MS);
+    } catch (e) {
+      setSegmentNotice(`起止时间无法调整：${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+    const updated = { ...row, ...normalized };
+    setRows((prev) => prev.map((r) => (r.id === id ? updated : r)));
+    const p = previewRef.current;
+    if (p && p.id === id) { p.startMs = normalized.start_ms; p.endMs = normalized.end_ms; }
+    setSegmentNotice((edge === 'start' && normalized.start_ms !== requestedMs) || (edge === 'end' && normalized.end_ms !== requestedMs)
+      ? '起止时间已限制在视频范围内，并保留至少 0.1 秒片段。'
+      : null);
+    scheduleStripRefresh(id, updated);
+  };
+
+  const markManualSegmentStart = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    stopPreview();
+    const start = Math.round(v.currentTime * 1000);
+    setManualStartMs(start);
+    setSegmentNotice(`已标记起点 ${formatSeconds(start)}s；播放到终点后点“创建片段”。`);
+  };
+
+  const createManualSegment = () => {
+    const v = videoRef.current;
+    if (!v || manualStartMs === null) return;
+    const end = Math.round(v.currentTime * 1000);
+    if (!isValidManualSegmentRange(manualStartMs, end, MIN_SEG_EDIT_MS)) {
+      setSegmentNotice('终点必须晚于起点至少 0.1 秒；请继续播放或调整播放头后重试。');
+      return;
+    }
+
+    const id = nextCandidateId(rows.map((r) => r.id));
+    const row: Row = {
+      id,
+      start_ms: manualStartMs,
+      end_ms: end,
+      hand: rows.find((r) => r.id === selId)?.hand ?? 'B',
+      conf: 0,
+      tier: 'low',
+      type: '其他',
+      desc: '',
+      include: true,
+      reason: '人工新增',
+      manual: true,
+      autoDesc: false,
+      overlaps: false,
+    };
+    setRows((prev) => [...prev, row]);
+    setAnalyzed(true);
+    setManualStartMs(null);
+    setSegmentNotice(`${id.toUpperCase()} 已新增并纳入本次写入；请补充作业描述。`);
+    startPreview(row);
+    if (analyzed && videoUrl) {
+      void captureFrames(videoUrl, stripTimesOf(row))
+        .then((urls) => setStrips((prev) => ({ ...prev, [id]: urls })))
+        .catch((e) => setSegmentNotice(`片段已新增，但证据帧抓取失败：${e?.message ?? e}`));
+    }
+  };
+
+  const splitSelectedSegment = () => {
+    const row = rows.find((r) => r.id === selId);
+    if (!row) {
+      setSegmentNotice('请先选择要拆分的候选片段。');
+      return;
+    }
+    const video = videoRef.current;
+    if (!video) {
+      setSegmentNotice('请先载入视频后再拆分片段。');
+      return;
+    }
+
+    const splitMs = Math.round(video.currentTime * 1000);
+    let ranges: ReturnType<typeof splitSegmentRangeAt>;
+    try {
+      ranges = splitSegmentRangeAt(row, splitMs, MIN_SEG_EDIT_MS);
+    } catch {
+      setSegmentNotice('拆分失败：播放头必须位于选中片段内部，并为两侧各保留至少 0.1 秒。');
+      return;
+    }
+
+    const id = nextCandidateId(rows.map((r) => r.id));
+    const left: Row = { ...row, ...ranges.left, manualSplit: true };
+    const right: Row = {
+      ...row,
+      id,
+      ...ranges.right,
+      conf: 0,
+      tier: 'low',
+      type: '其他',
+      desc: '',
+      manual: true,
+      manualSplit: true,
+      reason: '人工拆分；请确认动作类型和作业内容',
+      waste: undefined,
+      object: undefined,
+      dest: undefined,
+      sop: undefined,
+      autoDesc: false,
+    };
+    const beforeRows = rows;
+    const afterRows = rows.flatMap((candidate) => (
+      candidate.id === row.id ? [left, right] : [candidate]
+    ));
+
+    stopPreview();
+    video.pause();
+    setPlayhead(splitMs);
+    setRows(afterRows);
+    setSplitUndo({ beforeRows, afterRows, originalId: row.id });
+    setSelId(id);
+    setBoundaryEdit(null);
+    setManualStartMs(null);
+    setSegmentNotice(
+      `${row.id.toUpperCase()} 已在 ${formatSeconds(splitMs)}s 拆分；新片段 ${id.toUpperCase()} 的类型和作业内容待填写。`,
+    );
+    scheduleStripRefresh(left.id, left);
+    scheduleStripRefresh(right.id, right);
+  };
+
+  const undoLastSplit = () => {
+    if (!splitUndo || rows !== splitUndo.afterRows) return;
+    setRows(splitUndo.beforeRows);
+    setSelId(splitUndo.originalId);
+    setSplitUndo(null);
+    setSegmentNotice('已撤销最近一次人工拆分。');
+  };
+
   const togglePreviewRate = () => {
     const next = previewRate === 1 ? 0.5 : 1;
     setPreviewRate(next);
@@ -1124,9 +1377,9 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
   };
 
   /** 边界动过之后，防抖重抓该行缩略图（500ms；连续拖拽只算最后一次） */
-  const scheduleStripRefresh = (id: string) => {
+  const scheduleStripRefresh = (id: string, updatedRow?: Row) => {
     if (!videoUrl) return;
-    const row = rows.find((x) => x.id === id);
+    const row = updatedRow ?? rows.find((x) => x.id === id);
     if (!row) return;
     const times = stripTimesOf(row);
     const timers = stripTimersRef.current;
@@ -1144,16 +1397,17 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     const row = rows.find((r) => r.id === id);
     if (!row) return;
     const delta = Math.round(frames * FRAME_MS);
+    const videoEnd = durationMs > 0 ? durationMs : Number.MAX_SAFE_INTEGER;
     const nextStart = which === 'start'
       ? Math.max(0, Math.min(row.end_ms - MIN_SEG_EDIT_MS, row.start_ms + delta))
       : row.start_ms;
     const nextEnd = which === 'end'
-      ? Math.max(row.start_ms + MIN_SEG_EDIT_MS, row.end_ms + delta)
+      ? Math.min(videoEnd, Math.max(row.start_ms + MIN_SEG_EDIT_MS, row.end_ms + delta))
       : row.end_ms;
     setRows((prev) => prev.map((r) => (r.id === id ? { ...r, start_ms: nextStart, end_ms: nextEnd } : r)));
     const p = previewRef.current;
     if (p && p.id === id) { p.startMs = nextStart; p.endMs = nextEnd; }
-    scheduleStripRefresh(id);
+    scheduleStripRefresh(id, { ...row, start_ms: nextStart, end_ms: nextEnd });
   };
 
   /** 把当前播放位置设为选中段的起点/终点（ELAN 式：先帧步进对位，再按 [ / ] 落边界） */
@@ -1169,7 +1423,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     setRows((prev) => prev.map((r) => (r.id === id ? { ...r, start_ms: nextStart, end_ms: nextEnd } : r)));
     const p = previewRef.current;
     if (p && p.id === id) { p.startMs = nextStart; p.endMs = nextEnd; }
-    scheduleStripRefresh(id);
+    scheduleStripRefresh(id, { ...row, start_ms: nextStart, end_ms: nextEnd });
   };
 
   /* 时间轴边界拖动：手柄按下后 pointer capture，移动/抬起都落在手柄上 */
@@ -1188,8 +1442,9 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     e.preventDefault(); e.stopPropagation();
     /* 像素 → 毫秒：时间轴 PPS 像素/秒；向左可拖到 0，向右不早于最小段长 */
     const delta = Math.round(((e.clientX - d.startX) / PPS) * 1000);
+    const videoEnd = durationMs > 0 ? durationMs : Number.MAX_SAFE_INTEGER;
     const start = d.edge === 'start' ? Math.max(0, Math.min(d.endMs - MIN_SEG_EDIT_MS, d.startMs + delta)) : d.startMs;
-    const end = d.edge === 'end' ? Math.max(d.startMs + MIN_SEG_EDIT_MS, d.endMs + delta) : d.endMs;
+    const end = d.edge === 'end' ? Math.min(videoEnd, Math.max(d.startMs + MIN_SEG_EDIT_MS, d.endMs + delta)) : d.endMs;
     setRows((prev) => prev.map((r) => (r.id === d.id ? { ...r, start_ms: start, end_ms: end } : r)));
     const p = previewRef.current;
     if (p && p.id === d.id) { p.startMs = start; p.endMs = end; }
@@ -1325,6 +1580,12 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
             <input type="checkbox" checked={skipCovered} onChange={(e) => setSkipCovered(e.target.checked)} disabled={analyzing} />
             跳过现有要素已覆盖时段
           </label>
+          {detector === 'motion' && (
+            <label className="aip-opt" title="护栏误报（画面其实正常）时勾选：不再因疑似机位漂移/光照变化中止分析，继续生成候选">
+              <input type="checkbox" checked={skipGuard} onChange={(e) => setSkipGuard(e.target.checked)} disabled={analyzing} />
+              忽略环境护栏
+            </label>
+          )}
           {videoFrom === 'server' && (
             <button type="button" className="btn sm" disabled={sceneBusy || !videoName}
               title="用服务端 ffmpeg 检测镜头切换点，给出候选片段起止（仅供参考，人工确认）"
@@ -1335,9 +1596,26 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
         </div>
       </div>
 
-      <div className="aip-body">
-        {/* ── 左：视频 + 时间线 ── */}
-        <section className="aip-stage">
+      <div className="aip-body" ref={segmentBodyRef}>
+        {/* ── 视频 + 时间线：滚动至顶栏下方后固定 ── */}
+        <section className="aip-stage" ref={playerStageRef}>
+          <div className="aip-player-bar">
+            <div className="aip-player-id">
+              <span className={`aip-player-src${videoFrom ? ` ${videoFrom}` : ''}`}>
+                {videoFrom === 'server' ? '服务器' : videoFrom === 'local' ? '本机' : '未载入'}
+              </span>
+              <b className="aip-player-name" title={videoName ?? undefined}>
+                {videoName ?? '尚未载入视频'}
+              </b>
+            </div>
+            <div className="aip-player-stats">
+              <span className="aip-player-clock mono">
+                {formatClock(playhead)}<i>/</i>{formatClock(durationMs)}
+              </span>
+              {selId && <span className="aip-player-seg">已选 {selId.toUpperCase()}</span>}
+              {previewId && <span className="aip-player-live">循环播放中</span>}
+            </div>
+          </div>
           <div className="aip-video" ref={videoBoxRef}>
             {videoUrl ? (
               <video
@@ -1397,12 +1675,29 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
               />
             ) : (
               <div className="aip-video-empty">
-                <p>载入一段工位视频（画面里要能看到手）</p>
-                <p className="muted">
+                <span className="aip-ve-icon" aria-hidden="true">
+                  <svg viewBox="0 0 48 48" width="42" height="42">
+                    <rect x="3" y="9" width="42" height="30" rx="5" fill="none" stroke="currentColor" strokeWidth="1.6" />
+                    <path d="M9 9v30M39 9v30" stroke="currentColor" strokeWidth="1" opacity="0.45" />
+                    <path d="M20 18.5 32 24 20 29.5Z" fill="currentColor" />
+                  </svg>
+                </span>
+                <p className="aip-ve-title">载入一段工位视频（画面里要能看到手）</p>
+                <p className="aip-ve-sub">
                   「载入视频」选本地文件，零上传、最快；手机拍片可走「从服务器载入」先传服务器。
-                  <br />若本机浏览器解不了该编码（如 HEVC/H.265 黑屏），会自动上传服务器转码一次再拉回分析。
-                  <br />两种方式的**分析都在本机完成**，不占用服务器算力。
+                  本机浏览器解不了该编码（如 HEVC/H.265 黑屏）时会自动上传服务器转码一次再拉回。
+                  <b>分析始终在本机完成</b>，不占用服务器算力。
                 </p>
+                <div className="aip-ve-tips">
+                  <b>拍摄要点（避免分析被环境护栏中止）</b>
+                  <ul>
+                    <li>机位固定：三脚架固定、禁止手持，全程不移动/不变焦</li>
+                    <li>操作区干净：只留手＋被操作对象＋固定台面</li>
+                    <li>光照恒定：避免阴影扫过、开关灯、阳光突变</li>
+                    <li>单工位单人：手部动作在画面内能看清</li>
+                    <li>换机位/换工位需重新标定操作区 ROI</li>
+                  </ul>
+                </div>
               </div>
             )}
 
@@ -1569,53 +1864,121 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
                   <button type="button" className="aip-pv-nudge" onClick={() => nudgeBoundary(r.id, 'end', -1)} aria-label="终点前移一帧">−帧</button>
                   <button type="button" className="aip-pv-nudge" onClick={() => nudgeBoundary(r.id, 'end', 1)} aria-label="终点后移一帧">+帧</button>
                 </span>
+                <button type="button" className="btn sm" disabled={!canSplitSelected || analyzing}
+                  onClick={splitSelectedSegment}
+                  title={canSplitSelected
+                    ? '在播放头位置拆分选中片段；两段各自至少保留 0.1 秒'
+                    : '将播放头移至选中片段内部，并为拆分点两侧各保留至少 0.1 秒'}>
+                  拆分选中段
+                </button>
+                {canUndoSplit && (
+                  <button type="button" className="btn sm" onClick={undoLastSplit} title="撤销最近一次拆分；编辑候选后此操作失效">
+                    撤销拆分
+                  </button>
+                )}
                 <span className="aip-pv-sep" aria-hidden />
                 <span className="aip-pv-tip">←/→ 单帧 · Shift×10 · [ 设为起点 · ] 设为终点</span>
               </div>
             );
           })()}
 
-          {/* 简化时间线：只用于看候选落在视频哪里 + 点击定位（不可编辑，编辑在工作台） */}
+          {/* 候选分布时间轴：按手别分泳道 + 刻度尺，点轨道定位、拖手柄改边界（编辑在工作台） */}
           <div className="aip-tl-wrap">
             <div className="aip-tl-legend">
-              <span>{uploading ? `服务器载入中 ${uploadPct}%` : (videoName ?? '未载入视频')}</span>
-              <span className="mono">{durationMs > 0 ? `${(durationMs / 1000).toFixed(1)}s` : '—'}</span>
+              <div className="aip-tl-hand-legend">
+                {TIMELINE_LANES.map((lane) => {
+                  const collapsed = collapsedLanes.includes(lane.hand);
+                  return (
+                    <button type="button" key={lane.hand}
+                      className={`aip-tl-hand hand-${lane.hand}${collapsed ? ' collapsed' : ''}`}
+                      aria-expanded={!collapsed}
+                      title={collapsed ? `展开${lane.label}泳道` : `收起${lane.label}泳道`}
+                      onClick={() => toggleLane(lane.hand)}>
+                      <span className="aip-tl-hand-caret" aria-hidden="true" />
+                      <i />{lane.label} <b>{handCounts[lane.hand]}</b>
+                    </button>
+                  );
+                })}
+                <button type="button" className="aip-tl-lane-toggle"
+                  aria-label={collapsedLanes.length === TIMELINE_LANES.length ? '展开全部手别泳道' : '收起全部手别泳道'}
+                  onClick={() => setCollapsedLanes(collapsedLanes.length === TIMELINE_LANES.length ? [] : TIMELINE_LANES.map((l) => l.hand))}>
+                  {collapsedLanes.length === TIMELINE_LANES.length ? '展开全部' : '收起全部'}
+                </button>
+              </div>
+              <div className="aip-tl-legend-meta">
+                {uploading && <span className="aip-tl-upload">服务器载入中 {uploadPct}%</span>}
+                <span className="mono aip-tl-position">{formatClock(playhead)} / {formatClock(durationMs)}</span>
+                <span className="mono">{durationMs > 0 ? `${(durationMs / 1000).toFixed(1)}s` : '—'}</span>
+              </div>
             </div>
-            <div className="aip-tl-scroll">
-              <div className="aip-tl" style={{ width: Math.max(320, (durationMs / 1000) * PPS), minWidth: '100%' }}
-                onPointerDown={(e) => {
-                  stopPreview();
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  seekTo(Math.round(((e.clientX - rect.left) / PPS) * 1000));
-                }}>
-                {rows.map((r) => (
-                  <div key={r.id}
-                    className={`aip-cand hand-${r.hand} tier-${r.tier}${r.include ? '' : ' off'}${r.overlaps ? ' ov' : ''}${selId === r.id ? ' sel' : ''}${previewId === r.id ? ' playing' : ''}${draggingId === r.id ? ' dragging' : ''}`}
-                    style={{ left: (r.start_ms / 1000) * PPS, width: Math.max(5, ((r.end_ms - r.start_ms) / 1000) * PPS - 2) }}
-                    title={`${r.id} · ${HAND_LABEL[r.hand]} · ${(r.start_ms / 1000).toFixed(1)}→${(r.end_ms / 1000).toFixed(1)}s · 置信 ${r.conf}${r.overlaps ? ' · 与现有要素重叠' : ''} · 点击循环预览`}
-                    onPointerDown={(e) => { e.stopPropagation(); startPreview(r); }}
-                  >
-                    <b>{r.id.toUpperCase()}</b>
-                    {selId === r.id && (
-                      <>
-                        <span className="aip-cand-h l" title="拖动调整起点"
-                          onPointerDown={(e) => beginBoundaryDrag(e, r, 'start')}
-                          onPointerMove={onBoundaryDragMove}
-                          onPointerUp={onBoundaryDragEnd}
-                          onPointerCancel={onBoundaryDragEnd} />
-                        <span className="aip-cand-h r" title="拖动调整终点"
-                          onPointerDown={(e) => beginBoundaryDrag(e, r, 'end')}
-                          onPointerMove={onBoundaryDragMove}
-                          onPointerUp={onBoundaryDragEnd}
-                          onPointerCancel={onBoundaryDragEnd} />
-                      </>
-                    )}
-                  </div>
+            <div className="aip-tl-body">
+              <div className="aip-tl-gutter" aria-hidden="true">
+                <span className="aip-tl-gutter-ruler">秒</span>
+                {TIMELINE_LANES.filter((lane) => !collapsedLanes.includes(lane.hand)).map((lane) => (
+                  <span key={lane.hand} className={`aip-tl-gutter-lane hand-${lane.hand}`}><i />{lane.label}</span>
                 ))}
-                <div className="aip-playhead" style={{ left: (playhead / 1000) * PPS }} />
-                {durationMs === 0 && (
-                  <div className="aip-tl-hint">载入视频后，候选分段按时间落在这条轨道上（点轨道可定位）</div>
-                )}
+              </div>
+              <div className="aip-tl-scroll">
+                <div className="aip-tl" role="group"
+                  aria-label="候选片段分布时间轴：左手、双手、右手三条泳道；聚焦候选后按回车或空格循环预览"
+                  style={{
+                    width: Math.max(320, (durationMs / 1000) * PPS),
+                    minWidth: '100%',
+                    ['--tl-step' as string]: `${tickStep * PPS}px`,
+                  } as React.CSSProperties}
+                  onPointerDown={(e) => {
+                    stopPreview();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    seekTo(Math.round(((e.clientX - rect.left) / PPS) * 1000));
+                  }}>
+                  <div className="aip-tl-ruler" aria-hidden="true">
+                    {tickMarks.map((sec) => (
+                      <span key={sec} className="aip-tl-tick" style={{ left: sec * PPS }}>
+                        <b>{tickLabel(sec)}</b>
+                      </span>
+                    ))}
+                  </div>
+                  {TIMELINE_LANES.filter((lane) => !collapsedLanes.includes(lane.hand)).map((lane) => (
+                    <div key={lane.hand} className={`aip-tl-lane hand-${lane.hand}`}>
+                      {rows.filter((r) => r.hand === lane.hand).map((r) => (
+                        <div key={r.id}
+                          role="button"
+                          tabIndex={0}
+                          aria-pressed={selId === r.id}
+                          aria-label={`${r.id.toUpperCase()} 候选，${HAND_LABEL[r.hand]}，${formatSeconds(r.start_ms)} 到 ${formatSeconds(r.end_ms)} 秒，时长 ${durOf(r)} 秒，置信 ${r.conf}${r.include ? '' : '，未纳入写入'}${r.overlaps ? '，与现有要素重叠' : ''}。按回车或空格循环预览`}
+                          className={`aip-cand hand-${r.hand} tier-${r.tier}${r.include ? '' : ' off'}${r.overlaps ? ' ov' : ''}${selId === r.id ? ' sel' : ''}${previewId === r.id ? ' playing' : ''}${draggingId === r.id ? ' dragging' : ''}`}
+                          style={{ left: (r.start_ms / 1000) * PPS, width: Math.max(5, ((r.end_ms - r.start_ms) / 1000) * PPS - 2) }}
+                          title={`${r.id} · ${HAND_LABEL[r.hand]} · ${(r.start_ms / 1000).toFixed(1)}→${(r.end_ms / 1000).toFixed(1)}s · 置信 ${r.conf}${r.overlaps ? ' · 与现有要素重叠' : ''} · 点击循环预览`}
+                          onPointerDown={(e) => { e.stopPropagation(); startPreview(r); }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); startPreview(r); }
+                          }}
+                        >
+                          <b>{r.id.toUpperCase()}</b>
+                          <span className="aip-cand-dur">{durOf(r)}s</span>
+                          {selId === r.id && (
+                            <>
+                              <span className="aip-cand-h l" aria-hidden="true" title="拖动调整起点"
+                                onPointerDown={(e) => beginBoundaryDrag(e, r, 'start')}
+                                onPointerMove={onBoundaryDragMove}
+                                onPointerUp={onBoundaryDragEnd}
+                                onPointerCancel={onBoundaryDragEnd} />
+                              <span className="aip-cand-h r" aria-hidden="true" title="拖动调整终点"
+                                onPointerDown={(e) => beginBoundaryDrag(e, r, 'end')}
+                                onPointerMove={onBoundaryDragMove}
+                                onPointerUp={onBoundaryDragEnd}
+                                onPointerCancel={onBoundaryDragEnd} />
+                            </>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                  <div className="aip-playhead" style={{ left: (playhead / 1000) * PPS }} />
+                  {durationMs === 0 && (
+                    <div className="aip-tl-hint">载入视频后，候选分段按手别落在对应泳道上（点轨道可定位）</div>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -1644,19 +2007,39 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
           )}
         </section>
 
-        {/* ── 右：候选确认 ── */}
+        {/* ── 视频下方：候选逐段核对与维护 ── */}
         <aside className="aip-side">
           <div className="aip-side-head">
-            <span>候选分段</span>
+            <strong>候选分段</strong>
             <span className="ais-count">
               {analyzed ? `纳入 ${included.length} / 共 ${rows.length} 条 · ${totalDur}s` : '尚未分析'}
             </span>
-            <button type="button" className="btn sm" disabled={!analyzed || rows.length === 0}
-              title="导出候选清单 JSON，配合评测脚本与人工标注真值对比（边界误差/类型准确率）"
-              onClick={exportCandidates}>
-              导出候选JSON
-            </button>
+            <div className="aip-side-actions">
+              <button type="button" className="btn sm" disabled={!videoUrl || analyzing}
+                onClick={markManualSegmentStart} title={manualStartMs === null ? '将当前视频播放位置标记为人工片段起点' : '重新标记人工片段起点'}>
+                {manualStartMs === null ? '标记起点' : `重设起点 ${formatSeconds(manualStartMs)}s`}
+              </button>
+              <button type="button" className="btn sm primary" disabled={!videoUrl || analyzing || manualStartMs === null}
+                onClick={createManualSegment} title="将当前播放位置作为终点，创建并选中一条人工片段">
+                创建片段
+              </button>
+              {manualStartMs !== null && (
+                <button type="button" className="btn sm" onClick={() => { setManualStartMs(null); setSegmentNotice(null); }}>
+                  取消标记
+                </button>
+              )}
+              <button type="button" className="btn sm" disabled={!analyzed || rows.length === 0}
+                title="导出候选清单 JSON，配合评测脚本与人工标注真值对比（边界误差/类型准确率）"
+                onClick={exportCandidates}>
+                导出候选JSON
+              </button>
+            </div>
           </div>
+
+          <div className="aip-segment-hint">
+            点击片段时间行可循环播放；选中候选后将播放头移至动作转换处，可拆分片段。新增片段时先标记起点，再播放到终点并创建。
+          </div>
+          {segmentNotice && <div className="aip-segment-notice" role="status">{segmentNotice}</div>}
 
           {draftInfo && (
             <div className="aip-draft" role="status">
@@ -1691,7 +2074,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
               <div className="ais-empty">
                 {analyzing ? '分析中…' : (
                   <>
-                    载入视频后点「开始分析」。AI 只给候选分段，需你逐条确认后才写入要素。
+                    载入视频后点「开始分析」，也可直接用上方“标记起点 / 创建片段”手工补段。AI 只给候选分段，需你逐条确认后才写入要素。
                     <br />
                     <span className="ais-empty-hint">{DETECTOR_HINT[detector]}</span>
                   </>
@@ -1700,99 +2083,122 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
             ) : rows.length === 0 ? (
               <div className="ais-empty">
                 未检出动作分段。常见原因：画面里没有清晰的手、镜头过远、或运动过于连续。
-                <br />可重试，或改用手工分解。
+                <br />可重试，或使用上方“标记起点 / 创建片段”手工补段。
               </div>
             ) : (
-              <table className="ais-table">
-                <thead>
-                  <tr>
-                    <th>
-                      <input type="checkbox" aria-label="全选"
-                        checked={included.length > 0 && included.length === rows.length}
-                        onChange={(e) => setRows((prev) => prev.map((r) => ({ ...r, include: e.target.checked })))} />
-                    </th>
-                    <th>段</th><th>手别</th><th>时间段</th><th>时长</th><th>置信</th><th>提示</th><th>类型</th><th>描述</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {[...rows].sort((a, b) => a.start_ms - b.start_ms).map((r) => (
-                    <Fragment key={r.id}>
-                    <tr className={`${r.include ? '' : 'dim'}${r.overlaps ? ' ov' : ''}${selId === r.id ? ' sel' : ''}`}
-                      onClick={(e) => {
-                        /* 点单元格 = 选中并循环预览该段；点输入框/按钮不抢交互 */
-                        if ((e.target as HTMLElement).tagName === 'TD') startPreview(r);
-                      }}>
-                      <td>
-                        <input type="checkbox" checked={r.include} aria-label={`纳入 ${r.id}`}
-                          onChange={(e) => patch(r.id, { include: e.target.checked })} />
-                      </td>
-                      <td className="mono">{r.id.toUpperCase()}</td>
-                      <td>
-                        {/* v3.59.1 SelectMenu 自绘，根治原生 popup 漂移飞走 */}
-                        <SelectMenu ariaLabel={`${r.id} 手别`}
-                          value={r.hand}
-                          onChange={(v) => patch(r.id, { hand: v as Hand })}
-                          options={[
-                            { value: 'L', label: '左手' },
-                            { value: 'R', label: '右手' },
-                            { value: 'B', label: '双手' },
-                          ]} />
-                      </td>
-                      <td className="mono">{(r.start_ms / 1000).toFixed(1)}–{(r.end_ms / 1000).toFixed(1)}s</td>
-                      <td className="mono">{durOf(r)}s</td>
-                      <td className={r.tier === 'low' ? 'ais-conf-weak' : ''}>
-                        {r.conf.toFixed(2)} · {r.tier === 'high' ? '高' : r.tier === 'mid' ? '中' : '低'}
-                        {r.reason ? `（${r.reason}）` : ''}
-                      </td>
-                      <td className="ais-waste-cell">
-                        {r.waste && r.waste.length
-                          ? r.waste.map((w) => <div className="ais-waste" key={w} title="规则直判提示：AI 只标记，采纳/忽略由你终裁">{w}</div>)
-                          : null}
-                        {r.sop && <div className={`ais-sop sop-${alignRes?.byCand.get(r.id)?.kind ?? 'match'}`} title="SOP 序列对齐结果：只提示不定罪">{r.sop}</div>}
-                        {!r.waste?.length && !r.sop && <span className="muted">—</span>}
-                      </td>
-                      <td>
-                        <input className="aip-inp" value={r.type} onChange={(e) => patch(r.id, { type: e.target.value })}
-                          list="aip-types" aria-label={`${r.id} 类型`} />
-                      </td>
-                      <td>
-                        <input className="aip-inp wide" value={r.desc} onChange={(e) => patchDesc(r.id, e.target.value)}
-                          placeholder="必填：这条动作在做什么" aria-label={`${r.id} 描述`} />
-                      </td>
-                      </tr>
+              <div className="aip-candidate-list">
+                <div className="aip-candidate-bulk">
+                  <label className="aip-opt">
+                    <input type="checkbox" aria-label="全选候选片段"
+                      checked={included.length > 0 && included.length === rows.length}
+                      onChange={(e) => setRows((prev) => prev.map((r) => ({ ...r, include: e.target.checked })))} />
+                    全选纳入写入
+                  </label>
+                  <span className="muted">按片段时间排序；同手重叠会阻止整批写入，请先修正边界。</span>
+                </div>
+                {[...rows].sort((a, b) => a.start_ms - b.start_ms).map((r) => (
+                  <article key={r.id}
+                    className={`aip-candidate${r.include ? '' : ' off'}${r.overlaps ? ' ov' : ''}${selId === r.id ? ' sel' : ''}${r.manual || r.manualSplit ? ' manual' : ''}`}>
+                    <div className="aip-candidate-top">
+                      <input type="checkbox" checked={r.include} aria-label={`纳入 ${r.id}`}
+                        onChange={(e) => patch(r.id, { include: e.target.checked })} />
+                      <button type="button" className="aip-candidate-play" aria-pressed={selId === r.id}
+                        onClick={() => startPreview(r)} title={`循环播放 ${r.id.toUpperCase()}，再次点击可停止`}>
+                        <b className="mono">{r.id.toUpperCase()}</b>
+                        <span className="mono">{formatSeconds(r.start_ms)}–{formatSeconds(r.end_ms)}s</span>
+                        <span>{durOf(r)}s · {HAND_LABEL[r.hand]}</span>
+                        <span className="aip-candidate-play-label">{previewId === r.id ? `循环 ${previewLoop}/${PREVIEW_LOOPS}` : '点击预览'}</span>
+                      </button>
+                      <span className={`aip-candidate-confidence${r.tier === 'low' ? ' weak' : ''}`}>
+                        {r.manualSplit ? '人工拆分' : r.manual ? '人工新增' : `${r.conf.toFixed(2)} · ${r.tier === 'high' ? '高' : r.tier === 'mid' ? '中' : '低'}置信`}
+                        {(r.manualSplit || !r.manual) && r.reason ? ` · ${r.reason}` : ''}
+                      </span>
+                    </div>
+
+                    <div className="aip-candidate-fields">
+                      <div className="aip-candidate-boundaries">
+                        <label className="aip-candidate-field">
+                          手别
+                          <SelectMenu ariaLabel={`${r.id} 手别`}
+                            value={r.hand}
+                            onChange={(v) => patch(r.id, { hand: v as Hand })}
+                            options={[
+                              { value: 'L', label: '左手' },
+                              { value: 'R', label: '右手' },
+                              { value: 'B', label: '双手' },
+                            ]} />
+                        </label>
+                        <label className="aip-candidate-field">
+                          起点（秒）
+                          <input className="aip-inp aip-time-input" type="text" inputMode="decimal"
+                            aria-label={`${r.id} 起点秒数`}
+                            value={boundaryEdit?.id === r.id && boundaryEdit.edge === 'start' ? boundaryEdit.value : formatSeconds(r.start_ms)}
+                            onFocus={() => setBoundaryEdit({ id: r.id, edge: 'start', value: formatSeconds(r.start_ms) })}
+                            onChange={(e) => setBoundaryEdit({ id: r.id, edge: 'start', value: e.target.value })}
+                            onBlur={() => commitBoundaryEdit(r.id, 'start')}
+                            onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }} />
+                        </label>
+                        <label className="aip-candidate-field">
+                          终点（秒）
+                          <input className="aip-inp aip-time-input" type="text" inputMode="decimal"
+                            aria-label={`${r.id} 终点秒数`}
+                            value={boundaryEdit?.id === r.id && boundaryEdit.edge === 'end' ? boundaryEdit.value : formatSeconds(r.end_ms)}
+                            onFocus={() => setBoundaryEdit({ id: r.id, edge: 'end', value: formatSeconds(r.end_ms) })}
+                            onChange={(e) => setBoundaryEdit({ id: r.id, edge: 'end', value: e.target.value })}
+                            onBlur={() => commitBoundaryEdit(r.id, 'end')}
+                            onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }} />
+                        </label>
+                        <label className="aip-candidate-field">
+                          作业类型
+                          <input className="aip-inp aip-type-input" value={r.type}
+                            onChange={(e) => patch(r.id, { type: e.target.value })}
+                            list="aip-types" aria-label={`${r.id} 类型`} />
+                        </label>
+                      </div>
+                      <label className="aip-candidate-field aip-candidate-description">
+                        作业内容
+                        <textarea className="aip-inp aip-desc" value={r.desc} rows={2}
+                          onChange={(e) => patchDesc(r.id, e.target.value)}
+                          placeholder="必填：这条动作在做什么" aria-label={`${r.id} 作业内容`} />
+                      </label>
+                    </div>
+
+                    {(r.waste?.length || r.sop || r.overlaps) ? (
+                      <div className="aip-candidate-notes">
+                        {r.waste?.map((w) => <span className="ais-waste" key={w} title="规则直判提示：AI 只标记，采纳/忽略由你终裁">{w}</span>)}
+                        {r.sop && <span className={`ais-sop sop-${alignRes?.byCand.get(r.id)?.kind ?? 'match'}`} title="SOP 序列对齐结果：只提示不定罪">{r.sop}</span>}
+                        {r.overlaps && <span className="aip-candidate-overlap">与现有要素时间重叠</span>}
+                      </div>
+                    ) : null}
+
                     {strips[r.id] && (
-                      <tr className="ais-strip-tr">
-                        <td colSpan={9}>
-                          <div className="aip-strip-row">
-                            <span className="aip-strip-lbl mono">{r.id.toUpperCase()}</span>
-                            <div className="aip-strip">
-                              {strips[r.id].map((u, i) => {
-                                const t = stripTimesOf(r)[i];
-                                return (
-                                  <img key={i} src={u} alt={`${r.id} 第${i + 1}帧`}
-                                    title={`${(t / 1000).toFixed(2)}s · 点击跳到该帧`}
-                                    onClick={() => {
-                                      stopPreview();
-                                      seekTo(t);
-                                      setSelId(r.id);
-                                    }} />
-                                );
-                              })}
-                            </div>
-                            <button type="button" className="btn sm" aria-label={`${r.id} 证据帧大图`}
-                              title="打开大图证据帧（起始/中间/结束三帧，本机内存展示，不上传）"
-                              onClick={() => void showEvidence(r)}
-                              disabled={evi !== null && evi.id === r.id && evi.urls === null}>
-                              {evi !== null && evi.id === r.id && evi.urls === null ? '抓帧中…' : '放大'}
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
+                      <div className="aip-strip-row aip-candidate-strip">
+                        <span className="aip-strip-lbl mono">片段帧</span>
+                        <div className="aip-strip">
+                          {strips[r.id].map((u, i) => {
+                            const t = stripTimesOf(r)[i];
+                            return (
+                              <img key={i} src={u} alt={`${r.id} 第${i + 1}帧`}
+                                title={`${formatSeconds(t)}s · 点击跳到该帧`}
+                                onClick={() => {
+                                  stopPreview();
+                                  seekTo(t);
+                                  setSelId(r.id);
+                                }} />
+                            );
+                          })}
+                        </div>
+                        <button type="button" className="btn sm" aria-label={`${r.id} 证据帧大图`}
+                          title="打开大图证据帧（起始/中间/结束三帧，本机内存展示，不上传）"
+                          onClick={() => void showEvidence(r)}
+                          disabled={evi !== null && evi.id === r.id && evi.urls === null}>
+                          {evi !== null && evi.id === r.id && evi.urls === null ? '抓帧中…' : '放大证据帧'}
+                        </button>
+                      </div>
                     )}
-                    </Fragment>
-                  ))}
-                </tbody>
-              </table>
+                  </article>
+                ))}
+              </div>
             )}
           </div>
 
@@ -1819,6 +2225,11 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
             <p className="aip-note">
               写入将封存当前版本（v{station?.version}，现有 {existing.length} 条手工要素保持只读）并开新版本 v{(station?.version ?? 1) + (existing.length > 0 ? 1 : 0)} 放入 AI 要素。写入后可在分解工作台切换版本对照精修。AI 不替代 IE 判断。
             </p>
+            {incompleteManualSegments.length > 0 && (
+              <p className="aip-note warn" role="alert">
+                人工新增片段 {incompleteManualSegments.map((r) => r.id.toUpperCase()).join('、')} 尚未填写作业类型或作业内容，补充后才能写入。
+              </p>
+            )}
             <p className="aip-note">
               分析结果每 0.4s 自动暂存在本机浏览器（刷新/切页不丢）；点「写入新版本」才真正入库。
             </p>
@@ -1827,7 +2238,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
             </p>
             {sameHandOverlapMessage && <p className="aip-note warn" role="alert">{sameHandOverlapMessage}</p>}
             {!confirming ? (
-              <button className="btn primary" disabled={included.length === 0 || candidateOverlaps.length > 0 || (existing.length > 0 && !canRetest)}
+              <button className="btn primary" disabled={included.length === 0 || candidateOverlaps.length > 0 || incompleteManualSegments.length > 0 || (existing.length > 0 && !canRetest)}
                 onClick={() => setConfirming(true)}>
                 写入新版本（{included.length} 条）
               </button>
@@ -1839,7 +2250,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
                 <p className="warn">手工数据与 AI 数据分版本隔离，互不覆盖；写入后可在分解工作台「版本」菜单切换查看。</p>
                 <div className="aip-confirm-acts">
                   <button className="btn sm" onClick={() => setConfirming(false)} disabled={saving}>取消</button>
-                  <button className="btn sm primary" onClick={() => void doWrite()} disabled={saving || candidateOverlaps.length > 0}>
+                  <button className="btn sm primary" onClick={() => void doWrite()} disabled={saving || candidateOverlaps.length > 0 || incompleteManualSegments.length > 0}>
                     {saving ? '写入中…' : '确认写入'}
                   </button>
                 </div>

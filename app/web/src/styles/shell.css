@@ -222,10 +222,11 @@
 .sider-mini-line:hover { border-color: var(--steel); color: var(--steel); background: var(--steel-bg); }
 
 /* ---- 工位路由头部：面包屑 + 页签同一行 ---- */
-.station-head { display: flex; align-items: center; gap: 14px; padding: 6px 22px 8px; flex-wrap: wrap; }
+.station-head { display: flex; align-items: center; gap: 14px; padding: 4px 22px; flex-wrap: wrap; }
 .station-head .crumb { padding: 0; margin: 0; max-width: none; width: auto; flex: 1 1 auto; min-width: 0; }
 .station-head .station-tabs { padding: 0; margin: 0; max-width: none; width: auto; flex: 0 0 auto; }
 .station-head .station-tabs a { padding: 4px 12px; font-size: 12.5px; }
+.station-head + main.container:not(.container-wide) { padding-top: 8px; padding-bottom: 24px; }
 
 /* ---- 面包屑 ---- */
 .crumb {
@@ -319,11 +320,6 @@
   content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: var(--red);
 }
 .deny-card h3 { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
-.deny-card .deny-code {
-  font-family: var(--font-mono); font-size: 12px; color: var(--red);
-  background: var(--red-bg); border: 1px solid var(--red-line);
-  border-radius: var(--r-xs); padding: 1px 7px; display: inline-block; margin: 6px 0;
-}
 .deny-card p { color: var(--ink2); font-size: 13px; line-height: 1.7; }
 .deny-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
 

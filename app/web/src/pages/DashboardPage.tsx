@@ -1,4 +1,4 @@
-import { api, type DashboardFilters, type DashboardSummary } from '../api';
+import { type DashboardFilters, type DashboardSummary, type DecompositionTask } from '../api';
 import { useAuth } from '../auth';
 import SelectMenu, { type SelectOption } from '../components/SelectMenu';
 
@@ -9,6 +9,8 @@ interface Props {
   summary: DashboardSummary | null;
   /** 无筛选维度字典（下拉选项源，只随数据变更刷新） */
   dim: DashboardSummary | null;
+  /** 可读的生效分解任务（同一工位可归属多个任务，看板按任务取数） */
+  tasks: DecompositionTask[];
   loading: boolean;
   onChange: (patch: Partial<DashboardFilters>) => void;
   onReset: () => void;
@@ -30,11 +32,13 @@ const fmtTime = (t: string | null) => (t ? t.slice(0, 16).replace('T', ' ') : '�
  * 用户在真实桌面实测「产品类型/项目类型」下拉飞走 → 全部换 SelectMenu 根治。
  * 空值统一 ''（=「全部」），与 DashboardFilters 的 undefined 语义在此转换。
  */
-function DimSelect({ label, value, options, onChange }: {
+function DimSelect({ label, value, options, onChange, allowAll = true }: {
   label: string;
   value: string;
   options: SelectOption[];
   onChange: (v: string) => void;
+  /** false 时不提供「全部」（任务维度必须选一个具体任务） */
+  allowAll?: boolean;
 }) {
   return (
     <label className="filter-item">
@@ -42,8 +46,8 @@ function DimSelect({ label, value, options, onChange }: {
       <SelectMenu
         ariaLabel={`按${label}筛选`}
         value={value}
-        placeholder="全部"
-        options={[{ value: '', label: '全部' }, ...options]}
+        placeholder={allowAll ? '全部' : '请选择'}
+        options={allowAll ? [{ value: '', label: '全部' }, ...options] : options}
         onChange={onChange}
       />
     </label>
@@ -55,9 +59,9 @@ function DimSelect({ label, value, options, onChange }: {
  * 跨公司/跨工艺/跨产品综合视图：筛选条五维联动 → KPI → 五分布 → 产线横评表（平衡率升序）。
  * 铁律：只含聚合指标（计数/均值/汇总），不含工位要素明细；下钻即筛选（无独立公司页）。
  */
-export default function DashboardPage({ filters, summary, dim, loading, onChange, onReset, onOpenLine }: Props) {
+export default function DashboardPage({ filters, summary, dim, tasks, loading, onChange, onReset, onOpenLine }: Props) {
   const { can } = useAuth();
-  const activeCount = Object.values(filters).filter(Boolean).length;
+  const activeCount = Object.entries(filters).filter(([k, v]) => k !== 'task_id' && Boolean(v)).length;
 
   /* 空态分级：全库无数据 → 引导；筛选无数据 → 提示重置 */
   const noDataAtAll = dim != null && dim.kpis.station_count === 0;
@@ -94,6 +98,10 @@ export default function DashboardPage({ filters, summary, dim, loading, onChange
 
       {/* 维度筛选条：五维联动，全部卡片随之重算（v3.59 下拉全部 SelectMenu 自绘，根治原生 popup 漂移） */}
       <div className="filter-bar no-print">
+        {/* 任务维度：同一工位可归属多个生效任务，任务+工位才是取数主键 */}
+        <DimSelect label="任务" value={filters.task_id ?? ''} allowAll={false}
+          options={tasks.map((t) => ({ value: t.task_id, label: `${t.task_no} · ${t.name}` }))}
+          onChange={(v) => onChange({ task_id: v || undefined })} />
         <DimSelect label="大区" value={filters.region ?? ''}
           options={(dim?.by_region ?? []).map((r) => ({ value: r.region, label: r.region }))}
           onChange={(v) => onChange({ region: v || undefined })} />

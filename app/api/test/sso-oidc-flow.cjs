@@ -149,6 +149,18 @@ async function meOf(accessToken) {
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 
+async function adminRequest(method, path, token, body) {
+  const res = await fetch(`${BASE}${path}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${token}`,
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: res.status, body: await res.json().catch(() => null) };
+}
+
 function sha256(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
@@ -197,6 +209,23 @@ async function runDual() {
     assert(tokens.expiresIn === 900 && tokens.tokenType === 'Bearer', '本地令牌应答字段不符');
   });
 
+  await step('中央目录只补齐已有账号的空姓名/邮箱，不覆盖本地维护值', async () => {
+    const { me } = await ssoLogin({
+      mode: 'ok', loginName: 'profilefill', employeeNo: 'E010',
+      displayName: '目录姓名', email: 'profilefill@example.com',
+    });
+    assert(me.username === 'profilefill', '工号命中账号未登录');
+    let row = dbRow("SELECT display_name, email FROM t_user WHERE user_id = 'u_sso_profilefill'");
+    assert(row.display_name === '目录姓名' && row.email === 'profilefill@example.com',
+      `空资料未从中央目录补齐: ${JSON.stringify(row)}`);
+    db().prepare("UPDATE t_user SET display_name = ?, email = ? WHERE user_id = ?")
+      .run('本地维护姓名', 'local@example.com', 'u_sso_profilefill');
+    await ssoLogin({ mode: 'ok', loginName: 'profilefill', employeeNo: 'E010' });
+    row = dbRow("SELECT display_name, email FROM t_user WHERE user_id = 'u_sso_profilefill'");
+    assert(row.display_name === '本地维护姓名' && row.email === 'local@example.com',
+      `SSO 覆盖了本地维护资料: ${JSON.stringify(row)}`);
+  });
+
   await step('首次 SSO 登录绑定工号与来源，D4 不回写角色', async () => {
     const row = dbRow("SELECT auth_source, employee_no FROM t_user WHERE user_id = 'u_ie1'");
     assert(row && row.auth_source === 'oidc', 't_user.auth_source 未标记 oidc');
@@ -236,9 +265,11 @@ async function runDual() {
     });
     assert(me.username === 'ie_new', `UserMap 应解析为 ie_new，实际 ${me.username}`);
     assert(me.ssoEmployeeNo === 'E003', '自动建档未绑定工号 E003');
-    const row = dbRow("SELECT auth_source, status, must_change_pwd FROM t_user WHERE username = 'ie_new'");
+    const row = dbRow("SELECT auth_source, status, must_change_pwd, display_name, email FROM t_user WHERE username = 'ie_new'");
     assert(row && row.auth_source === 'oidc' && row.status === 'active', '自动建档本地行状态不符');
     assert(Number(row.must_change_pwd) === 0, 'D7：自动建档不应要求改密');
+    assert(row.display_name === '新同事' && row.email === 'newie1@example.com',
+      `自动建档基本资料不符: ${JSON.stringify(row)}`);
     const roles = db().prepare(
       "SELECT role_id FROM t_user_role WHERE user_id = (SELECT user_id FROM t_user WHERE username = 'ie_new')",
     ).all();
@@ -359,6 +390,36 @@ async function runDual() {
       body: JSON.stringify({ username: 'sso_register_probe', password: 'Probe12345' }),
     });
     assert(res.status === 403, `期望 403，实际 ${res.status}`);
+  });
+
+  await step('用户管理可补改联系方式，邮箱清空会取消周报并进入缺失筛选', async () => {
+    const admin = await localLogin('admin', '123456');
+    assert(admin.status === 200, `管理员登录失败: ${admin.status}`);
+    const created = await adminRequest('POST', '/admin/users', admin.body.accessToken, {
+      username: 'contacttest', password: 'Contact123', displayName: '原姓名',
+      email: 'contact@example.com', roles: ['viewer'],
+    });
+    assert(created.status === 200, `建测试用户失败: ${created.status}`);
+    assert(created.body.authSource === 'local' && created.body.email === 'contact@example.com',
+      `用户资料应返回来源和邮箱: ${JSON.stringify(created.body)}`);
+    let listed = await adminRequest('GET', '/admin/users?emailStatus=present', admin.body.accessToken);
+    assert(listed.status === 200 && listed.body.users.some((u) => u.userId === created.body.userId),
+      '已登记邮箱筛选未返回测试用户');
+    db().prepare('UPDATE t_user SET task_digest_enabled = 1 WHERE user_id = ?').run(created.body.userId);
+    const patched = await adminRequest('PATCH', `/admin/users/${created.body.userId}`, admin.body.accessToken, {
+      displayName: '更新姓名', email: '',
+    });
+    assert(patched.status === 200 && patched.body.displayName === '更新姓名'
+      && patched.body.email === null && patched.body.taskDigestEnabled === false,
+    `清空邮箱应成功并取消邮件周报: ${JSON.stringify(patched.body)}`);
+    listed = await adminRequest('GET', '/admin/users?emailStatus=missing', admin.body.accessToken);
+    assert(listed.status === 200 && listed.body.users.some((u) => u.userId === created.body.userId)
+      && listed.body.summary.missingEmail >= 1,
+      '未登记邮箱筛选未返回测试用户');
+    const invalid = await adminRequest('PATCH', `/admin/users/${created.body.userId}`, admin.body.accessToken, {
+      email: 'not-an-email',
+    });
+    assert(invalid.status === 400, `非法邮箱应返回 400，实际 ${invalid.status}`);
   });
 
   await step('D11：启动同步按中央 status=0 停用本地账号并吊销 refresh', async () => {

@@ -8,7 +8,7 @@ import { Line } from '../../entities/line.entity';
 import { Element } from '../../entities/element.entity';
 import { NotFoundException, BadRequestException, ForbiddenException, ConflictException } from '@nestjs/common';
 import { round2 } from '../../core/shared/util';
-import { DataScope } from '../../auth/auth-user.interface';
+import { AuthUser, DataScope } from '../../auth/auth-user.interface';
 import { FULL_ACCESS_ROLES } from '../../rbac/full-access';
 import { currentTenantId } from '../../tenant/tenant-context';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
@@ -16,6 +16,7 @@ import { CycleObservation } from '../../entities/cycle-observation.entity';
 import { CycleTemplate } from '../../entities/cycle-template.entity';
 import { CycleTemplateElement } from '../../entities/cycle-template-element.entity';
 import { computeCycleMetrics } from '../elements/cycle-metrics';
+import { randomUUID } from 'node:crypto';
 
 /**
  * 工位服务（MVP stations/service.js 平移示例）。
@@ -223,6 +224,18 @@ export class StationsService {
     return s;
   }
 
+  async assertReadableInTask(stationId: string, user: AuthUser, taskId?: string | null): Promise<Station> {
+    if (!taskId) return this.assertReadable(stationId, user.userId, user.roles, user.dataScope);
+    await this.taskScope.resolve(user, stationId, taskId);
+    return this.get(stationId);
+  }
+
+  async assertWritableInTask(stationId: string, user: AuthUser, taskId?: string | null): Promise<Station> {
+    if (!taskId) return this.assertWritable(stationId, user.userId, user.roles);
+    await this.taskScope.assertWritable(stationId, taskId, user);
+    return this.get(stationId);
+  }
+
   /**
    * v3.55 可见工位 ID 集合（聚合类端点用：看板/产线总览/改善清单）。
    * 与 filterVisible 同口径。返回 null 表示「不限制」（全权角色）。
@@ -293,32 +306,71 @@ export class StationsService {
     return s;
   }
 
-  async create(input: { station_id: string; line_id: string; name: string; tt?: number; operator: string; tenantId: string; ownerUserId?: string }) {
-    if (!/^[A-Za-z0-9]+-ST\d{2}$/.test(input.station_id)) {
+  private isStationUniqueViolation(error: any): boolean {
+    const number = Number(
+      error?.number
+      ?? error?.driverError?.number
+      ?? error?.originalError?.info?.number,
+    );
+    const code = String(error?.code ?? error?.driverError?.code ?? '');
+    const message = String(error?.message ?? error?.driverError?.message ?? '');
+    return number === 2601 || number === 2627
+      || code === 'SQLITE_CONSTRAINT_UNIQUE'
+      || code === 'SQLITE_CONSTRAINT_PRIMARYKEY'
+      || /UNIQUE constraint failed/i.test(message);
+  }
+
+  private async createStation(input: {
+    station_id: string; station_code: string; tenant_id: string; line_id: string; name: string;
+    owner_user_id?: string | null; tt?: number | null; version: number; ct?: number | null;
+    updated_by: string; updated_at: Date; [key: string]: any;
+  }) {
+    try {
+      return await this.repo.create(input as any);
+    } catch (error) {
+      if (!this.isStationUniqueViolation(error)) throw error;
+      const [codeExists, nameExists] = await Promise.all([
+        this.repo.count({
+          tenant_id: input.tenant_id, line_id: input.line_id, station_code: input.station_code,
+        }),
+        this.repo.count({ tenant_id: input.tenant_id, line_id: input.line_id, name: input.name }),
+      ]);
+      if (codeExists > 0) {
+        throw new ConflictException(`产线 ${input.line_id} 下已存在工位编码 ${input.station_code}，请复用现有工位或更换编码`);
+      }
+      if (nameExists > 0) {
+        throw new ConflictException(`产线 ${input.line_id} 下已存在名为「${input.name}」的工位，请复用现有工位或更换名称`);
+      }
+      throw error;
+    }
+  }
+
+  async create(input: { station_code: string; line_id: string; name: string; tt?: number; operator: string; tenantId: string; ownerUserId?: string }) {
+    const stationCode = input.station_code.trim();
+    if (!/^[A-Za-z0-9]+-ST\d{2}$/.test(stationCode)) {
       throw new BadRequestException('工位编码须符合 L01-ST01 / BJFA1-ST01 形式（产线码-ST序号）');
     }
     /* 编码前缀必须与所属产线一致：BJFA1-ST06 只能建在 BJFA1 下，
        避免"输 L30 的编码却挂到当前选中的 L01"这类跨线脏数据（v3.7 修复） */
-    const prefix = input.station_id.split('-')[0];
+    const prefix = stationCode.split('-')[0];
     if (prefix !== input.line_id) {
-      throw new BadRequestException(`工位编码 ${input.station_id} 的产线前缀为 ${prefix}，与所属产线 ${input.line_id} 不一致`);
+      throw new BadRequestException(`工位编码 ${stationCode} 的产线前缀为 ${prefix}，与所属产线 ${input.line_id} 不一致`);
     }
     /* 产线必须先存在（向导里先建线/选线），否则 t_line 会退化成以编码当名称的占位行 */
     const lineExists = await this.lineRepo.count({ tenant_id: input.tenantId, line_id: input.line_id });
     if (lineExists === 0) {
       throw new BadRequestException(`产线 ${input.line_id} 不存在，请先建立该产线（新建分析对象 → 产线 → 新建产线）`);
     }
-    const exists = await this.repo.count({ station_id: input.station_id });
-    if (exists > 0) throw new BadRequestException(`工位 ${input.station_id} 已存在`);
-    // v3.42 同名护栏：同一归属人名下工位名称唯一（跨用户允许同名）
-    if (input.ownerUserId) {
-      const dup = await this.repo.count({ tenant_id: input.tenantId, owner_user_id: input.ownerUserId, name: input.name } as any);
-      if (dup > 0) throw new BadRequestException(`您的名下已有名为「${input.name}」的工位，请换一个名称`);
-    }
-    const station = await this.repo.create({
-      station_id: input.station_id,
+    const exists = await this.repo.count({ tenant_id: input.tenantId, line_id: input.line_id, station_code: stationCode });
+    if (exists > 0) throw new ConflictException(`产线 ${input.line_id} 下已存在工位编码 ${stationCode}，请复用现有工位或更换编码`);
+    const duplicateName = await this.repo.count({ tenant_id: input.tenantId, line_id: input.line_id, name: input.name.trim() });
+    if (duplicateName > 0) throw new ConflictException(`产线 ${input.line_id} 下已存在名为「${input.name.trim()}」的工位，请复用现有工位或更换名称`);
+    const station = await this.createStation({
+      station_id: randomUUID().replace(/-/g, ''),
+      station_code: stationCode,
+      tenant_id: input.tenantId,
       line_id: input.line_id,
-      name: input.name,
+      name: input.name.trim(),
       owner_user_id: input.ownerUserId ?? null,
       tt: input.tt ?? null,
       version: 1,
@@ -351,7 +403,7 @@ export class StationsService {
    * 工位会变成"挂空线"的孤儿（v3.7 踩过：t_line 缺行时驾驶舱退化成编码当名称）。
    */
   async createFromCmc(input: {
-    cmc_line_id: number; station_id?: string; program_number?: string; name: string; tt?: number;
+    cmc_line_id: number; station_code?: string; program_number?: string; name: string; tt?: number;
     operator: string; tenantId: string; ownerUserId?: string;
   }) {
     /* 1) 产线：CMC 实时校验（停用/不存在一律拒绝，宁缺勿错） */
@@ -393,28 +445,40 @@ export class StationsService {
     /* 3) 工位编码：v3.22 用户可手动维护（如 PA10），为空则按 {CMC产线码}-ST{两位序号} 自动生成。
        两种路径统一过校验：格式（L01-ST01/BJFA1-ST01/PA10 兼容）+ 前缀一致 + 唯一性。
        前缀校验放宽：手动编码允许不带产线码前缀（PA10 这类现场习称），但带前缀时必须一致。 */
-    let stationId: string;
-    if (input.station_id) {
-      stationId = input.station_id;
-      if (!/^[A-Za-z0-9][A-Za-z0-9\-_]{1,31}$/.test(stationId)) {
-        throw new BadRequestException(`工位编码 ${stationId} 仅允许字母/数字/短横/下划线，2~32 位`);
+    let stationCode: string;
+    if (input.station_code) {
+      stationCode = input.station_code.trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9\-_]{1,31}$/.test(stationCode)) {
+        throw new BadRequestException(`工位编码 ${stationCode} 仅允许字母/数字/短横/下划线，2~32 位`);
       }
-      const dashPrefix = stationId.includes('-') ? stationId.split('-')[0] : null;
+      const dashPrefix = stationCode.includes('-') ? stationCode.split('-')[0] : null;
       if (dashPrefix && dashPrefix !== line.code) {
-        throw new BadRequestException(`工位编码 ${stationId} 的产线前缀 ${dashPrefix} 与所属产线 ${line.code} 不一致`);
+        throw new BadRequestException(`工位编码 ${stationCode} 的产线前缀 ${dashPrefix} 与所属产线 ${line.code} 不一致`);
       }
     } else {
-      const siblings = (await this.repo.find({ line_id: line.code } as any, { order: { station_id: 'DESC' } as any })) as any[];
+      const siblings = await this.repo.find(
+        { tenant_id: input.tenantId, line_id: line.code } as any,
+        { order: { station_code: 'DESC' } as any },
+      );
       let maxSeq = 0;
       for (const s of siblings) {
-        const m = /^.*-ST(\d{2})$/.exec(s.station_id);
+        const m = /^.*-ST(\d{2})$/.exec(s.station_code);
         if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
       }
       if (maxSeq >= 99) throw new BadRequestException(`产线 ${line.code} 下工位序号已满（ST01~ST99）`);
-      stationId = `${line.code}-ST${String(maxSeq + 1).padStart(2, '0')}`;
+      stationCode = `${line.code}-ST${String(maxSeq + 1).padStart(2, '0')}`;
     }
-    const exists = await this.repo.count({ station_id: stationId });
-    if (exists > 0) throw new BadRequestException(`工位 ${stationId} 已存在`);
+    const codeExists = await this.repo.count({
+      tenant_id: input.tenantId, line_id: line.code, station_code: stationCode,
+    });
+    if (codeExists > 0) {
+      throw new ConflictException(`产线 ${line.code} 下已存在工位编码 ${stationCode}，请复用现有工位或更换编码`);
+    }
+    const stationName = input.name.trim();
+    const nameExists = await this.repo.count({ tenant_id: input.tenantId, line_id: line.code, name: stationName });
+    if (nameExists > 0) {
+      throw new ConflictException(`产线 ${line.code} 下已存在名为「${stationName}」的工位，请复用现有工位或更换名称`);
+    }
 
     /* 4) 本地快照：产线行（upsert）+ 项目行（upsert）——CMC 变了下次创建自动刷新覆盖 */
     const processCn = ({ FA: '装配', bonding: '焊接', IHE: '测试', IHR: '测试', Tailgate: '其他' } as Record<string, string>)[line.process_type] ?? line.process_type ?? '其他';
@@ -441,11 +505,12 @@ export class StationsService {
     }
 
     /* 5) 工位主记录 */
-    const station = await this.repo.create({
-      station_id: stationId,
+    const station = await this.createStation({
+      station_id: randomUUID().replace(/-/g, ''),
+      station_code: stationCode,
       tenant_id: input.tenantId,
       line_id: line.code,
-      name: input.name,
+      name: stationName,
       owner_user_id: input.ownerUserId ?? null,
       tt: input.tt ?? null,
       version: 1,
@@ -461,10 +526,11 @@ export class StationsService {
   async patch(stationId: string, patch: { name?: string; tt?: number; roi?: string | null; roi_zones?: string | null; sop_steps?: string | null; operator: string }, actor?: { userId: string; roles: string[] }) {
     if (actor) await this.assertWritable(stationId, actor.userId, actor.roles);
     const s = await this.get(stationId);
-    // v3.42 同名护栏：改名后不得与归属人名下其他工位重名
-    if (patch.name !== undefined && patch.name !== s.name && s.owner_user_id) {
-      const dup = await this.repo.count({ tenant_id: s.tenant_id, owner_user_id: s.owner_user_id, name: patch.name } as any);
-      if (dup > 0) throw new BadRequestException(`您的名下已有名为「${patch.name}」的工位，请换一个名称`);
+    if (patch.name !== undefined && patch.name.trim() !== s.name) {
+      const dup = await this.ds.getRepository(Station).count({
+        where: { tenant_id: s.tenant_id, line_id: s.line_id, name: patch.name.trim() },
+      } as any);
+      if (dup > 0) throw new ConflictException(`产线 ${s.line_id} 下已存在名为「${patch.name.trim()}」的工位`);
     }
     // v3.43 ROI：结构 {"x","y","w","h"} 归一化 0–1，x+w≤1、y+h≤1；null=清除标定
     let roi = s.roi;
@@ -497,7 +563,7 @@ export class StationsService {
       sopSteps = this.validateSopSteps(patch.sop_steps);
     }
     const n = await this.repo.update({ station_id: stationId }, {
-      name: patch.name ?? s.name,
+      name: patch.name?.trim() ?? s.name,
       tt: patch.tt ?? s.tt,
       roi,
       roi_zones: roiZones,

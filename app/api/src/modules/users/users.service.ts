@@ -33,7 +33,7 @@ export interface UpdateUserInput {
 }
 /** v3.58：列表筛选（角色维度 + 资质状态维度） */
 export interface ListUserQuery {
-  status?: string; keyword?: string; department?: string; role?: string; certStatus?: string;
+  status?: string; keyword?: string; department?: string; role?: string; certStatus?: string; emailStatus?: string;
 }
 
 /**
@@ -52,13 +52,16 @@ export class UsersService {
   ) {}
 
   /**
-   * 用户列表（DEFAULT 租户，含角色聚合；status/keyword/department/role/certStatus 可选过滤）。
+   * 用户列表（DEFAULT 租户，含角色聚合；支持身份、组织、资质及邮箱完整度筛选）。
    * v3.58 增 summary：按状态/角色/部门计数 + 资质临期人数——回答「现在有多少人待审批、
    * 多少人的方法资质快到期」，对应行业软件「多站点组织维度 + 方法认证有效期」的人员台账。
    */
   async list(query: ListUserQuery): Promise<{
     users: any[]; pendingCount: number; departments: string[];
-    summary: { byStatus: any[]; byRole: any[]; byDepartment: any[]; certExpiring: number; total: number };
+    summary: {
+      byStatus: any[]; byRole: any[]; byDepartment: any[];
+      certExpiring: number; certExpired: number; missingEmail: number; total: number;
+    };
   }> {
     const users = (await this.ds.getRepository('t_user').find({
       where: { tenant_id: SCOPE_TENANT },
@@ -75,10 +78,13 @@ export class UsersService {
       rows = rows.filter((u) =>
         u.username.toLowerCase().includes(kw)
         || (u.display_name ?? '').toLowerCase().includes(kw)
+        || (u.email ?? '').toLowerCase().includes(kw)
         || (u.employee_no ?? '').toLowerCase().includes(kw)
         || (u.department ?? '').toLowerCase().includes(kw)
         || (u.position ?? '').toLowerCase().includes(kw));
     }
+    if (query.emailStatus === 'missing') rows = rows.filter((u) => !String(u.email ?? '').trim());
+    if (query.emailStatus === 'present') rows = rows.filter((u) => Boolean(String(u.email ?? '').trim()));
     // 角色聚合：对全量用户一次查绑定后内存映射（内网工具用户量小；汇总需覆盖未过滤全集）
     const roleMap = await this.roleCodesOf(users.map((u) => u.user_id));
     // 角色 / 资质筛选需在聚合之后执行
@@ -152,6 +158,7 @@ export class UsersService {
         .sort((a, b) => b.count - a.count),
       certExpiring: users.filter((u) => certStatusOf(u.cert_level, u.cert_expires_at) === 'expiring').length,
       certExpired: users.filter((u) => certStatusOf(u.cert_level, u.cert_expires_at) === 'expired').length,
+      missingEmail: users.filter((u) => !String(u.email ?? '').trim()).length,
       total: users.length,
     };
   }
@@ -267,6 +274,8 @@ export class UsersService {
     return {
       userId: u.user_id, username: u.username, displayName: u.display_name,
       email: u.email ?? null, status: u.status, mustChangePwd: Number(u.must_change_pwd) === 1,
+      authSource: u.auth_source === 'oidc' ? 'oidc' : 'local',
+      taskDigestEnabled: Number(u.task_digest_enabled) === 1,
       roles, createdAt: u.created_at,
       // v3.50 人员档案 + 数据范围 + 方法资质
       department: u.department ?? null, position: u.position ?? null, employeeNo: u.employee_no ?? null,
@@ -321,6 +330,7 @@ export class UsersService {
       const email = dto.email.trim() || null;
       if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new BadRequestException('邮箱格式不正确');
       patch.email = email;
+      if (!email && Number(u.task_digest_enabled) === 1) patch.task_digest_enabled = 0;
     }
     if (dto.status !== undefined) {
       if (!['active', 'disabled'].includes(dto.status)) {
@@ -341,6 +351,7 @@ export class UsersService {
     }
     const before = {
       display_name: u.display_name, email: u.email, status: u.status,
+      task_digest_enabled: u.task_digest_enabled,
       department: u.department, position: u.position, employee_no: u.employee_no,
       data_scope: u.data_scope, cert_level: u.cert_level,
     };

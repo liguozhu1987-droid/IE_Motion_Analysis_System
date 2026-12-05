@@ -74,6 +74,18 @@ export class DerivativeWorkerService implements OnModuleInit, OnModuleDestroy {
    */
   private warnUnconfiguredParams(): void {
     const c = this.capacity;
+    if (!c.sourceMaxGbConfigured) {
+      this.log.warn(
+        `VIDEO_SOURCE_MAX_GB 未显式配置${c.sourceMaxGbRaw ? `（当前值 "${c.sourceMaxGbRaw}" 非法）` : ''}：`
+        + `源视频上限使用${c.sourceMaxGb == null ? '无效' : `用户确认的 ${c.sourceMaxGb}GB`}配置；非法值会拒绝上传。`,
+      );
+    }
+    if (!c.minFreeGbConfigured) {
+      this.log.warn(
+        `VIDEO_MIN_FREE_GB 未显式配置${c.minFreeGbRaw ? `（当前值 "${c.minFreeGbRaw}" 非法）` : ''}：`
+        + `最低空闲空间使用${c.minFreeGb == null ? '无效' : `用户确认的 ${c.minFreeGb}GB`}配置；非法值会拒绝上传。`,
+      );
+    }
     if (!c.maxGbConfigured) {
       this.log.warn(
         `VIDEO_DERIVED_MAX_GB 未配置${c.maxGbRaw ? `（当前值 "${c.maxGbRaw}" 非法）` : ''}：`

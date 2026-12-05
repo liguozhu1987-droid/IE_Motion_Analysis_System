@@ -79,6 +79,15 @@ export default function AiUsagePage() {
     if (applied === INITIAL_FILTERS && page === 1) void load();
   };
   const lines = useMemo(() => [...new Set(stations.map((s) => s.line_id))].sort(), [stations]);
+  const stationCodeById = useMemo(
+    () => new Map(stations.map((station) => [station.station_id, station.station_code ?? station.station_id])),
+    [stations],
+  );
+  const stationLabel = (stationId: string | null, stationName: string | null) => {
+    const code = stationId ? stationCodeById.get(stationId) ?? stationId : null;
+    if (code && stationName) return `${code} · ${stationName}`;
+    return code ?? stationName ?? '—';
+  };
   const stationOptions = stations.filter((s) => !draft.line_id || s.line_id === draft.line_id);
   const pageCount = data ? Math.max(1, Math.ceil(data.total_rows / data.page_size)) : 1;
   const groups = data?.group_by ?? applied.group_by.split(',');
@@ -106,7 +115,7 @@ export default function AiUsagePage() {
           options={lines.map((line) => ({ value: line, label: line }))}
           onChange={(line_id) => patch({ line_id, station_id: '' })} />
         <FilterSelect label="工位" value={draft.station_id} width={190}
-          options={stationOptions.map((s) => ({ value: s.station_id, label: `${s.station_id} · ${s.name}` }))}
+          options={stationOptions.map((s) => ({ value: s.station_id, label: `${s.station_code ?? s.station_id} · ${s.name}` }))}
           onChange={(station_id) => patch({ station_id })} />
         <FilterSelect label="功能" value={draft.feature} width={160}
           options={Object.entries(FEATURE_LABEL).map(([value, label]) => ({ value, label }))}
@@ -154,7 +163,7 @@ export default function AiUsagePage() {
                     <tr key={JSON.stringify([row.user_id, row.line_id, row.station_id, row.feature, row.model])}>
                       <td>{groups.includes('user') ? (row.display_name || row.username || row.user_id || '—') : '全部'}</td>
                       <td>{groups.includes('line') ? (row.line_name ? `${row.line_id} · ${row.line_name}` : row.line_id || '—') : '全部'}</td>
-                      <td>{groups.includes('station') ? (row.station_name ? `${row.station_id} · ${row.station_name}` : row.station_id || '—') : '全部'}</td>
+                      <td>{groups.includes('station') ? stationLabel(row.station_id, row.station_name) : '全部'}</td>
                       <td>{row.feature ? FEATURE_LABEL[row.feature] ?? row.feature : '全部'}</td>
                       <td className="num">{number(row.batch_count)}</td>
                       <td className="num">{number(row.api_call_count)}{row.legacy_batch_count > 0 && <span className="usage-cell-note">＋历史</span>}</td>

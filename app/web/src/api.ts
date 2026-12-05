@@ -342,6 +342,14 @@ export interface TaskStationLink {
     ct: number;
   }[];
 }
+export interface TaskStationCandidate {
+  station_id: string;
+  station_code: string;
+  line_id: string;
+  name: string;
+  tt: number | null;
+  version: number;
+}
 export interface TaskDetail extends DecompositionTask { stations: TaskStationLink[] }
 export interface CreateTaskPayload {
   line_id: string; name: string;
@@ -351,7 +359,7 @@ export interface CreateTaskPayload {
 
 /** 工位实体（后端原样返回；统计字段由前端用线分析/建议接口补齐） */
 export interface Station {
-  station_id: string; line_id: string; name: string;
+  station_id: string; station_code?: string; line_id: string; name: string;
   ct: number | null; tt: number | null; version: number;
   updated_by: string | null; updated_at: string | null;
   created_by: string | null; created_at: string; tenant_id: string;
@@ -471,13 +479,13 @@ export interface MotionDetailRow {
   directions: string[];
 }
 export interface LineRow {
-  seq_no: number; station_id: string; name: string; version: number;
+  seq_no: number; station_id: string; station_code?: string; name: string; version: number;
   ct_s: number; tt_s: number; va_s: number; rnva_s: number; nva_s: number; va_pct: number;
   element_count: number; outlier_count: number; waste_count: number; is_bottleneck: boolean;
 }
 export interface LineAnalysis {
   line_id: string; tt_s: number; station_count: number; balance_rate: number; rows: LineRow[];
-  bottleneck: { station_id: string; name: string; ct_s: number; tt_s: number; gap_s: number; va_pct: number; waste_count: number }[];
+  bottleneck: { station_id: string; station_code?: string; name: string; ct_s: number; tt_s: number; gap_s: number; va_pct: number; waste_count: number }[];
   totals: { ct_s: number; va_s: number; rnva_s: number; nva_s: number; outlier_count: number };
   element_source?: 'all' | 'manual' | 'ai_assisted';
   task_scope?: { task_id: string | null; task_no: string | null; source: 'explicit' | 'inherited' | 'legacy-fallback' | 'none'; fallback: boolean };
@@ -520,6 +528,8 @@ export interface LinesSummary {
 
 export interface DashboardFilters {
   region?: string; company?: string; process?: string; product_type?: string; project?: string;
+  /** 分解任务（同一工位可归属多个生效任务，看板按任务取数；缺省取最新任务） */
+  task_id?: string;
 }
 export interface DashboardLineRow {
   line_id: string; line_name: string; tenant_id: string; company: string; region: string;
@@ -557,7 +567,7 @@ export interface SuggestResult {
   note: string | null; rule_versions: { ecrsa_map: number };
 }
 export interface Improvement {
-  imp_id: string; station_id: string; task_id?: string | null; case_id?: string | null; element_ids: string; waste_type: string; method: string; measure: string;
+  imp_id: string; station_id: string; station_code?: string | null; task_id?: string | null; case_id?: string | null; element_ids: string; waste_type: string; method: string; measure: string;
   /** 建议来源：rule / ai / manual */
   source?: string | null;
   /** 涉及要素的来源线（按 element_ids 反查；混合/缺失为 null） */
@@ -579,7 +589,7 @@ export interface AdoptPayload {
   confirmations?: { quality?: { name: string; date?: string }; ergonomics?: { name: string; date?: string } };
 }
 export interface SuggestionReport {
-  header: { station_id: string; station_name: string; line_id: string; version: number; imp_id: string; generated_at: string; generated_by: string };
+  header: { station_id: string; station_code?: string; station_name: string; line_id: string; version: number; imp_id: string; generated_at: string; generated_by: string };
   problem: {
     waste_type: string; measure: string;
     involved: { seq: number; type: string; desc: string; std_time: number; va_class: string; source?: string; bol_version?: number }[];
@@ -598,7 +608,7 @@ export interface CompareBenefit {
   annual_yuan: number; formula: string; configured_by: string | null; configured_at: string | null;
 }
 export interface CompareResult {
-  station: { station_id: string; name: string; line_id: string; tt_s: number };
+  station: { station_id: string; station_code?: string; name: string; line_id: string; tt_s: number };
   /** v3.67：本次对比所属来源线；AI/手工不混合 */
   source_line?: 'manual' | 'ai' | 'mixed';
   available_lines?: {
@@ -665,6 +675,7 @@ export const RULE_META: Record<string, { name: string; desc: string }> = {
 export interface AdminUserVo {
   userId: string; username: string; displayName: string; email: string | null;
   status: string; mustChangePwd: boolean; roles: string[]; createdAt: string;
+  authSource: 'local' | 'oidc'; taskDigestEnabled: boolean;
   /** v3.50 人员档案 + 数据范围 + 方法资质 */
   department: string | null; position: string | null; employeeNo: string | null;
   dataScope: 'own' | 'line' | 'tenant' | 'all';
@@ -677,7 +688,7 @@ export interface UserSummaryVo {
   byStatus: { status: string; count: number }[];
   byRole: { code: string; count: number }[];
   byDepartment: { department: string; count: number }[];
-  certExpiring: number; certExpired: number; total: number;
+  certExpiring: number; certExpired: number; missingEmail: number; total: number;
 }
 export interface AdminRoleVo {
   roleId: string; code: string; name: string; description: string | null;
@@ -823,8 +834,9 @@ export const api = {
 
   /* 工位 */
   stations: (lineId?: string) => get<Station[]>(`/stations${lineId ? `?line_id=${encodeURIComponent(lineId)}` : ''}`),
-  station: (id: string) => get<Station>(`/stations/${encodeURIComponent(id)}`),
-  createStation: (payload: { station_id: string; line_id: string; name: string; tt?: number }, taskId?: string | null) =>
+  station: (id: string, taskId?: string | null) =>
+    get<Station>(taskQuery(`/stations/${encodeURIComponent(id)}`, taskId)),
+  createStation: (payload: { station_code: string; line_id: string; name: string; tt?: number }, taskId?: string | null) =>
     post<Station>('/stations', taskBody(payload, taskId)),
   updateStation: (id: string, payload: { name?: string; tt?: number; roi?: string | null; roi_zones?: string | null; sop_steps?: string | null }) =>
     patch<Station>(`/stations/${encodeURIComponent(id)}`, payload),
@@ -916,6 +928,11 @@ export const api = {
   transferTaskOwner: (id: string, owner_user_id: string) =>
     patch<TaskDetail>(`/tasks/${encodeURIComponent(id)}/owner`, { owner_user_id }),
   createTask: (p: CreateTaskPayload) => post<TaskDetail>('/tasks', p),
+  taskStationCandidates: (lineId: string, taskId?: string | null) =>
+    get<TaskStationCandidate[]>(taskQuery(
+      `/tasks/station-candidates?line_id=${encodeURIComponent(lineId)}`,
+      taskId,
+    )),
   startTask: (id: string) => post<TaskDetail>(`/tasks/${encodeURIComponent(id)}/start`, {}),
   completeTask: (id: string) => post<TaskDetail>(`/tasks/${encodeURIComponent(id)}/complete`, {}),
   archiveTask: (id: string) => post<TaskDetail>(`/tasks/${encodeURIComponent(id)}/archive`, {}),
@@ -1013,8 +1030,8 @@ export const api = {
       get<{ program_number: string; name: string; customer: string | null; phase: string | null; product_group: string | null; ct_standard: number | null; allocation_ratio: number | null }[]>(
         `/cmc/lines/${cmcLineId}/projects`),
   },
-  /** 自 CMC 创建分析工位：基础信息实时取自 CMC；v3.22 station_id 可手动维护（缺省自动生成） */
-  createStationFromCmc: (payload: { cmc_line_id: number; station_id?: string; program_number?: string; name: string; tt?: number }, taskId?: string | null) =>
+  /** 自 CMC 创建分析工位：业务编码可按产线重复；station_id 由服务端生成内部 ID */
+  createStationFromCmc: (payload: { cmc_line_id: number; station_code?: string; program_number?: string; name: string; tt?: number }, taskId?: string | null) =>
     post<Station & { program_number: string | null; cmc_line_id: number | null }>('/stations/from-cmc', taskBody(payload, taskId)),
 
   /* 建议 */
@@ -1338,7 +1355,7 @@ export const api = {
 
   /* 用户管理（sys_admin，user:read / user:write） */
   adminUsers: (query: {
-    status?: string; keyword?: string; department?: string; role?: string; certStatus?: string;
+    status?: string; keyword?: string; department?: string; role?: string; certStatus?: string; emailStatus?: string;
   } = {}) => {
     const qs = new URLSearchParams(
       Object.entries(query).filter(([, v]) => Boolean(v)) as [string, string][],
@@ -2017,11 +2034,11 @@ export interface AiWasteLatestResult extends AiWasteBatchVo {
   /** 当前版本该来源子集 CT（服务端现场复算的只读值；无批时缺省） */
   ct?: number;
   /**
-   * v3.48 来源可用性：当前版本各来源线的非异常要素数。
+   * v3.48 来源可用性：当前任务/版本各来源线的非异常可分析要素数；读取失败为 null，避免误报为 0。
    * 空态时据此提示「切换到有数据的那条线」——修复手工分解工位落在默认 AI 线页签
    * 看到空列表却无处可点的问题（BJFA1/ST010 实测）。
    */
-  source_availability?: { manual: number; ai_assisted: number };
+  source_availability?: { manual: number | null; ai_assisted: number | null };
   /** 识别结果摘要（P1-3：数字全部服务端口径汇总，前端零计算） */
   summary?: AiWasteSummary;
   cycle_confidence_context?: AiWasteCycleConfidenceContext;

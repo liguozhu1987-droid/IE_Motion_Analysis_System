@@ -5,7 +5,6 @@ import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { CurrentUser } from '../../rbac/current-user.decorator';
 import { AuthUser } from '../../auth/auth-user.interface';
 import { StationsService } from '../stations/stations.service';
-import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 
 /**
  * 改善闭环 Case 接口（阶段 1）。
@@ -17,7 +16,6 @@ export class StationCasesController {
   constructor(
     private readonly cases: ImprovementCasesService,
     private readonly stations: StationsService,
-    private readonly taskScope: TaskScopeService,
   ) {}
 
   @Get()
@@ -31,7 +29,7 @@ export class StationCasesController {
     @Query('producer') producer?: string,
     @Query('limit') limit?: string,
   ) {
-    await this.stations.assertReadable(id, user.userId, user.roles, user.dataScope);
+    await this.stations.assertReadableInTask(id, user, taskId);
     return this.cases.list(id, { task_id: taskId, element_source: elementSource, status, producer, limit: Number(limit) });
   }
 
@@ -43,9 +41,8 @@ export class StationCasesController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.stations.assertWritable(id, user.userId, user.roles);
     const selectedTaskId = body.task_id ?? taskId;
-    await this.taskScope.assertWritable(id, selectedTaskId);
+    await this.stations.assertWritableInTask(id, user, selectedTaskId);
     return this.cases.create(id, { ...body, task_id: selectedTaskId }, user.username);
   }
 
@@ -59,8 +56,7 @@ export class StationCasesController {
     @Query('source') source?: string,
     @Query('task_id') taskId?: string,
   ) {
-    await this.stations.assertWritable(id, user.userId, user.roles);
-    await this.taskScope.assertWritable(id, taskId);
+    await this.stations.assertWritableInTask(id, user, taskId);
     return this.cases.createFromRule(id, String(source ?? ''), taskId, user.username);
   }
 
@@ -74,9 +70,8 @@ export class StationCasesController {
     @CurrentUser() user: AuthUser,
     @Query('task_id') taskId?: string,
   ) {
-    await this.stations.assertWritable(id, user.userId, user.roles);
     const selectedTaskId = body.task_id ?? taskId;
-    await this.taskScope.assertWritable(id, selectedTaskId);
+    await this.stations.assertWritableInTask(id, user, selectedTaskId);
     return this.cases.promote(id, { ...body, task_id: selectedTaskId }, user.username);
   }
 
@@ -90,8 +85,7 @@ export class StationCasesController {
     @Query('task_id') taskId?: string,
     @Query('element_source') elementSource?: string,
   ) {
-    await this.stations.assertWritable(id, user.userId, user.roles);
-    await this.taskScope.assertWritable(id, taskId);
+    await this.stations.assertWritableInTask(id, user, taskId);
     return this.cases.rescore(id, taskId, elementSource);
   }
 }
@@ -101,13 +95,11 @@ export class ImprovementCasesController {
   constructor(
     private readonly cases: ImprovementCasesService,
     private readonly stations: StationsService,
-    private readonly taskScope: TaskScopeService,
   ) {}
 
   private async assertWritable(caseId: string, user: AuthUser) {
     const stationId = await this.cases.stationIdOf(caseId);
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
-    await this.taskScope.assertWritable(stationId, await this.cases.taskIdOf(caseId));
+    await this.stations.assertWritableInTask(stationId, user, await this.cases.taskIdOf(caseId));
   }
 
   /** 拒绝原因汇总（可先按工位过滤；跨工位查询仅返回本租户聚合，不泄露明细） */
@@ -119,7 +111,8 @@ export class ImprovementCasesController {
     @Query('task_id') taskId?: string,
     @Query('element_source') elementSource?: string,
   ) {
-    if (stationId) await this.stations.assertReadable(stationId, user.userId, user.roles, user.dataScope);
+    if (taskId) await this.cases.assertTaskReadable(taskId, user);
+    if (stationId) await this.stations.assertReadableInTask(stationId, user, taskId);
     return this.cases.rejectSummary({ station_id: stationId, task_id: taskId, element_source: elementSource });
   }
 
@@ -127,7 +120,7 @@ export class ImprovementCasesController {
   @RequirePermission('suggestion:generate')
   async detail(@Param('id') id: string, @CurrentUser() user: AuthUser) {
     const stationId = await this.cases.stationIdOf(id);
-    await this.stations.assertReadable(stationId, user.userId, user.roles, user.dataScope);
+    await this.stations.assertReadableInTask(stationId, user, await this.cases.taskIdOf(id));
     return this.cases.detail(id);
   }
 

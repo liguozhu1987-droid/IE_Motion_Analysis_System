@@ -5,7 +5,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'node:crypto';
 import { VideoDerivative } from '../../entities/video-derivative.entity';
+import { VideoAsset } from '../../entities/video-asset.entity';
 import { dirBytes, diskGuardRuntime, loadCapacityConfig } from './derivative-capacity';
+import { readAvailableBytes, readSourceVideoFiles } from './video-storage-capacity';
 import { retentionRuntime } from '../../core/alert/alert-runtime';
 
 /** 派生类型（SPEC-VID-P0 §3） */
@@ -146,9 +148,42 @@ export class DerivativeService {
     const c = loadCapacityConfig();
     const root = this.rootOf();
     const bytes = fs.existsSync(root) ? dirBytes(root) : 0;
+    const sourceRoot = path.resolve(process.cwd(), 'storage', 'videos');
+    const sourceFiles = readSourceVideoFiles(sourceRoot);
+    const sourceBytes = sourceFiles.reduce((sum, file) => sum + file.size, 0);
+    const freeBytes = readAvailableBytes(sourceRoot);
     const proxyReady = await this.repo().count({ where: { kind: 'proxy', status: 'ready' } as any }).catch(() => 0);
     const proxyEvicted = await this.repo().count({ where: { kind: 'proxy', status: 'evicted' } as any }).catch(() => 0);
+    let orphanSourceCount: number | null = null;
+    let orphanSourceBytes: number | null = null;
+    let orphanInventoryAvailable = false;
+    try {
+      const assets = await this.ds.getRepository(VideoAsset).find({ select: ['file_name'] } as any) as any[];
+      const registeredNames = new Set(assets.map((asset) => asset.file_name));
+      const orphans = sourceFiles.filter((file) => !registeredNames.has(file.name));
+      orphanSourceCount = orphans.length;
+      orphanSourceBytes = orphans.reduce((sum, file) => sum + file.size, 0);
+      orphanInventoryAvailable = true;
+    } catch (e) {
+      this.log.warn(`源视频孤儿只读盘点不可用（资产登记查询失败）: ${(e as Error).message}`);
+    }
     return {
+      source_bytes: sourceBytes,
+      source_gb: Number((sourceBytes / 1024 ** 3).toFixed(3)),
+      source_max_gb: c.sourceMaxGb,
+      source_max_gb_configured: c.sourceMaxGbConfigured,
+      source_max_gb_raw: c.sourceMaxGbRaw || null,
+      source_limit_reached: c.sourceMaxGb == null ? null : sourceBytes >= c.sourceMaxGb * 1024 ** 3,
+      minimum_free_gb: c.minFreeGb,
+      minimum_free_gb_configured: c.minFreeGbConfigured,
+      minimum_free_gb_raw: c.minFreeGbRaw || null,
+      available_bytes: freeBytes,
+      available_gb: Number((freeBytes / 1024 ** 3).toFixed(3)),
+      low_disk_blocked: c.minFreeGb == null ? null : freeBytes < c.minFreeGb * 1024 ** 3,
+      orphan_inventory_available: orphanInventoryAvailable,
+      orphan_source_count: orphanSourceCount,
+      orphan_source_bytes: orphanSourceBytes,
+      orphan_source_gb: orphanSourceBytes == null ? null : Number((orphanSourceBytes / 1024 ** 3).toFixed(3)),
       max_gb: c.maxGb,
       max_gb_configured: c.maxGbConfigured,
       max_gb_raw: c.maxGbRaw || null,

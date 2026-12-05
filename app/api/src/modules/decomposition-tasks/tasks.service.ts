@@ -13,6 +13,7 @@ import { Element } from '../../entities/element.entity';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
 import { Improvement } from '../../entities/improvement.entity';
 import { ImprovementCase } from '../../entities/improvement-case.entity';
+import { Line } from '../../entities/line.entity';
 import { Station } from '../../entities/station.entity';
 import { AiSuggestionBatch } from '../ai-suggest/entities/ai-suggestion-batch.entity';
 import { AiWasteBatch } from '../ai-waste/entities/ai-waste-batch.entity';
@@ -246,7 +247,13 @@ export class TasksService {
       ? await this.ds.getRepository(Station).find({ where: { tenant_id: user.tenantId, station_id: In(stationIds) } as any })
       : [];
     const visible = await this.stations.filterVisible(candidates as any, user.userId, user.roles, user.dataScope, user.tenantId);
-    const visibleStationIds = new Set(visible.map((station: any) => String(station.station_id)));
+    const taskScopedIds = new Set(links
+      .filter((link) => rows.some((task) => task.task_id === link.task_id && task.round_type !== 'legacy'))
+      .map((link) => String(link.station_id)));
+    const visibleStationIds = new Set([
+      ...visible.map((station: any) => String(station.station_id)),
+      ...taskScopedIds,
+    ]);
     const countBy = new Map<string, number>();
     for (const link of links) {
       if (visibleStationIds.has(String(link.station_id))) {
@@ -323,12 +330,11 @@ export class TasksService {
             href: taskHref,
           });
         } else if (undecomposed.length > 0) {
-          const stationId = undecomposed[0].station_id;
           todoItems.push({
             kind: 'decompose',
             label: canOperate ? '完成工位分解' : '查看工位分解',
             count: undecomposed.length,
-            href: `#/workbench/${encodeURIComponent(stationId)}?task_id=${encodeURIComponent(task.task_id)}`,
+            href: taskHref,
           });
         }
         if (pendingCaseCount > 0 && orderedCases[0]) {
@@ -337,14 +343,14 @@ export class TasksService {
             label: '查看待审改善项',
             count: pendingCaseCount,
             due_date: caseDueDate(orderedCases[0].earliest_due),
-            href: `#/cases/${encodeURIComponent(orderedCases[0].station_id)}?task_id=${encodeURIComponent(task.task_id)}`,
+            href: taskHref,
           });
         }
         if (taskLinks.length > 0 && undecomposed.length === 0 && pendingCaseCount === 0) {
           todoItems.push({
             kind: 'analysis',
             label: '查看任务分析',
-            href: `#/line-analysis/${encodeURIComponent(task.line_id)}?task_id=${encodeURIComponent(task.task_id)}`,
+            href: taskHref,
           });
         }
       }
@@ -374,16 +380,36 @@ export class TasksService {
     };
   }
 
+  async stationCandidates(lineId: string, user: AuthUser, taskId?: string) {
+    const normalizedLineId = String(lineId ?? '').trim();
+    if (!normalizedLineId || normalizedLineId.length > 32) {
+      throw new BadRequestException('必须提供有效的产线 line_id');
+    }
+    if (taskId) {
+      const task = await this.assertTaskManager(taskId, user);
+      this.assertEditableTask(task);
+      if (String(task.line_id) !== normalizedLineId) {
+        throw new BadRequestException(`任务 ${task.task_no} 不属于产线 ${normalizedLineId}`);
+      }
+    }
+    const rows = await this.ds.getRepository(Station).find({
+      where: { tenant_id: user.tenantId, line_id: normalizedLineId } as any,
+      order: { station_code: 'ASC' },
+    });
+    return rows.map((station) => ({
+      station_id: station.station_id,
+      station_code: station.station_code,
+      line_id: station.line_id,
+      name: station.name,
+      tt: station.tt,
+      version: station.version,
+    }));
+  }
+
   async detail(taskId: string, user: AuthUser) {
     const t = await this.assertTaskReadable(taskId, user);
     const allLinks = await this.links.find({ task_id: taskId, tenant_id: user.tenantId }, { order: { seq_no: 'ASC' } });
-    const stationIds = [...new Set(allLinks.map((link) => link.station_id))];
-    const candidates = stationIds.length
-      ? await this.ds.getRepository(Station).find({ where: { tenant_id: user.tenantId, station_id: In(stationIds) } as any })
-      : [];
-    const visible = await this.stations.filterVisible(candidates as any, user.userId, user.roles, user.dataScope, user.tenantId);
-    const visibleStationIds = new Set(visible.map((station: any) => String(station.station_id)));
-    const links = allLinks.filter((link) => visibleStationIds.has(String(link.station_id)));
+    const links = allLinks;
     const revisionsByStation = new Map<string, { bol_version: number; element_source: 'manual' | 'ai_assisted' | 'mixed'; element_count: number; ct: number }[]>();
     for (const link of links) {
       const rows = await this.ds.getRepository(Element).find({
@@ -591,7 +617,6 @@ export class TasksService {
   ) {
     const task = await this.assertTaskOperator(taskId, user);
     this.assertEditableTask(task);
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
     const member = await this.links.findOne({
       task_id: taskId,
       station_id: stationId,
@@ -673,27 +698,50 @@ export class TasksService {
       .map((k) => `${k}:${s[k]?.version ?? '?'}`).join('|').slice(0, 128);
   }
 
+  private async assertTaskLineAvailable(lineId: string, tenantId: string) {
+    const localLine = await this.ds.getRepository(Line).findOne({
+      where: { tenant_id: tenantId, line_id: lineId } as any,
+    });
+    // Keep existing local-only demo/history lines; new CMC-backed lines require a current enabled-state check.
+    if (localLine && localLine.cmc_line_id == null) {
+      const localStation = await this.ds.getRepository(Station).findOne({
+        where: { tenant_id: tenantId, line_id: lineId } as any,
+      });
+      if (!localStation) throw new BadRequestException(`本地产线 ${lineId} 尚无工位`);
+      return;
+    }
+
+    const activeLines = await this.ds.query(
+      `SELECT TOP 1 pl.code
+       FROM CMC.dbo.production_lines pl
+       WHERE pl.code = @0 AND pl.is_enabled = 1`,
+      [lineId],
+    ) as { code: string }[];
+    if (activeLines.length === 0) {
+      throw new BadRequestException(`CMC 中不存在或已停用产线 ${lineId}，请刷新产线列表后重试`);
+    }
+  }
+
   async create(dto: CreateTaskDto, user: AuthUser) {
     if (dto.period_start && dto.period_end && dto.period_start > dto.period_end) {
       throw new BadRequestException('观测时间段起始日不能晚于结束日');
     }
-    // 产线必须属于本租户（任务单产线约束）
-    const line = await this.ds.getRepository(Station).findOne({ where: { tenant_id: user.tenantId, line_id: dto.line_id } as any });
-    if (!line) throw new BadRequestException(`产线 ${dto.line_id} 在本租户下不存在或没有工位`);
+    await this.assertTaskLineAvailable(dto.line_id, user.tenantId);
 
-    // 候选工位 = 该产线全部工位 ∩ 可见范围（filterVisible 唯一口径）
+    // Explicitly selected stations become readable only through this task's membership.
     const candidates = await this.ds.getRepository(Station).find({
       where: { tenant_id: user.tenantId, line_id: dto.line_id } as any,
-      order: { station_id: 'ASC' },
+      order: { station_code: 'ASC' },
     });
-    const visible = await this.stations.filterVisible(candidates as any, user.userId, user.roles, user.dataScope, user.tenantId);
-    const visibleIds = new Set(visible.map((s: any) => String(s.station_id)));
-    const wanted = dto.station_ids !== undefined ? dto.station_ids : [...visibleIds];
-    const chosen = wanted.filter((id) => visibleIds.has(id));
-    if (dto.station_ids?.length && chosen.length === 0) {
-      throw new ForbiddenException('所选工位均不在你的可见范围');
+    const byId = new Map(candidates.map((station) => [String(station.station_id), station]));
+    const wanted = dto.station_ids !== undefined
+      ? [...new Set(dto.station_ids)]
+      : candidates.map((station) => String(station.station_id));
+    const missing = wanted.filter((id) => !byId.has(String(id)));
+    if (missing.length) {
+      throw new BadRequestException(`所选工位不存在于产线 ${dto.line_id} 或不属于当前租户`);
     }
-    await Promise.all(chosen.map((id) => this.stations.assertWritable(id, user.userId, user.roles)));
+    const chosen = wanted.map((id) => String(id));
 
     const taskNo = await this.nextTaskNo(user.tenantId);
     const taskId = taskNo; // 单主键，直接用人可读任务号作内部主键（租户内唯一由 DB 索引保证）
@@ -732,15 +780,19 @@ export class TasksService {
     return this.detail(row.task_id, user);
   }
 
-  /** 批量纳入工位：只认可见工位，锁定各自当前 station.version */
+  /** 批量纳入工位：任务负责人显式选择同租户同产线工位，锁定各自当前版本。 */
   async addStations(taskId: string, dto: AddStationsDto, user: AuthUser) {
     const t = await this.assertTaskManager(taskId, user);
     this.assertEditableTask(t);
     const candidates = await this.ds.getRepository(Station).find({ where: { station_id: In(dto.station_ids), tenant_id: user.tenantId } as any });
-    const visible = await this.stations.filterVisible(candidates as any, user.userId, user.roles, user.dataScope, user.tenantId);
-    const chosen = visible.filter((s: any) => String(s.line_id) === String(t.line_id)).map((s: any) => String(s.station_id));
-    if (chosen.length === 0) throw new ForbiddenException('所选工位均不可见或不属于该任务产线');
-    await Promise.all(chosen.map((id) => this.stations.assertWritable(id, user.userId, user.roles)));
+    const byId = new Map(candidates.map((station) => [String(station.station_id), station]));
+    const chosen = [...new Set(dto.station_ids)].map(String);
+    if (chosen.length === 0) throw new BadRequestException('至少选择一个工位');
+    const missing = chosen.filter((id) => !byId.has(id));
+    if (missing.length) throw new BadRequestException('所选工位不存在或不属于当前租户');
+    if (chosen.some((id) => String(byId.get(id)!.line_id) !== String(t.line_id))) {
+      throw new BadRequestException(`所选工位必须属于任务产线 ${t.line_id}`);
+    }
     return this.ds.transaction(async (manager) => {
       const current = await manager.getRepository(DecompositionTask).findOne({
         where: { tenant_id: user.tenantId, task_id: taskId } as any,
@@ -775,7 +827,7 @@ export class TasksService {
         task_id: t.task_id,
         station_id: s.station_id,
         tenant_id: user.tenantId,
-        station_code_snapshot: s.station_id,
+        station_code_snapshot: s.station_code,
         station_name_snapshot: s.name,
         bol_version: Number(s.version) || 1,
         ct_snapshot: s.ct ?? null,
@@ -896,7 +948,6 @@ export class TasksService {
   async removeStation(taskId: string, stationId: string, user: AuthUser) {
     const task = await this.assertTaskManager(taskId, user);
     this.assertEditableTask(task);
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
     return this.ds.transaction(async (manager) => {
       const currentTask = await manager.getRepository(DecompositionTask).findOne({
         where: { task_id: taskId, tenant_id: user.tenantId } as any,
@@ -920,7 +971,6 @@ export class TasksService {
   async withdrawStation(taskId: string, stationId: string, dto: WithdrawStationDto, user: AuthUser) {
     const task = await this.assertTaskManager(taskId, user);
     this.assertEditableTask(task);
-    await this.stations.assertWritable(stationId, user.userId, user.roles);
     const reason = dto.reason.trim();
     if (reason.length < 4) throw new BadRequestException('退出原因至少 4 个字符');
     return this.ds.transaction(async (manager) => {
@@ -963,8 +1013,9 @@ export class TasksService {
     if (target.line_id !== source.line_id) throw new BadRequestException('跨产线任务不能复制要素');
     this.assertEditableTask(target);
     // 源工位必须可读（逐工位 assertReadable，沿用既有 ACL）
-    const srcLinks = await this.links.find({ task_id: source.task_id, tenant_id: user.tenantId });
-    for (const l of srcLinks) await this.stations.assertReadable(l.station_id, user.userId, user.roles, user.dataScope);
+    const srcLinks = await this.links.find({
+      task_id: source.task_id, tenant_id: user.tenantId, membership_status: 'active',
+    } as any);
 
     return this.ds.transaction(async (manager) => {
       const currentTarget = await manager.getRepository(DecompositionTask).findOne({
