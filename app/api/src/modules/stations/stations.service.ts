@@ -15,7 +15,8 @@ import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
 import { CycleTemplate } from '../../entities/cycle-template.entity';
 import { CycleTemplateElement } from '../../entities/cycle-template-element.entity';
-import { computeCycleMetrics } from '../elements/cycle-metrics';
+import { computeCycleMetrics, periodicUnitStandardTime } from '../elements/cycle-metrics';
+import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -677,10 +678,11 @@ export class StationsService {
         },
       })
       : [];
-    const cycleCt = cycles.length ? computeCycleMetrics(cycles, rows).standard_ct_average : null;
+    const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
+    const cycleCt = cycles.length ? computeCycleMetrics(cycles, rows, templateActions).standard_ct_average : null;
     const ct = cycles.length
       ? Number(cycleCt ?? 0)
-      : round2(rows.reduce((sum, r) => sum + Number(r.std_time), 0));
+      : round2(rows.reduce((sum, row) => sum + periodicUnitStandardTime(row, cycles), 0));
     await this.repo.update({ station_id: stationId }, { ct, updated_by: operator, updated_at: new Date() });
     if (taskId) {
       await this.ds.getRepository('t_task_station').update(
@@ -711,7 +713,7 @@ export class StationsService {
       /* 版本线推导（2026-11-22）：版本内要素全部来自 AI → A 线，否则 M 线。
          生产实测每个版本内 AI/manual 不混合，故该判定可靠。 */
       .addSelect("COALESCE(SUM(CASE WHEN e.source = 'ai_assisted' THEN 1 ELSE 0 END), 0)", 'ai_count')
-      .addSelect('COALESCE(SUM(CASE WHEN e.outlier_flag = 0 THEN e.std_time ELSE 0 END), 0)', 'ct')
+      .addSelect("COALESCE(SUM(CASE WHEN e.outlier_flag <> 0 THEN 0 WHEN e.activity_kind = 'periodic' AND e.frequency_unit = 'piece' THEN e.std_time / NULLIF(e.frequency_qty, 0) WHEN e.activity_kind = 'periodic' THEN 0 ELSE e.std_time END), 0)", 'ct')
       .where('e.station_id = :sid AND e.tenant_id = :tid', { sid: stationId, tid: s.tenant_id });
     if (scopeTaskId) qb.andWhere('e.task_id = :taskId', { taskId: scopeTaskId });
     const rows = await qb
@@ -724,6 +726,7 @@ export class StationsService {
         where: { tenant_id: s.tenant_id, task_id: scopeTaskId, station_id: stationId },
       });
       if (cycleRows.length) {
+        const templateActions = await loadCycleTemplateActions(this.ds, cycleRows);
         const cycleVersions = [...new Set(cycleRows.map((cycle) => Number(cycle.bol_version)))];
         const elementRows = await this.ds.getRepository('t_element').find({
           where: {
@@ -737,7 +740,7 @@ export class StationsService {
           const versionCycles = cycleRows.filter((cycle) => Number(cycle.bol_version) === version);
           const versionElements = elementRows.filter((element) => Number(element.bol_version) === version && Number(element.outlier_flag) === 0);
           const row = byVer.get(version);
-          if (row) row.ct = computeCycleMetrics(versionCycles, versionElements).standard_ct_average ?? 0;
+          if (row) row.ct = computeCycleMetrics(versionCycles, versionElements, templateActions).standard_ct_average ?? 0;
         }
       }
     }

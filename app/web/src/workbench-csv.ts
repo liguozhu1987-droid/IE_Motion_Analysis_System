@@ -14,11 +14,17 @@ export interface WorkbenchCsvElement {
   rated?: 'batch' | 'hand';
   source?: 'manual' | 'ai_assisted';
   cycle_id?: string;
+  activity_kind?: 'cycle' | 'periodic';
+  frequency_qty?: number;
+  frequency_unit?: 'piece' | 'cycle';
 }
 
 export interface WorkbenchCsvCycle {
   cycle_id: string;
   cycle_no: number;
+  good_qty?: number;
+  status?: string;
+  include_in_stats?: boolean;
 }
 
 interface BuildWorkbenchCsvOptions {
@@ -48,9 +54,10 @@ export function buildWorkbenchDraftCsv({
   const headers = [
     '工位编码', '版本', '序号', '起点ms', '止点ms', '时长s',
     '手别', '类型', '描述', 'VA类别', 'VA改判理由',
-    '评比', '宽放', '评定状态', '标准工时',
+    '评比', '宽放', '评定状态', '单件标准工时',
     '异常标记', '异常原因', '要素来源',
     '循环号',
+    '作业类别', '周期频次',
   ];
   const cyclesById = new Map(cycles.map((cycle) => [cycle.cycle_id, cycle]));
   const orderedElements = [...elements].sort((a, b) => a.start_ms - b.start_ms || a.seq - b.seq);
@@ -83,6 +90,10 @@ export function buildWorkbenchDraftCsv({
         isOutlier ? (element.outlier_reason?.trim() || '未填写') : '—',
         element.source === 'ai_assisted' ? 'AI辅助' : '人工',
         cycle ? cycle.cycle_no : '未分循环',
+        element.activity_kind === 'periodic' ? '周期作业' : '每循环',
+        element.activity_kind === 'periodic'
+          ? `每 ${Number(element.frequency_qty ?? 1)} ${element.frequency_unit === 'cycle' ? '循环' : '件'}`
+          : '每循环一次',
       ];
     }),
   ];

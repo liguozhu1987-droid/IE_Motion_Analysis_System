@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleInit, BadRequestException, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit, BadRequestException, NotFoundException } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { readFileSync, existsSync } from 'node:fs';
@@ -37,6 +37,7 @@ interface RuleEntry { json: any; raw: string; version: string; source: 'db' | 'f
 
 /** 版本号格式：RV3.1 / MS1.1 语义化（发布治理见 publish：格式非法 400、撞车自动顺延） */
 const VERSION_RE = /^[A-Z]{1,4}\d+\.\d+$/;
+const RULE_CACHE_REFRESH_INTERVAL_MS = 5_000;
 
 /**
  * 规则服务：双源加载（DB 优先 → 文件兜底），启动自检 fail-fast（延续 MVP 纪律）。
@@ -44,10 +45,14 @@ const VERSION_RE = /^[A-Z]{1,4}\d+\.\d+$/;
  * 发布/回滚 → invalidate。
  */
 @Injectable()
-export class RulesService implements OnModuleInit {
+export class RulesService implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger('Rules');
   private cache = new Map<string, RuleEntry>();
   private dbCache = new Map<string, RuleEntry>();
+  private refreshTimer: ReturnType<typeof setInterval> | null = null;
+  private refreshInFlight: Promise<void> | null = null;
+  private cacheRevision = 0;
+  private lastRefreshError: string | null = null;
 
   constructor(
     @InjectDataSource() private readonly ds: DataSource,
@@ -57,21 +62,82 @@ export class RulesService implements OnModuleInit {
   async onModuleInit(): Promise<void> {
     await this.preloadFromDb();
     await this.loadAll();
+    this.refreshTimer = setInterval(() => {
+      void this.refreshFromDb().catch((error: unknown) => this.reportRefreshFailure(error));
+    }, RULE_CACHE_REFRESH_INTERVAL_MS);
+    this.refreshTimer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    if (this.refreshTimer) clearInterval(this.refreshTimer);
+    this.refreshTimer = null;
   }
 
   /** DB 预载（失败不阻塞，回退文件源） */
   async preloadFromDb(): Promise<void> {
     try {
-      const repo = this.ds.getRepository(RuleSet);
-      const rows = (await repo.find()) as any[];
-      for (const r of rows) {
-        if (!r.is_active) continue;
-        this.dbCache.set(r.code, { json: JSON.parse(r.content), raw: r.content, version: r.version, source: 'db' });
-      }
+      await this.refreshFromDb();
       this.log.log(`DB 规则预载 ${this.dbCache.size} 组`);
-    } catch (e) {
-      this.log.warn(`DB 规则预载失败，回退文件源：${(e as Error).message}`);
+    } catch (error) {
+      this.reportRefreshFailure(error);
     }
+  }
+
+  /** 同步其他 API 实例发布的规则，失败时保留最近一次有效缓存。 */
+  async refreshFromDb(): Promise<void> {
+    if (this.refreshInFlight) return this.refreshInFlight;
+    const refresh = this.reloadDbCache();
+    this.refreshInFlight = refresh;
+    try {
+      await refresh;
+      this.lastRefreshError = null;
+    } catch (error) {
+      this.reportRefreshFailure(error);
+      throw error;
+    } finally {
+      if (this.refreshInFlight === refresh) this.refreshInFlight = null;
+    }
+  }
+
+  private async reloadDbCache(): Promise<void> {
+    const revision = this.cacheRevision;
+    const repo = this.ds.getRepository(RuleSet);
+    const rows = (await repo.find({ where: { is_active: 1 } })) as RuleSet[];
+    if (revision !== this.cacheRevision) return;
+
+    const nextCache = new Map<string, RuleEntry>();
+    for (const row of rows) {
+      if (nextCache.has(row.code)) {
+        throw new Error(`数据库规则集 ${row.code} 存在多个活动版本`);
+      }
+      const raw = row.content;
+      nextCache.set(row.code, {
+        json: JSON.parse(raw),
+        raw,
+        version: row.version,
+        source: 'db',
+      });
+    }
+
+    const changed: string[] = [];
+    const codes = new Set([...this.dbCache.keys(), ...nextCache.keys()]);
+    for (const code of codes) {
+      const previous = this.dbCache.get(code);
+      const next = nextCache.get(code);
+      if (previous?.version !== next?.version || previous?.raw !== next?.raw) {
+        this.cache.delete(code);
+        changed.push(code);
+      }
+    }
+    this.dbCache = nextCache;
+    if (changed.length > 0) this.log.log(`DB 规则缓存同步完成：${changed.join(', ')}`);
+  }
+
+  private reportRefreshFailure(error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message === this.lastRefreshError) return;
+    this.lastRefreshError = message;
+    this.log.warn(`DB 规则缓存刷新失败，保留最近一次缓存：${message}`);
   }
 
   /** 启动自检：全部规则可加载 + DSL 表达式全部可编译，否则拒绝启动 */
@@ -146,6 +212,7 @@ export class RulesService implements OnModuleInit {
       await mgr.save(row);
       return row.rule_set_id;
     });
+    this.cacheRevision += 1;
     // 关键：把新版本同步进 DB 缓存——否则 getActive 回退文件源，发布不生效
     this.dbCache.set(code, { json: finalContent, raw: JSON.stringify(finalContent), version, source: 'db' });
     this.cache.delete(code);

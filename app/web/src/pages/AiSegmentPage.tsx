@@ -510,7 +510,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     try { localStorage.setItem(DETECTOR_KEY, d); } catch { /* 隐私模式忽略 */ }
   };
 
-  const [cycles, setCycles] = useState(15);
+  const [cycles, setCycles] = useState(3);
   const [confirming, setConfirming] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<string | null>(null);
@@ -2212,10 +2212,10 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
 
           <div className="aip-foot">
             <div className="aip-foot-row">
-              <label className="aip-opt" title="有效循环数（后端要求 ≥15 才可提交）">
+              <label className="aip-opt" title="有效循环数至少 3 个；CV 仍展示，但不会提高最低循环数">
                 循环数
-                <input className="aip-num" type="number" min={15} max={60} value={cycles}
-                  onChange={(e) => setCycles(Math.max(15, Number(e.target.value) || 15))} />
+                <input className="aip-num" type="number" min={3} max={60} value={cycles}
+                  onChange={(e) => setCycles(Math.max(3, Number(e.target.value) || 3))} />
               </label>
               <span className="aip-opt muted" style={{ fontSize: 12 }}>
                 v3.41：AI 写入一律生成<b>新版本</b>，不覆盖/混合手工分解数据

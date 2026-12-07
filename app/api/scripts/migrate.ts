@@ -678,6 +678,35 @@ const DDL: string[] = [
     effect_ratio DECIMAL(10,4) NULL,
     created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())`,
+
+  // v3.68（2026-12-07 用户书面同意，白名单 41→42）：结构化系统问题反馈与 Agent 导出。
+  `IF OBJECT_ID('t_system_feedback','U') IS NULL CREATE TABLE t_system_feedback (
+    feedback_id NVARCHAR(36) NOT NULL PRIMARY KEY,
+    tenant_id NVARCHAR(32) NOT NULL,
+    created_by_user_id NVARCHAR(32) NOT NULL,
+    created_by_username NVARCHAR(64) NOT NULL,
+    created_by_display_name NVARCHAR(64) NOT NULL,
+    category NVARCHAR(16) NOT NULL,
+    area NVARCHAR(32) NOT NULL,
+    status NVARCHAR(16) NOT NULL DEFAULT 'new',
+    priority NVARCHAR(16) NOT NULL DEFAULT 'normal',
+    impact NVARCHAR(16) NOT NULL,
+    frequency NVARCHAR(16) NOT NULL DEFAULT 'unknown',
+    title NVARCHAR(160) NOT NULL,
+    description NVARCHAR(MAX) NOT NULL,
+    reproduction_steps NVARCHAR(MAX) NULL,
+    expected_behavior NVARCHAR(MAX) NULL,
+    actual_behavior NVARCHAR(MAX) NULL,
+    route_key NVARCHAR(32) NULL,
+    browser_info NVARCHAR(512) NULL,
+    assigned_to NVARCHAR(64) NULL,
+    triage_notes NVARCHAR(MAX) NULL,
+    root_cause NVARCHAR(MAX) NULL,
+    resolution NVARCHAR(MAX) NULL,
+    verification NVARCHAR(MAX) NULL,
+    fix_version NVARCHAR(64) NULL,
+    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())`,
 ];
 
 /** 存量库幂等升级（DDL 仅对新建库生效；老库需下列 ALTER 补齐增量） */
@@ -723,6 +752,9 @@ const MIGRATIONS: string[] = [
   `IF COL_LENGTH('t_element','cycle_id') IS NULL ALTER TABLE t_element ADD cycle_id NVARCHAR(36) NULL`,
   `IF COL_LENGTH('t_element','cycle_action_key') IS NULL ALTER TABLE t_element ADD cycle_action_key NVARCHAR(36) NULL`,
   `IF COL_LENGTH('t_element','template_element_id') IS NULL ALTER TABLE t_element ADD template_element_id NVARCHAR(36) NULL`,
+  `IF COL_LENGTH('t_element','activity_kind') IS NULL ALTER TABLE t_element ADD activity_kind NVARCHAR(12) NOT NULL CONSTRAINT DF_t_element_activity_kind DEFAULT 'cycle' WITH VALUES`,
+  `IF COL_LENGTH('t_element','frequency_qty') IS NULL ALTER TABLE t_element ADD frequency_qty DECIMAL(10,2) NOT NULL CONSTRAINT DF_t_element_frequency_qty DEFAULT 1 WITH VALUES`,
+  `IF COL_LENGTH('t_element','frequency_unit') IS NULL ALTER TABLE t_element ADD frequency_unit NVARCHAR(8) NOT NULL CONSTRAINT DF_t_element_frequency_unit DEFAULT 'piece' WITH VALUES`,
   `IF COL_LENGTH('t_cycle_template_element','cycle_action_key') IS NULL ALTER TABLE t_cycle_template_element ADD cycle_action_key NVARCHAR(36) NULL`,
   `IF COL_LENGTH('t_cycle_observation','good_qty') IS NULL ALTER TABLE t_cycle_observation ADD good_qty INT NOT NULL CONSTRAINT DF_t_cycle_observation_good_qty DEFAULT 1 WITH VALUES`,
   `IF COL_LENGTH('t_cycle_template_element','offset_ms') IS NULL ALTER TABLE t_cycle_template_element ADD offset_ms INT NOT NULL CONSTRAINT DF_cycle_template_element_offset DEFAULT 0`,
@@ -1030,6 +1062,8 @@ const INDEXES: string[] = [
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UQ_case_source_ref') CREATE UNIQUE INDEX UQ_case_source_ref ON t_improvement_case (tenant_id, producer, source_ref, bol_version) WHERE source_ref IS NOT NULL`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_fbp_tenant_type') CREATE INDEX idx_fbp_tenant_type ON t_ai_feedback_pattern (tenant_id, pattern_type, reject_count DESC)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_fbp_weight') CREATE INDEX idx_fbp_weight ON t_ai_feedback_pattern (tenant_id, weight DESC)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_system_feedback_tenant_status_time') CREATE INDEX idx_system_feedback_tenant_status_time ON t_system_feedback (tenant_id, status, created_at DESC)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_system_feedback_submitter_time') CREATE INDEX idx_system_feedback_submitter_time ON t_system_feedback (tenant_id, created_by_user_id, created_at DESC)`,
 
 ];
 

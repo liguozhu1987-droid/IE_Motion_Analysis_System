@@ -10,7 +10,8 @@ import { Station } from '../../entities/station.entity';
 import { TaskStation } from '../../entities/task-station.entity';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
 import { computeStd } from '../elements/validation';
-import { aggregateCycleElements } from '../elements/cycle-metrics';
+import { aggregateCycleElements, elementsWithPeriodicUnitTime } from '../elements/cycle-metrics';
+import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 import { TasksService } from '../decomposition-tasks/tasks.service';
 import { RulesService } from '../../core/rules/rules.service';
 import { buildBolWorkbook, type BolAction, type BolStation } from './bol-template-workbook';
@@ -106,6 +107,7 @@ export class BolCurrentExportService {
       where: { tenant_id: user.tenantId, task_id: task.task_id, station_id: In(stationIds) },
       order: { cycle_no: 'ASC' },
     });
+    const templateActions = await loadCycleTemplateActions(this.ds, cycleRows);
     const stationOrder = new Map(selectedLinks.map((link, index) => [String(link.station_id), index]));
     const currentManualElements = elements
       .filter((element) =>
@@ -134,6 +136,7 @@ export class BolCurrentExportService {
         const aggregation = aggregateCycleElements(
           stationElements.map((element) => ({ ...element, std_time: standardTime(element) })),
           stationCycles,
+          templateActions,
         );
         for (const element of aggregation.actions) {
           actions.push({
@@ -143,7 +146,7 @@ export class BolCurrentExportService {
           });
         }
       } else {
-        for (const element of stationElements) {
+        for (const element of elementsWithPeriodicUnitTime(stationElements, stationCycles)) {
           actions.push({
             description: String(element.desc ?? ''),
             timeBucket: resolveBucket(String(element.type ?? '')),

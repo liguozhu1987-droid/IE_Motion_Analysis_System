@@ -33,6 +33,7 @@ import { AiInsightModule } from './modules/ai-insight/ai-insight.module';
 import { BatchExportModule } from './modules/batch-export/batch-export.module';
 import { TasksModule } from './modules/decomposition-tasks/tasks.module';
 import { TaskScopeModule } from './core/task-scope/task-scope.module';
+import { SystemFeedbackModule } from './modules/system-feedback/system-feedback.module';
 import { TaskScopeInterceptor } from './core/task-scope/task-scope.interceptor';
 import { AllExceptionsFilter } from './core/all-exceptions.filter';
 import { MetricsInterceptor } from './core/metrics.interceptor';
@@ -66,6 +67,7 @@ import { MetricsInterceptor } from './core/metrics.interceptor';
     BatchExportModule, // v3.61 批量导出（不改库 MVP）：多工位 6-sheet XLSX，四类时间/焦点/三级校验
     TasksModule,       // Phase 2 分解任务：任务号 DT-{YYYY}-{NNN} / 工位锁定版本 / 基线要素复制
     TaskScopeModule,   // Phase 3 Wave1：任务上下文统一解析（@Global，仅依赖 DataSource）
+    SystemFeedbackModule,
   ],
   controllers: [HealthController],
   providers: [

@@ -164,6 +164,16 @@ input:focus, select:focus, textarea:focus {
   outline: none; border-color: var(--steel);
   box-shadow: 0 0 0 3px rgba(47, 93, 108, 0.13);
 }
+.field .sm-trigger {
+  font-family: inherit; font-size: 13px; padding: 6px 9px;
+  border: 1px solid var(--line2); border-radius: var(--r-md);
+  background: var(--card-solid); color: var(--ink); width: 100%;
+}
+.field .sm-trigger:hover { border-color: var(--stone-400); }
+.field .sm-trigger:focus-visible {
+  outline: none; border-color: var(--steel);
+  box-shadow: 0 0 0 3px rgba(47, 93, 108, 0.13);
+}
 input[type="checkbox"] { width: auto; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row.tight { gap: 4px; }
@@ -287,6 +297,53 @@ select {
   body { background: #fff !important; background-image: none !important; }
   .container { max-width: none; padding: 0; }
   .card { border: none; padding: 0; break-inside: avoid; box-shadow: none; }
+}
+
+.feedback-page { display: grid; gap: 16px; }
+.feedback-page .alert { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.feedback-page .alert.error { color: var(--red); border-color: var(--red-line); background: var(--red-bg); }
+.feedback-page .alert.success { color: var(--teal); border-color: var(--teal-line); background: var(--teal-bg); }
+.feedback-header h1 { margin: 0 0 6px; }
+.feedback-header p { margin: 0; }
+.feedback-tabs { display: flex; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid var(--stone-300); }
+.feedback-tabs button { border: 0; border-bottom: 2px solid transparent; background: transparent; padding: 10px 12px; color: var(--ink3); cursor: pointer; }
+.feedback-tabs button.active { border-bottom-color: var(--copper-600); color: var(--ink); font-weight: 700; }
+.feedback-submit, .feedback-list { display: grid; gap: 14px; }
+.feedback-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.feedback-privacy { margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--stone-100); color: var(--ink3); font-size: 13px; }
+.feedback-submit-actions { display: flex; justify-content: flex-end; }
+.feedback-list-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; }
+.feedback-list-heading h2 { margin: 0 0 4px; }
+.feedback-list-heading p { margin: 0; }
+.feedback-filters { display: flex; gap: 8px; }
+.feedback-filters .sm-trigger { min-width: 130px; }
+.feedback-cards { display: grid; gap: 10px; }
+.feedback-card { border: 1px solid var(--stone-300); border-radius: 10px; background: var(--card); overflow: hidden; }
+.feedback-card summary { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 13px 15px; cursor: pointer; list-style: none; }
+.feedback-card summary::-webkit-details-marker { display: none; }
+.feedback-card summary::after { content: '＋'; color: var(--ink4); }
+.feedback-card[open] summary::after { content: '−'; }
+.feedback-card-title { display: grid; gap: 4px; min-width: 0; }
+.feedback-card-title strong { overflow-wrap: anywhere; }
+.feedback-card-title small, .feedback-card-meta { color: var(--ink3); font-size: 12px; }
+.feedback-card-meta { flex: 0 0 auto; }
+.feedback-card-body { display: grid; gap: 12px; padding: 0 15px 15px; }
+.feedback-meta { display: flex; flex-wrap: wrap; gap: 8px 14px; color: var(--ink3); font-size: 12px; }
+.feedback-text { display: grid; gap: 4px; }
+.feedback-text strong { font-size: 13px; }
+.feedback-text p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.feedback-triage, .feedback-triage-summary { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--stone-200); }
+.feedback-triage h4, .feedback-triage-summary h4 { margin: 0; }
+.feedback-card-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.feedback-empty { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 20px 0; color: var(--ink3); }
+
+@media (max-width: 760px) {
+  .feedback-form-grid { grid-template-columns: 1fr; }
+  .feedback-list-heading { flex-direction: column; }
+  .feedback-filters { width: 100%; }
+  .feedback-filters label, .feedback-filters .sm-trigger { flex: 1; min-width: 0; width: 100%; }
+  .feedback-card summary { align-items: flex-start; }
+  .feedback-card-meta { display: none; }
 }
 
 /* v3.60 补齐：打印区（此前零定义）。屏幕上是普通文档块，打印时避免被跨页截断。 */

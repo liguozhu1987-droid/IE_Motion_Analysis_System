@@ -4,7 +4,7 @@
  *   node app/api/scripts/db-scope-check.cjs        （或根目录 npm run ops:db-scope-check）
  *
  * 校验内容：
- *  1) 所有来源文件里出现的 t_* 表名必须命中 41 张白名单（= 不允许操作其他业务表）；
+ *  1) 所有来源文件里出现的 t_* 表名必须命中 42 张白名单（= 不允许操作其他业务表）；
  *  2) 禁止 CREATE/ALTER/DROP DATABASE、USE <库>、OPENROWSET/OPENQUERY、链接服务器、xp_cmdshell；
  *  3) 三段式引用 <X>.dbo.<表> 只允许 X = CN_AME；CMC.dbo.* 只允许出现在 SELECT 上下文；
  *  4) CN_AME_SSO_* 只允许读，出现写语句即失败；
@@ -19,7 +19,7 @@ const path = require('node:path');
 const ROOT = path.resolve(__dirname, '..', '..', '..'); // 仓库根
 const API = path.join(ROOT, 'app', 'api');
 
-/** CLAUDE.md §1.2 白名单：41 张本系统表 */
+/** CLAUDE.md §1.2 白名单：42 张本系统表 */
 const ALLOWED_TABLES = new Set([
   't_tenant', 't_user', 't_role', 't_permission', 't_user_role', 't_role_permission',
   't_refresh_token', 't_password_reset', 't_rule_set', 't_project', 't_line', 't_station',
@@ -29,7 +29,7 @@ const ALLOWED_TABLES = new Set([
   't_ai_waste_finding', 't_ai_waste_issue', 't_ai_waste_kb', 't_ai_usage_event', 't_audit_log',
   't_decomposition_task', 't_task_station', 't_batch_export_record', 't_ai_feedback_pattern',
   't_improvement_case', 't_task_member', 't_cycle_template', 't_cycle_template_element',
-  't_cycle_observation', 't_ai_waste_analysis_set', 't_ai_waste_analysis_item',
+  't_cycle_observation', 't_ai_waste_analysis_set', 't_ai_waste_analysis_item', 't_system_feedback',
 ]);
 
 const ALLOWED_PREFIXES = ['CN_AME_SSO_']; // 只读例外，另行校验

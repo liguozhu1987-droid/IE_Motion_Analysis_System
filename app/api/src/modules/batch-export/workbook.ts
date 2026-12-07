@@ -242,10 +242,14 @@ function buildSummary(wb: ExcelJS.Workbook, model: ExportModel) {
 
 function buildElements(wb: ExcelJS.Workbook, model: ExportModel) {
   const ws = wb.addWorksheet(SHEETS[2]);
-  const headers = ['工位编码', '序号', '起点(s)', '观测(s)', '手别', '动作类型', '作业内容', '评比', '宽放(%)', '标准工时(s)', '异常'];
+  const headers = [
+    '工位编码', '序号', '起点(s)', '观测(s)', '手别', '动作类型', '作业内容', '评比', '宽放(%)',
+    '标准工时(s)', '异常/循环备注', '有效样本(n)', '覆盖循环', '缺失循环',
+    '作业类别', '周期频次', '单件分摊(s)',
+  ];
   setupSheet(ws, `02_动作分解　·　全要素事实层`, headers,
-    [14, 7, 10, 10, 8, 12, 38, 8, 10, 13, 32], model,
-    infoLines(model, '多循环时描述取基准循环；工时按合格产量归一，变体行单独标记'));
+    [14, 7, 10, 10, 8, 12, 38, 8, 10, 13, 32, 12, 18, 22, 12, 16, 14], model,
+    infoLines(model, '正常循环覆盖率≥2/3的动作作为基准；工时仅按该动作有效观测循环的合格产量归一，模板基准动作保留缺失记录'));
   let r = 5;
   for (const s of model.stations) {
     const list = model.options.includeOutliers ? s.elements : s.elements.filter((e) => Number(e.outlier_flag) === 0);
@@ -263,7 +267,9 @@ function buildElements(wb: ExcelJS.Workbook, model: ExportModel) {
       put(ws, r, 8, Number(el.rating), { numFmt: '0.00', align: 'right', bg, color });
       // allowance 落库为小数（0.15）；用 Excel 百分比格式显示 15.0%，保持单元格为可计算数值
       put(ws, r, 9, Number(el.allowance), { numFmt: '0.0%', align: 'right', bg, color });
-      put(ws, r, 10, Number(el.std_time), { numFmt: '0.00', align: 'right', bold: !outlier, bg, color });
+      put(ws, r, 10, el.is_cycle_variation || el.counts_toward_standard_ct === false
+        ? null
+        : Number(el.std_time), { numFmt: '0.00', align: 'right', bold: !outlier, bg, color });
       const variationNotes = (s.cycleActionVariations ?? [])
         .filter((variation) => (variation.analysis_seq ?? variation.representative_seq) === Number(el.seq))
         .map((variation) => {
@@ -272,6 +278,11 @@ function buildElements(wb: ExcelJS.Workbook, model: ExportModel) {
         });
       const notes = [
         outlier ? `异常·${shortDesc(el.outlier_reason ?? '', 12)}` : '',
+        ...(el.outlier_cycle_numbers ?? [])
+          .filter((cycleNo: number) => !(el.statistical_outlier_cycle_numbers ?? []).includes(cycleNo))
+          .map((cycleNo: number) => `循环${cycleNo}异常观测`),
+        ...(el.statistical_outlier_cycle_numbers ?? [])
+          .map((cycleNo: number) => `循环${cycleNo}统计异常值剔除`),
         el.is_cycle_variation ? '循环变体' : '',
         ...variationNotes,
       ].filter(Boolean);
@@ -281,6 +292,47 @@ function buildElements(wb: ExcelJS.Workbook, model: ExportModel) {
         color,
         wrap: true,
       });
+      put(ws, r, 12, Number.isFinite(Number(el.effective_sample_count)) ? Number(el.effective_sample_count) : null,
+        { numFmt: '0', align: 'right', bg, color });
+      put(ws, r, 13, Number.isFinite(Number(el.eligible_cycle_count))
+        ? `${Number(el.coverage_cycle_count)}/${Number(el.eligible_cycle_count)} (${(Number(el.coverage_pct) * 100).toFixed(0)}%)`
+        : null, { align: 'center', bg, color });
+      put(ws, r, 14, (el.missing_cycle_numbers ?? []).length
+        ? (el.missing_cycle_numbers as number[]).map((cycleNo) => `循环${cycleNo}`).join('、')
+        : null, { wrap: true, bg, color });
+      put(ws, r, 15, el.activity_kind === 'periodic' ? '周期作业' : '每循环', { bg, color });
+      put(ws, r, 16, el.activity_kind === 'periodic'
+        ? `每 ${Number(el.frequency_qty ?? 1)} ${el.frequency_unit === 'cycle' ? '循环' : '件'}`
+        : null, { bg, color });
+      put(ws, r, 17, el.activity_kind === 'periodic' && el.counts_toward_standard_ct !== false
+        ? Number(el.std_time)
+        : null, { numFmt: '0.00', align: 'right', bg, color });
+      ws.getRow(r).height = 18;
+      r += 1;
+    }
+    for (const action of s.unobservedTemplateActions ?? []) {
+      put(ws, r, 1, s.stationId, { color: C.muted });
+      put(ws, r, 2, Number(action.seq), { numFmt: '0', align: 'center', color: C.muted });
+      put(ws, r, 3, Number(action.start_ms) / 1000, { numFmt: '0.00', align: 'right', color: C.muted });
+      put(ws, r, 4, null);
+      put(ws, r, 5, handLabel(action.hand), { align: 'center', color: C.muted });
+      put(ws, r, 6, String(action.type ?? ''), { color: C.muted });
+      put(ws, r, 7, stripVaMarker(String(action.desc ?? '')), { wrap: true, color: C.muted });
+      put(ws, r, 8, Number(action.rating ?? 1), { numFmt: '0.00', align: 'right', color: C.muted });
+      put(ws, r, 9, Number(action.allowance ?? 0), { numFmt: '0.0%', align: 'right', color: C.muted });
+      put(ws, r, 10, null);
+      const statisticalOutliers = action.statistical_outlier_cycle_numbers ?? [];
+      const manualOutliers = action.outlier_cycle_numbers
+        .filter((cycleNo: number) => !statisticalOutliers.includes(cycleNo));
+      const outlierNote = [
+        manualOutliers.length ? `循环${manualOutliers.join('、')}异常观测` : '',
+        statisticalOutliers.length ? `循环${statisticalOutliers.join('、')}统计异常值剔除` : '',
+      ].filter(Boolean).join('；');
+      put(ws, r, 11, `模板基准·无有效样本${outlierNote ? `；${outlierNote}` : ''}`, { size: 9, color: C.muted, wrap: true });
+      put(ws, r, 12, 0, { numFmt: '0', align: 'right', color: C.muted });
+      put(ws, r, 13, `0/${Number(action.eligible_cycle_count)} (0%)`, { align: 'center', color: C.muted });
+      put(ws, r, 14, action.missing_cycle_numbers.map((cycleNo) => `循环${cycleNo}`).join('、'),
+        { wrap: true, color: C.muted });
       ws.getRow(r).height = 18;
       r += 1;
     }
@@ -447,7 +499,7 @@ function buildNotes(wb: ExcelJS.Workbook, model: ExportModel) {
   r += 1;
 
   section('1. 字段字典（按 sheet）');
-  row('02_动作分解', '工位编码 / 序号 / 起点(s)=start_ms÷1000 / 观测(s)=dur_s / 手别 L·R·B / 动作类型 / 作业内容（已剥离 VA 改判标记）/ 评比 / 宽放 / 标准工时 / 异常（原因前 12 字）');
+  row('02_动作分解', '工位编码 / 序号 / 起点(s)=start_ms÷1000 / 观测(s)=有效样本均值或周期单次观测 / 手别 L·R·B / 动作类型 / 作业内容（已剥离 VA 改判标记）/ 评比 / 宽放 / 单件标准工时 / 异常/循环备注 / 有效样本数 / 覆盖循环 / 缺失循环 / 作业类别 / 周期频次 / 单件分摊');
   row('03_增值非增值分析', '工位编码 / 序号 / 作业内容（≤24字）/ 增值判定 / 手作业(s) / 机器(s) / 走动(s) / 等待(s) / 标准工时(s) / 占CT(%) / 焦点★ / 备注');
   row('04_动作分析', '工位编码 / 序号 / 作业内容 / 增值判定 / 标准工时(s) / 浪费类型 / ECRS / 改善方向 / 预计可压缩(s)');
   row('01_工位汇总', '工位编码 / 名称 / 版本 / 要素数 / CT / TT / CT−TT / VA% / RNVA / NVA / 机器 / 走动 / 等待 / 标记。手作业 = CT − 机器 − 走动 − 等待。');
@@ -455,7 +507,10 @@ function buildNotes(wb: ExcelJS.Workbook, model: ExportModel) {
 
   section('2. 公式与三级校验');
   row('ST', 'ST = 观测(dur_s) × 评比(rating) × (1 + 宽放 allowance)');
-  row('CT', 'CT = Σ 有效要素（outlier_flag=0）ST；异常要素不计入任何合计');
+  row('动作单件ST', '每个基准动作的单件ST = 该动作有效观测ST之和 ÷ 该动作出现循环的合格产量之和；缺失循环不按 0 秒计入分母。');
+  row('周期作业分摊', '周期作业在工位级独立记录，不并入观察循环时长；单件分摊 = 单次ST ÷ 每N件，或单次ST ÷ (每N循环 × 纳入统计正常/变体循环的平均合格件数/循环)。');
+  row('标准CT', '标准CT = Σ 基准动作单件ST；优先使用首个正常纳入循环的模板动作集，无模板时按正常循环覆盖率≥2/3确定。异常要素和异常/未完成循环不计入标准CT。');
+  row('实测CT', '实测CT =（纳入实测统计循环总时长 − 异常动作时间区间并集）÷ 合格总产量；重叠区间只扣一次。异常/未完成循环须确认重新纳入后才会参与实测CT/CV。');
   row('占CT%', '占CT% = 该要素 ST ÷ 所在工位 CT × 100');
   row('VA% 双口径', `全口径 = VA_s ÷ CT（平台现行，主指标，本次 ${model.totals.vaPct.toFixed(1)}%）；操作工口径 = VA_s ÷ (CT − 机器时间)（与公司 VA Template 对齐，本次 ${model.totals.operatorVaPct.toFixed(1)}%）。封面只给主指标。`);
   row('平衡率', 'Σ各工位 CT ÷ (最大 CT × 工位数) × 100；本次 ' + model.totals.balanceRate.toFixed(1) + '%');
@@ -481,7 +536,7 @@ function buildNotes(wb: ExcelJS.Workbook, model: ExportModel) {
   section('4. 焦点要素规则与 VA 三分法');
   row('候选规则', 'F1 命中任一 waste_triggers；F2 NVA 且 ST≥0.5s；F3 ST≥1.0s 或 占CT≥3%；F4 异常要素不进焦点表（数据质量问题 ≠ 改善机会）。');
   row('排序与截取', `改善潜力 = ST × factor，降序 → 占CT% 降序 → 工位编码+序号稳定排序；每工位 Top5，全任务上限 Top${model.options.focusTop}。03 表 ★ 与 04 表行一一对应。`);
-  row('信息克制', '每要素最多 1 浪费 / 1 ECRS / 1 条 ≤24 字措施（取 factor 最大的一条映射，不 join）；02/03 ≤12 列、04 ≤9 列、01 ≤14 列。');
+  row('信息克制', '每要素最多 1 浪费 / 1 ECRS / 1 条 ≤24 字措施（取 factor 最大的一条映射，不 join）；02 表 17 列、03 表 12 列、04 表 ≤9 列、01 表 14 列。');
   row('三分法', 'VA 增值 / RNVA 必要非增值 / NVA 非增值。检查 = RNVA（客户或规范要求时属必要非增值，须持续改善检查方法；无依据的返检按 NVA）。VA 非绝对：操作族默认 RNVA，对象为装入产品的物料/零部件时判 VA。机器自动的 RNVA 仅为占位，不参与操作工 VA 率。');
   row('口径版本', `本表 VA 判定沿用平台 va_rules ${m.ruleVersions.va_rules}，与公司《VA N-VA Defination》对应关系见「动作标准」配置页。`);
   r += 1;
@@ -497,9 +552,13 @@ function buildNotes(wb: ExcelJS.Workbook, model: ExportModel) {
   r += 1;
 
   section('6. 多循环与单件口径');
-  row('动作描述基准', '动作描述只取首个正常且纳入统计的完整循环；其他循环只作为时间样本。额外动作以“循环变体”行单独标注，不按循环数重复动作描述。');
-  row('单件实测CT', '纳入循环总时长 ÷ 合格总产量；各循环合格件数按实际记录，旧循环缺省按 1 件。批次循环时间仍单独列作观察值。');
-  row('单件标准工时', '对应动作在纳入循环的标准工时总和 ÷ 合格总产量；同一动作按 cycle_action_key 对齐，历史无键数据按类型、手别、描述及循环内重复次序匹配。');
+  row('动作基准集', '有模板时使用首个正常纳入循环所选模板动作集；无模板时，正常循环覆盖率≥2/3的动作作为基准。动作行按基准集输出，额外动作作为变体保留。');
+  row('单件实测CT', '（纳入实测统计循环总时长 − 异常动作时间区间并集）÷ 合格总产量；异常/未完成循环默认排除，确认重新纳入后只参与实测CT和CV，不进入标准CT。');
+  row('单件标准工时', '每个基准动作：有效观测ST之和 ÷ 该动作出现且观测有效循环的合格产量之和；缺失循环不按0秒计入分母。同一动作按cycle_action_key对齐，历史无键数据按类型、手别、描述及循环内重复次序匹配。');
+  row('样本/覆盖/缺失', '02表分别展示有效样本数、正常循环覆盖数/样本循环数与缺失循环序号；模板中没有有效观测的动作仍保留为无样本行，不伪造其标准工时。');
+  row('动作异常值', '同一动作至少 5 个有效循环样本时按每件观测时长使用 modified Z-score 绝对值 > 3.5；MAD 为 0 时回退 Tukey 1.5×IQR。异常样本保留原始记录，仅从统计聚合剔除。');
+  row('异常动作扣时', '人工标记异常与自动统计异常动作均从循环实测时间扣除；按循环边界裁剪并合并重叠时间区间，避免并行动作重复扣时。');
+  row('周期作业', '周期作业在02表单独标注类别、频次和单件分摊；周期单次时长不作为循环动作样本，也不计入实测CT/CV。');
   for (const station of model.stations.filter((item) => item.cycleMetrics)) {
     const metrics = station.cycleMetrics!;
     row(`工位 ${station.stationId} 循环样本`,

@@ -74,10 +74,10 @@ export class AiSuggestionController {
   private async assertSuggestionWritable(id: string, user: AuthUser, taskId?: string) {
     const stationId = await this.svc.stationIdOfSuggestion(id);
     const suggestionTaskId = await this.svc.taskIdOfSuggestion(id);
-    if (taskId && String(taskId) !== String(suggestionTaskId)) {
+    if (taskId && suggestionTaskId && String(taskId) !== String(suggestionTaskId)) {
       throw new NotFoundException(`AI 建议 ${id} 不存在`);
     }
-    await this.stations.assertWritableInTask(stationId, user, suggestionTaskId);
+    await this.stations.assertWritableInTask(stationId, user, suggestionTaskId ?? taskId);
   }
 
   /** 送入闭环：红线未确认 422 REDLINE_CONFIRM_REQUIRED；Case 审核通过后才创建执行任务 */

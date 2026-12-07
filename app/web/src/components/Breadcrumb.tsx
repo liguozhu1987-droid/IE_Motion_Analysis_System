@@ -35,6 +35,7 @@ const PAGE_LABEL: Record<string, string> = {
   'ai-suggestions': 'AI 建议',
   'ai-segment': 'AI 自动分解',
   'ai-waste': '浪费识别',
+  feedback: '问题反馈',
 };
 
 /** 面包屑：全程可见可点回溯；L1 下钻即筛选（区域/公司级可点清除） */

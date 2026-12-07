@@ -1,6 +1,6 @@
 ---
 tags: ["冒烟","回归基线","生产库副作用","待确认"]
-status: pending
+status: claimed
 date: 2026-11-22
 source-agent: Claude (Opus 5 / Sonnet 5 会话)
 target-agent: 下一个接手 Agent

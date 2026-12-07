@@ -11,7 +11,14 @@ import { TaskStation } from '../../entities/task-station.entity';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
 import { currentTenantId } from '../../tenant/tenant-context';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
-import { aggregateCycleElements, computeCycleMetrics } from '../elements/cycle-metrics';
+import {
+  aggregateCycleElements,
+  computeCycleMetrics,
+  elementsWithPeriodicUnitTime,
+  type CycleActionSampleStats,
+  type CycleElementTime,
+} from '../elements/cycle-metrics';
+import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 
 export type AnalysisSource = 'manual' | 'ai_assisted';
 
@@ -23,6 +30,20 @@ export function filterBySource<T extends { source?: string | null }>(elements: T
   if (!source) return elements;
   if (source === 'manual') return elements.filter((el) => el.source !== 'ai_assisted');
   return elements.filter((el) => el.source === 'ai_assisted');
+}
+
+function cycleActionOutliers(actions: Array<CycleElementTime & CycleActionSampleStats>) {
+  return actions
+    .filter((action) => action.statistical_outlier_cycle_numbers.length > 0)
+    .map((action) => ({
+      element_id: String(action.element_id ?? ''),
+      seq: Number(action.seq ?? 0),
+      type: String(action.type ?? ''),
+      desc: String(action.desc ?? ''),
+      statistical_outlier_cycle_numbers: action.statistical_outlier_cycle_numbers,
+      effective_sample_count: action.effective_sample_count,
+      eligible_cycle_count: action.eligible_cycle_count,
+    }));
 }
 
 /**
@@ -86,11 +107,15 @@ export class AnalysisService {
         order: { cycle_no: 'ASC' },
       })
       : [];
-    const cycleActions = cycles.length ? aggregateCycleElements(rawElements as any[], cycles) : null;
-    const allElements = cycleActions?.actions ?? rawElements;
+    const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
+    const cycleActions = cycles.length ? aggregateCycleElements(rawElements as any[], cycles, templateActions) : null;
+    const allElements = cycleActions?.actions ?? elementsWithPeriodicUnitTime(rawElements as any[], cycles);
     const elements = filterBySource(allElements, source);
     const metricElements = filterBySource(rawElements, source);
-    const cycleMetrics = cycles.length ? computeCycleMetrics(cycles, metricElements as any[]) : null;
+    const sourceCycleActions = source
+      ? aggregateCycleElements(metricElements as any[], cycles, templateActions)
+      : cycleActions;
+    const cycleMetrics = cycles.length ? computeCycleMetrics(cycles, metricElements as any[], templateActions) : null;
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
     const result = analyzeStation(analysisStation, elements, vaRules.json, wasteRules.json);
@@ -102,6 +127,8 @@ export class AnalysisService {
       cycle_metrics: cycleMetrics,
       cycle_action_variations: (cycleActions?.variations ?? [])
         .filter((variation) => !source || variation.source === source),
+      template_coverage: sourceCycleActions?.template_coverage ?? null,
+      cycle_action_outliers: cycleActionOutliers(sourceCycleActions?.actions ?? []),
       rule_versions: { va_rules: vaRules.version, waste_triggers: wasteRules.version },
       task_scope: scopeMarker(scope),
     };
@@ -172,10 +199,14 @@ export class AnalysisService {
         order: { cycle_no: 'ASC' },
       })
       : [];
-    const cycleActions = cycles.length ? aggregateCycleElements(rawElements as any[], cycles) : null;
-    const allElements = cycleActions?.actions ?? rawElements;
+    const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
+    const cycleActions = cycles.length ? aggregateCycleElements(rawElements as any[], cycles, templateActions) : null;
+    const allElements = cycleActions?.actions ?? elementsWithPeriodicUnitTime(rawElements as any[], cycles);
     const elements = filterBySource(allElements, source);
     const metricElements = filterBySource(rawElements, source);
+    const sourceCycleActions = source
+      ? aggregateCycleElements(metricElements as any[], cycles, templateActions)
+      : cycleActions;
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
     const result = analyzeStation(station, elements, vaRules.json, wasteRules.json);
@@ -183,9 +214,11 @@ export class AnalysisService {
       ...result,
       element_source: source ?? 'all',
       source_counts: sourceCounts,
-      cycle_metrics: cycles.length ? computeCycleMetrics(cycles, metricElements as any[]) : null,
+      cycle_metrics: cycles.length ? computeCycleMetrics(cycles, metricElements as any[], templateActions) : null,
       cycle_action_variations: (cycleActions?.variations ?? [])
         .filter((variation) => !source || variation.source === source),
+      template_coverage: sourceCycleActions?.template_coverage ?? null,
+      cycle_action_outliers: cycleActionOutliers(sourceCycleActions?.actions ?? []),
     };
   }
 
@@ -280,10 +313,11 @@ export class AnalysisService {
           order: { cycle_no: 'ASC' },
         })
         : [];
-      const cycleActions = cycles.length ? aggregateCycleElements(raw as any[], cycles) : null;
-      const all = cycleActions?.actions ?? raw;
+      const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
+      const cycleActions = cycles.length ? aggregateCycleElements(raw as any[], cycles, templateActions) : null;
+      const all = cycleActions?.actions ?? elementsWithPeriodicUnitTime(raw as any[], cycles);
       const metricElements = filterBySource(raw, source);
-      if (cycles.length) cycleMetricsByStation[station.station_id] = computeCycleMetrics(cycles, metricElements as any[]);
+      if (cycles.length) cycleMetricsByStation[station.station_id] = computeCycleMetrics(cycles, metricElements as any[], templateActions);
       for (const variation of cycleActions?.variations ?? []) {
         if (source && variation.source !== source) continue;
         cycleActionVariations.push({ station_id: station.station_id, ...variation });

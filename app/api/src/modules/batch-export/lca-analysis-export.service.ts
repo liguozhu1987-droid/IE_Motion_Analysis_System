@@ -11,7 +11,12 @@ import { TaskStation } from '../../entities/task-station.entity';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
 import { RulesService } from '../../core/rules/rules.service';
 import { TasksService } from '../decomposition-tasks/tasks.service';
-import { aggregateCycleElements } from '../elements/cycle-metrics';
+import {
+  aggregateCycleElements,
+  elementsWithPeriodicUnitTime,
+  type CycleActionSampleStats,
+} from '../elements/cycle-metrics';
+import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 import { collectAdoptedMeasures, type AdoptedMeasureRecord, type ExportAction } from './adopted-measures';
 import { buildLcaWorkbook, type LcaAction, type LcaNote, type LcaStationModel } from './lca-template-workbook';
 import { makeBucketResolver } from './time-buckets';
@@ -140,6 +145,7 @@ export class LcaAnalysisExportService {
       where: { tenant_id: user.tenantId, task_id: task.task_id, station_id: In(stationIds) },
       order: { cycle_no: 'ASC' },
     });
+    const templateActions = await loadCycleTemplateActions(this.ds, cycleRows);
     const cyclesByStation = new Map<string, CycleObservation[]>();
     for (const cycle of cycleRows) {
       const stationId = String(cycle.station_id);
@@ -158,13 +164,9 @@ export class LcaAnalysisExportService {
       const station = stationById.get(stationId)!;
       const stationElements = manualElements.filter((element) => String(element.station_id) === stationId);
       const stationCycles = cyclesByStation.get(stationId) ?? [];
-      const analyzedElements = stationCycles.length
-        ? aggregateCycleElements(stationElements, stationCycles).actions
-        : stationElements.map((element) => ({
-          ...element,
-          is_cycle_variation: false,
-          sample_element_ids: [String(element.element_id)],
-        }));
+      const analyzedElements: (Element & Partial<CycleActionSampleStats & { analysis_dur_s: number }>)[] = stationCycles.length
+        ? aggregateCycleElements(stationElements, stationCycles, templateActions).actions
+        : elementsWithPeriodicUnitTime(stationElements, stationCycles);
       for (const element of analyzedElements) {
         const action: WorkingAction = {
           stationId,
@@ -172,7 +174,7 @@ export class LcaAnalysisExportService {
           stationName: String(link.station_name_snapshot || station.name),
           seq: Number(element.seq),
           desc: `${element.is_cycle_variation ? '【循环变体】' : ''}${String(element.desc ?? '')}`,
-          durS: Number(element.dur_s) || 0,
+          durS: element.counts_toward_standard_ct === false ? 0 : Number(element.analysis_dur_s ?? element.dur_s) || 0,
           timeBucket: resolveBucket(element.type),
           vaClass: String(element.va_class ?? ''),
           hand: String(element.hand ?? ''),

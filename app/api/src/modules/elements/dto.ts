@@ -24,6 +24,9 @@ export class ElementItemDto {
   @IsOptional() @IsString() @MaxLength(36) cycle_id?: string;
   @IsOptional() @IsString() @MaxLength(36) cycle_action_key?: string;
   @IsOptional() @IsString() @MaxLength(36) template_element_id?: string;
+  @IsOptional() @IsIn(['cycle', 'periodic']) activity_kind?: 'cycle' | 'periodic';
+  @IsOptional() @IsNumber() @Min(0.01) frequency_qty?: number;
+  @IsOptional() @IsIn(['piece', 'cycle']) frequency_unit?: 'piece' | 'cycle';
 }
 
 export class CycleObservationDto {
@@ -48,7 +51,7 @@ export class TaskScopedDto {
 export class SubmitElementsDto extends TaskScopedDto {
   /** 写守卫：必须等于工位当前 version（封存版本只读），缺省视为当前版本 */
   @IsOptional() @IsNumber() bol_version?: number;
-  /** 有效循环数（V3 规则的服务端裁决字段，缺失由 V3 报"不足15个"，与 MVP 口径一致） */
+  /** 有效循环数（V3 规则的服务端裁决字段；少于 3 个时不能提交） */
   @IsOptional() @IsNumber() cycle_count?: number;
   @IsOptional() @IsNumber() cv?: number;
   /** Explicit null means no persistent source asset; omission keeps the legacy manual sentinel. */

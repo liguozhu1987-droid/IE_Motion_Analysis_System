@@ -311,18 +311,9 @@ export class SuggestionsService {
           hint: '先在该工位点“开始复测”并提交复测分解',
         });
       }
-      const ctQb = this.ds.getRepository(Element)
-        .createQueryBuilder('e')
-        .select('COALESCE(SUM(e.std_time), 0)', 'ct')
-        .where('e.station_id = :sid AND e.bol_version = :ver AND e.outlier_flag = 0 AND e.tenant_id = :tid',
-          {
-            sid: imp.station_id,
-            ver: await this.scope.selectedStationVersion(imp.station_id, scope.task_id, station.version),
-            tid: station.tenant_id,
-          });
-      if (scope.task_id) ctQb.andWhere('e.task_id = :taskId', { taskId: scope.task_id });
-      const ctAgg = await ctQb.getRawOne();
-      patch.after_ct = round2(Number(ctAgg?.ct ?? 0));
+      const version = await this.scope.selectedStationVersion(imp.station_id, scope.task_id, station.version);
+      const analysis = await this.analysis.analyzeStationAtVersion(station, version, scope.task_id);
+      patch.after_ct = round2(Number(analysis.metrics?.ct ?? 0));
     }
     return patch;
   }
@@ -350,6 +341,9 @@ export class SuggestionsService {
     if (!imp) throw new NotFoundException(`改善建议 ${impId} 不存在`);
     const station = await this.stationRepo.findOne({ station_id: imp.station_id });
     if (!station) throw new NotFoundException(`工位 ${imp.station_id} 不存在`);
+    const reportVersion = taskId
+      ? await this.scope.selectedStationVersion(station.station_id, taskId, station.version)
+      : station.version;
 
     // 涉及要素按 element_id 解析（不按当前版本指针）：建议引用的是"提改进时的版本"，
     // 复测后版本指针前移，所引用要素仍须可在建议书中展示（MVP 同口径）。
@@ -363,10 +357,25 @@ export class SuggestionsService {
           ? { element_id: In(ids), tenant_id: station.tenant_id, task_id: taskId ?? imp.task_id }
           : { element_id: In(ids), tenant_id: station.tenant_id },
       } as any);
+      const periodicStdById = new Map<string, number>();
+      const periodicVersions = [...new Set(rows
+        .filter((el) => el.activity_kind === 'periodic')
+        .map((el) => Number(el.bol_version)))];
+      for (const version of periodicVersions) {
+        const analysis = await this.analysis.analyzeStationAtVersion(
+          station, version, imp.task_id ? taskId ?? imp.task_id : undefined,
+        );
+        for (const element of analysis.elements ?? []) {
+          if (element.activity_kind === 'periodic') {
+            periodicStdById.set(String(element.element_id), Number(element.std_time));
+          }
+        }
+      }
       const byId = new Map(rows.map((r) => [r.element_id, r]));
       involved = ids.map((id) => byId.get(id)).filter(Boolean)
         .map((el) => ({
-          seq: el.seq, type: el.type, desc: el.desc, std_time: Number(el.std_time),
+          seq: el.seq, type: el.type, desc: el.desc,
+          std_time: periodicStdById.get(el.element_id) ?? Number(el.std_time),
           va_class: el.va_class, source: String(el.source ?? 'manual'), bol_version: Number(el.bol_version),
         }));
     }
@@ -392,7 +401,7 @@ export class SuggestionsService {
         station_code: station.station_code,
         station_name: station.name,
         line_id: station.line_id,
-        version: station.version,
+        version: reportVersion,
         imp_id: imp.imp_id,
         generated_at: new Date().toISOString(),
         generated_by: operator || 'IE',

@@ -69,15 +69,23 @@ try {
         va_class: 'RNVA', outlier_flag: 0, outlier_reason: '',
         rating: 1, allowance: 0.15, source: 'manual',
       },
+      {
+        seq: 3, start_ms: 2500, dur_s: 10, hand: 'B', type: '其他', desc: '整理包装箱',
+        va_class: 'RNVA', outlier_flag: 0, rating: 1, allowance: 0.15,
+        activity_kind: 'periodic', frequency_qty: 10, frequency_unit: 'piece',
+      },
     ],
     cycles: [{
       cycle_id: 'cycle-1', cycle_no: 1,
     }],
-    standardTime: (element) => Math.round(element.dur_s * element.rating * (1 + element.allowance) * 100) / 100,
+    standardTime: (element) => element.activity_kind === 'periodic'
+      ? 1.15
+      : Math.round(element.dur_s * element.rating * (1 + element.allowance) * 100) / 100,
   }));
   const header = rows[0];
   const first = rows[1];
   const second = rows[2];
+  const third = rows[3];
   const index = (name) => header.indexOf(name);
   let pass = 0;
   const ok = (name, condition) => {
@@ -89,10 +97,12 @@ try {
   ok('动作主数据先于循环上下文，且循环信息按时间研究顺序排列',
     index('序号') < index('起点ms')
       && index('起点ms') < index('手别')
-      && index('标准工时') < index('循环号')
-      && header.length === 19
+      && index('单件标准工时') < index('循环号')
+      && header.length === 21
       && header[18] === '循环号'
-      && rows.every((row) => row.length === 19));
+      && header[19] === '作业类别'
+      && header[20] === '周期频次'
+      && rows.every((row) => row.length === 21));
   ok('导入兼容必需列名保持不变',
     ['序号', '手别', '类型', '描述', '时长s', 'VA类别', '异常标记', '异常原因', '评比', '宽放']
       .every((name) => index(name) >= 0));
@@ -101,7 +111,7 @@ try {
       && first[index('起点ms')] === '0'
       && first[index('止点ms')] === '100'
       && first[index('评定状态')] === '未评定'
-      && first[index('标准工时')] === '0.12');
+      && first[index('单件标准工时')] === '0.12');
   ok('无循环关联显式标记且可选字段不留空',
     first[index('循环号')] === '未分循环'
       && first.every((value) => value.length > 0));
@@ -110,6 +120,8 @@ try {
       && second[index('异常原因')] === '未填写'
       && second[index('要素来源')] === 'AI辅助'
       && second[index('循环号')] === '1'
+      && third[index('作业类别')] === '周期作业'
+      && third[index('周期频次')] === '每 10 件'
       && !['循环起点ms', '循环止点ms', '循环状态', '纳入统计', '循环原因',
         '模板ID', '模板名称', '样本覆盖理由'].some((name) => index(name) >= 0));
   const savedReasonRows = parseCsv(buildWorkbenchDraftCsv({

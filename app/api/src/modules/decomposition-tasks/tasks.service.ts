@@ -29,7 +29,8 @@ import { assertTaskOperable, findReadableTask } from '../../core/task-scope/task
 import { hasFullAccess } from '../../rbac/full-access';
 import { taskElementId } from '../../core/shared/util';
 import { taskCompletionBlockers, taskTransition, TaskLifecycleAction } from './task-lifecycle';
-import { computeCycleMetrics } from '../elements/cycle-metrics';
+import { computeCycleMetrics, periodicUnitStandardTime } from '../elements/cycle-metrics';
+import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 
 class TaskRepository extends BaseRepository<DecompositionTask> {
   protected entityTarget() { return DecompositionTask; }
@@ -424,17 +425,25 @@ export class TasksService {
         const version = Number(row.bol_version);
         byVersion.set(version, [...(byVersion.get(version) ?? []), row]);
       }
+      const cycles = await this.ds.getRepository(CycleObservation).find({
+        where: { tenant_id: user.tenantId, task_id: taskId, station_id: link.station_id } as any,
+      });
+      const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
       revisionsByStation.set(link.station_id, [...byVersion.entries()].map(([bol_version, items]) => {
         const aiCount = items.filter((item) => item.source === 'ai_assisted').length;
         const element_source = aiCount === items.length
           ? 'ai_assisted'
           : aiCount === 0 ? 'manual' : 'mixed';
+        const versionCycles = cycles.filter((cycle) => Number(cycle.bol_version) === bol_version);
+        const cycleCt = versionCycles.length
+          ? computeCycleMetrics(versionCycles, items, templateActions).standard_ct_average
+          : null;
         return {
           bol_version,
           element_source,
           element_count: items.length,
-          ct: items.filter((item) => Number(item.outlier_flag) === 0)
-            .reduce((sum, item) => sum + Number(item.std_time), 0),
+          ct: cycleCt ?? items.filter((item) => Number(item.outlier_flag) === 0)
+            .reduce((sum, item) => sum + periodicUnitStandardTime(item, versionCycles), 0),
         };
       }));
     }
@@ -651,10 +660,11 @@ export class TasksService {
         bol_version: dto.bol_version,
       },
     });
-    const cycleCt = cycles.length ? computeCycleMetrics(cycles, rows).standard_ct_average : null;
+    const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
+    const cycleCt = cycles.length ? computeCycleMetrics(cycles, rows, templateActions).standard_ct_average : null;
     const ct = cycleCt === null
       ? rows.filter((row) => Number(row.outlier_flag) === 0)
-        .reduce((sum, row) => sum + Number(row.std_time), 0)
+        .reduce((sum, row) => sum + periodicUnitStandardTime(row, cycles), 0)
       : cycleCt;
     await this.ds.transaction(async (manager) => {
       const before = { bol_version: member.bol_version, ct_snapshot: member.ct_snapshot };

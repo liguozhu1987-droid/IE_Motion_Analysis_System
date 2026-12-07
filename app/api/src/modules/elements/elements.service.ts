@@ -21,7 +21,14 @@ import { AuthUser } from '../../auth/auth-user.interface';
 import { hasFullAccess } from '../../rbac/full-access';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 import { scopeMarker, withTask } from '../../core/task-scope/task-scope';
-import { computeCycleMetrics, requiredCycleSamples, type CycleMetrics, type CycleSamplePolicy } from './cycle-metrics';
+import {
+  aggregateCycleElements,
+  computeCycleMetrics,
+  requiredCycleSamples,
+  type CycleMetrics,
+  type CycleSamplePolicy,
+} from './cycle-metrics';
+import { loadCycleTemplateActions } from './cycle-template-actions';
 
 /**
  * 要素分解服务（MVP elements/service.js 1:1 平移）。
@@ -128,10 +135,30 @@ export class ElementsService {
     stationId?: string,
   ): Promise<{ errors: { code: string; message: string; element_seq?: number | null }[]; warnings: { code: string; message: string }[]; metrics: CycleMetrics | null }> {
     const cycles = payload.cycles ?? [];
-    if (cycles.length === 0) return { errors: [], warnings: [], metrics: null };
-
     const errors: { code: string; message: string; element_seq?: number | null }[] = [];
     const warnings: { code: string; message: string }[] = [];
+    for (const element of payload.elements) {
+      if (element.activity_kind !== 'periodic') continue;
+      const frequencyQty = Number(element.frequency_qty ?? 1);
+      const frequencyUnit = element.frequency_unit ?? 'piece';
+      if (!Number.isFinite(frequencyQty) || frequencyQty <= 0) {
+        errors.push({ code: 'PERIODIC', element_seq: element.seq ?? null, message: `周期作业 #${element.seq ?? '?'} 的频次必须大于 0` });
+      }
+      if (!['piece', 'cycle'].includes(frequencyUnit)) {
+        errors.push({ code: 'PERIODIC', element_seq: element.seq ?? null, message: `周期作业 #${element.seq ?? '?'} 的频次单位无效` });
+      }
+      if (element.cycle_id) {
+        errors.push({ code: 'PERIODIC', element_seq: element.seq ?? null, message: `周期作业 #${element.seq ?? '?'} 必须独立于观察循环` });
+      }
+      if (frequencyUnit === 'cycle' && !cycles.some((cycle) =>
+        ['normal', 'variant'].includes(String(cycle.status))
+        && cycle.include_in_stats
+        && Number(cycle.good_qty ?? 1) > 0)) {
+        errors.push({ code: 'PERIODIC', element_seq: element.seq ?? null, message: `周期作业 #${element.seq ?? '?'} 按循环计频时，至少需要一个纳入统计的正常/变体循环` });
+      }
+    }
+    if (cycles.length === 0) return { errors, warnings, metrics: null };
+
     const ids = new Set<string>();
     const numbers = new Set<number>();
     const ordered = [...cycles].sort((a, b) => Number(a.start_ms) - Number(b.start_ms));
@@ -168,6 +195,7 @@ export class ElementsService {
 
     const byId = new Map(cycles.map((cycle) => [cycle.cycle_id, cycle]));
     for (const element of payload.elements) {
+      if (element.activity_kind === 'periodic') continue;
       const cycle = element.cycle_id ? byId.get(element.cycle_id) : undefined;
       if (!cycle) {
         errors.push({ code: 'CYCLE', element_seq: element.seq ?? null, message: `要素 #${element.seq ?? '?'} 未归属到任何循环` });
@@ -217,9 +245,35 @@ export class ElementsService {
         Number(element.allowance ?? 0.15),
       ),
     }));
-    const metrics = computeCycleMetrics(cycles, metricElements as any[]);
+    const templateActions = await loadCycleTemplateActions(this.ds, cycles as any[]);
+    const metrics = computeCycleMetrics(cycles, metricElements as any[], templateActions);
+    const actionAggregation = aggregateCycleElements(metricElements as any[], cycles as any[], templateActions);
+    for (const action of actionAggregation.actions) {
+      if (action.activity_kind === 'periodic') continue;
+      if (action.effective_sample_count < 2 || action.coverage_pct < 0.5) {
+        warnings.push({
+          code: 'W_ACTION_SAMPLE_LOW',
+          message: `${action.is_cycle_variation ? '变体' : '基准'}动作「${String(action.desc ?? '')}」有效样本 ${action.effective_sample_count} 个，正常循环覆盖率 ${(action.coverage_pct * 100).toFixed(0)}%；请核查是否需要模板或补充观测`,
+        });
+      }
+    }
+    for (const action of actionAggregation.unobserved_template_actions) {
+      warnings.push({
+        code: 'W_TEMPLATE_ACTION_UNOBSERVED',
+        message: `模板基准动作「${String(action.desc ?? '')}」没有有效观测，不计入标准 CT；请补充观测或确认模板内容`,
+      });
+    }
+    for (const cycle of cycles) {
+      if (['abnormal', 'incomplete'].includes(String(cycle.status))
+        && (cycle.include_in_stats === true || Number(cycle.include_in_stats) === 1)) {
+        warnings.push({
+          code: 'W_EXCEPTIONAL_CYCLE_OBSERVATION_ONLY',
+          message: `循环 ${cycle.cycle_no} 已纳入实测 CT/CV 样本，但不会参与标准 CT 计算`,
+        });
+      }
+    }
     if (metrics.sample_count === 0) {
-      errors.push({ code: 'V3', message: '没有纳入统计的有效循环；请至少保留一个有效循环，异常/未完成循环可排除但不会计入 CT' });
+      errors.push({ code: 'V3', message: '没有纳入统计的有效循环；请至少保留一个有效循环。异常/未完成循环重新纳入后只参与实测 CT/CV，不参与标准 CT' });
       return { errors, warnings, metrics };
     }
     const representative = cycles
@@ -230,7 +284,8 @@ export class ElementsService {
         || Number(a.start_ms) - Number(b.start_ms))[0];
     if (!representative) {
       errors.push({ code: 'CYCLE', message: '至少需要一个纳入统计、合格产量大于 0 的正常循环作为动作描述基准' });
-    } else if (!payload.elements.some((element) => element.cycle_id === representative.cycle_id)) {
+    } else if (!payload.elements.some((element) => element.cycle_id === representative.cycle_id)
+      && !templateActions.some((action) => action.cycle_template_id === representative.cycle_template_id)) {
       errors.push({ code: 'CYCLE', message: `正常循环 ${representative.cycle_no} 没有动作要素，无法作为动作描述基准` });
     }
     const policy = this.samplePolicy();
@@ -551,11 +606,14 @@ export class ElementsService {
           cycle_id: el.cycle_id ?? null,
           cycle_action_key: cycleActionKeyByItem.get(el) ?? el.cycle_action_key ?? null,
           template_element_id: templateElementIdByItem.get(el) ?? el.template_element_id ?? null,
+          activity_kind: el.activity_kind === 'periodic' ? 'periodic' : 'cycle',
+          frequency_qty: el.activity_kind === 'periodic' ? Number(el.frequency_qty ?? 1) : 1,
+          frequency_unit: el.activity_kind === 'periodic' ? (el.frequency_unit ?? 'piece') : 'piece',
         });
         await mgr.save(row);
       }
       const legacyAgg = payload.cycles?.length ? null : await mgr.createQueryBuilder(Element, 'e')
-        .select('COALESCE(SUM(e.std_time), 0)', 'ct')
+        .select("COALESCE(SUM(CASE WHEN e.activity_kind = 'periodic' AND e.frequency_unit = 'piece' THEN e.std_time / NULLIF(e.frequency_qty, 0) WHEN e.activity_kind = 'periodic' THEN 0 ELSE e.std_time END), 0)", 'ct')
         .where('e.station_id = :sid AND e.bol_version = :ver AND e.outlier_flag = 0 AND e.tenant_id = :tid',
           { sid: stationId, ver: version, tid: tenantId })
         .getRawOne();
@@ -626,6 +684,8 @@ export class ElementsService {
     const iReason = find(['异常原因', 'outlier_reason']);
     const iRating = find(['评比', 'rating']);
     const iAllowance = find(['宽放', 'allowance']);
+    const iActivityKind = find(['作业类别', 'activity_kind']);
+    const iFrequency = find(['周期频次', 'frequency']);
 
     const defaults = this.defaultVaMap();
     const errors: { code: string; line: number; message: string }[] = [];
@@ -641,6 +701,13 @@ export class ElementsService {
       if (!HANDS.includes(hand)) { errors.push({ code: 'IMPORT', line, message: `第${line}行：手别必须是 L/R/B` }); continue; }
       let va = iVa >= 0 ? String(cells[iVa] ?? '').trim() : '';
       if (!VA_CLASSES.includes(va)) va = defaults[type];
+      const periodic = iActivityKind >= 0 && String(cells[iActivityKind] ?? '').trim() === '周期作业';
+      const frequencyText = iFrequency >= 0 ? String(cells[iFrequency] ?? '').trim() : '';
+      const frequencyMatch = /^每\s*([\d.]+)\s*(件|循环)$/.exec(frequencyText);
+      if (periodic && (!frequencyMatch || !(Number(frequencyMatch[1]) > 0))) {
+        errors.push({ code: 'IMPORT', line, message: `第${line}行：周期作业频次格式应为「每 N 件」或「每 N 循环」` });
+        continue;
+      }
       parsed.push({
         seq: Number(cells[iSeq]) || parsed.length + 1,
         hand,
@@ -652,6 +719,9 @@ export class ElementsService {
         outlier_reason: iReason >= 0 ? String(cells[iReason] ?? '').trim() : '',
         rating: iRating >= 0 && Number(cells[iRating]) ? Number(cells[iRating]) : 1.0,
         allowance: iAllowance >= 0 && Number(cells[iAllowance]) ? Number(cells[iAllowance]) : 0.15,
+        activity_kind: periodic ? 'periodic' : 'cycle',
+        frequency_qty: periodic ? Number(frequencyMatch?.[1]) : 1,
+        frequency_unit: periodic && frequencyMatch?.[2] === '循环' ? 'cycle' : 'piece',
       });
     }
     if (errors.length) {
@@ -677,6 +747,9 @@ export class ElementsService {
         outlier_reason: row.outlier_reason,
         rating: row.rating,
         allowance: row.allowance,
+        activity_kind: row.activity_kind,
+        frequency_qty: row.frequency_qty,
+        frequency_unit: row.frequency_unit,
       };
       cursor += Math.round(dur * 1000);
       return el;
@@ -718,7 +791,8 @@ export class ElementsService {
       throw new NotFoundException(`要素 ${elementIdValue} 不属于当前任务`);
     }
     const station = await this.stations.get(element.station_id);
-    if (element.bol_version !== station.version) {
+    const selectedVersion = await this.scope.selectedStationVersion(element.station_id, scope.task_id, station.version);
+    if (element.bol_version !== selectedVersion) {
       throw new ConflictException(`v${element.bol_version} 已封存只读，不能改判`);
     }
     const next = payload.va_class;
@@ -742,7 +816,8 @@ export class ElementsService {
       throw new NotFoundException(`要素 ${elementIdValue} 不属于当前任务`);
     }
     const station = await this.stations.get(element.station_id);
-    if (element.bol_version !== station.version) {
+    const selectedVersion = await this.scope.selectedStationVersion(element.station_id, scope.task_id, station.version);
+    if (element.bol_version !== selectedVersion) {
       throw new ConflictException(`v${element.bol_version} 已封存只读，不能确认`);
     }
     const value = VA_CLASSES.includes(payload.va_class ?? '') ? (payload.va_class as string) : element.va_class;

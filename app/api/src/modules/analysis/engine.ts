@@ -186,13 +186,21 @@ export function handsChart(elements: any[]): any {
  */
 export function analyzeStation(station: any, elements: any[], vaRules: any, wasteRules: any): any {
   const classified = classifyElements(elements, vaRules);
-  const active = classified.filter((el) => Number(el.outlier_flag) === 0);
+  const active = classified.filter((el) =>
+    Number(el.outlier_flag) === 0
+    && el.is_cycle_variation !== true
+    && el.counts_toward_standard_ct !== false);
   const ct = round2(active.reduce((acc, el) => acc + Number(el.std_time), 0));
   const sums: Record<string, number> = { VA: 0, RNVA: 0, NVA: 0 };
   for (const el of active) sums[el.va_effective] = (sums[el.va_effective] ?? 0) + Number(el.std_time);
   const pct = (value: number) => (ct > 0 ? round1((value / ct) * 100) : 0);
   const wastes = detectWastes(active, ct, wasteRules);
-  const pending = classified.filter((el) => Number(el.outlier_flag) === 0 && el.va_confidence === 'low' && !MARK_RE.test(String(el.desc ?? '')));
+  const pending = classified.filter((el) =>
+    Number(el.outlier_flag) === 0
+    && el.is_cycle_variation !== true
+    && el.counts_toward_standard_ct !== false
+    && el.va_confidence === 'low'
+    && !MARK_RE.test(String(el.desc ?? '')));
   const outliers = classified
     .filter((el) => Number(el.outlier_flag) === 1)
     .map((el) => ({ element_id: el.element_id, seq: el.seq, type: el.type, desc: el.desc, dur_s: Number(el.dur_s), std_time: Number(el.std_time), reason: el.outlier_reason }));

@@ -34,5 +34,8 @@ export class Element {
   @Column({ length: 36, nullable: true }) cycle_id: string | null;
   @Column({ length: 36, nullable: true }) cycle_action_key: string | null;
   @Column({ length: 36, nullable: true }) template_element_id: string | null;
+  @Column({ length: 12, default: 'cycle' }) activity_kind: string;
+  @Column({ type: 'decimal', precision: 10, scale: 2, default: 1 }) frequency_qty: number;
+  @Column({ length: 8, default: 'piece' }) frequency_unit: string;
   @CreateDateColumn() created_at: Date;
 }

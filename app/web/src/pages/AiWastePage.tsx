@@ -856,12 +856,10 @@ export default function AiWastePage(
                                 onClick={() => void transferIssue(issue)}>
                                 转入改善
                               </button>
-                              <details className="aw-row-more">
-                                <summary>更多</summary>
-                                <button type="button" className="btn sm ghost"
-                                  disabled={issueActionBusyId !== null}
-                                  onClick={() => void ignoreIssue(issue)}>忽略问题</button>
-                              </details>
+                              <button type="button" className="btn sm ghost"
+                                disabled={issueActionBusyId !== null}
+                                title="忽略后不会创建改善项"
+                                onClick={() => void ignoreIssue(issue)}>忽略问题</button>
                             </>
                           ) : <span className="muted">—</span>}
                         </div>

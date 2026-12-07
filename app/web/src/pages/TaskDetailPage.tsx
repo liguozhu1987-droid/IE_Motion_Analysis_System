@@ -437,10 +437,10 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
                   .filter((candidate) => !taskMembers.some((member) => member.user_id === candidate.user_id))
                   .map((candidate) => ({ value: candidate.user_id, label: `${candidate.display_name} (${candidate.username})` }))]}
                 disabled={busy} />
-              <select aria-label="新成员角色" value={memberRole} onChange={(event) => setMemberRole(event.target.value as 'viewer' | 'operator')} disabled={busy}>
-                <option value="viewer">查看者</option>
-                <option value="operator">参与者</option>
-              </select>
+              <SelectMenu ariaLabel="新成员角色" value={memberRole}
+                options={[{ value: 'viewer', label: '查看者' }, { value: 'operator', label: '参与者' }]}
+                onChange={(value) => setMemberRole(value as 'viewer' | 'operator')}
+                disabled={busy} triggerStyle={{ minWidth: 150 }} />
               <button className="btn sm" onClick={() => void addTaskMember()} disabled={!memberUserId || busy}>添加成员</button>
             </div>
           )}
@@ -452,11 +452,11 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
                 <div className="task-member-row" key={member.user_id}>
                   <div><strong>{member.display_name}</strong><span className="muted">{member.username}</span></div>
                   {canEditMembers ? (
-                    <select aria-label={`${member.display_name}的任务角色`} value={member.member_role}
-                      disabled={busy} onChange={(event) => void updateTaskMemberRole(member, event.target.value as 'viewer' | 'operator')}>
-                      <option value="viewer">查看者</option>
-                      <option value="operator">参与者</option>
-                    </select>
+                    <SelectMenu ariaLabel={`${member.display_name}的任务角色`} value={member.member_role}
+                      options={[{ value: 'viewer', label: '查看者' }, { value: 'operator', label: '参与者' }]}
+                      disabled={busy}
+                      onChange={(value) => void updateTaskMemberRole(member, value as 'viewer' | 'operator')}
+                      triggerStyle={{ width: '100%' }} />
                   ) : <span className="task-status">{member.member_role === 'operator' ? '参与者' : '查看者'}</span>}
                   {canEditMembers && <button className="btn ghost sm" disabled={busy} onClick={() => void removeTaskMember(member)}>移除</button>}
                 </div>

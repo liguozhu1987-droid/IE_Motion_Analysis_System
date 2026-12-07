@@ -199,9 +199,9 @@ async function main() {
 
   // 演示工位与要素（v3.42：owner 归属——演示工位归 admin；演示共享：L01-ST02 共享给 ie1 editor）
   const stations = [
-    { station_id: 'L01-ST01', tenant_id: 'DEFAULT', line_id: 'L01', name: '上壳装配' },
-    { station_id: 'L01-ST02', tenant_id: 'DEFAULT', line_id: 'L01', name: '锁螺丝' },
-    { station_id: 'L02-ST01', tenant_id: 'OTHER', line_id: 'L02', name: '他租户工位（隔离验证）' },
+    { station_id: 'L01-ST01', station_code: 'L01-ST01', tenant_id: 'DEFAULT', line_id: 'L01', name: '上壳装配' },
+    { station_id: 'L01-ST02', station_code: 'L01-ST02', tenant_id: 'DEFAULT', line_id: 'L01', name: '锁螺丝' },
+    { station_id: 'L02-ST01', station_code: 'L02-ST01', tenant_id: 'OTHER', line_id: 'L02', name: '他租户工位（隔离验证）' },
   ];
   for (const s of stations) {
     const cnt = await ds.getRepository('t_station').countBy({ station_id: s.station_id } as any);

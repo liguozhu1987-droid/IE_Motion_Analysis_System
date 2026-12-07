@@ -9,6 +9,7 @@ import {
   type AiWasteFinding,
   type AiWasteIssue,
 } from '../api';
+import SelectMenu from './SelectMenu';
 
 const FIVE_W_FIELDS = [
   ['what', 'What · 问题是什么'],
@@ -262,13 +263,17 @@ export default function AiWasteAnalysisSetPanel({
           {sets.length > 0 && (
             <label className="aw-analysis-select">
               <span className="muted">清单版本</span>
-              <select value={selectedSetId ?? ''} onChange={(event) => void chooseSet(event.target.value)} disabled={busyKey !== null}>
-                {sets.map((set) => (
-                  <option key={set.set_id} value={set.set_id}>
-                    {set.status === 'open' ? '进行中' : '已定稿'} · v{set.version} · {new Date(set.created_at).toLocaleString()}
-                  </option>
-                ))}
-              </select>
+              <SelectMenu
+                ariaLabel="清单版本"
+                value={selectedSetId ?? ''}
+                onChange={(value) => void chooseSet(value)}
+                options={sets.map((set) => ({
+                  value: set.set_id,
+                  label: `${set.status === 'open' ? '进行中' : '已定稿'} · v${set.version} · ${new Date(set.created_at).toLocaleString()}`,
+                }))}
+                disabled={busyKey !== null}
+                triggerStyle={{ width: '100%' }}
+              />
             </label>
           )}
           {writable && !currentOpenExists && (
@@ -449,16 +454,19 @@ export default function AiWasteAnalysisSetPanel({
                             )}
                             {targets.length > 0 && (
                               <div className="aw-analysis-merge-controls">
-                                <select className="aw-analysis-merge-select" aria-label="选择归并目标"
+                                <SelectMenu
+                                  ariaLabel="选择归并目标"
                                   value={mergeTargets[key] ?? ''}
-                                  onChange={(event) => setMergeTargets((current) => ({ ...current, [key]: event.target.value }))}>
-                                  <option value="">选择归并目标</option>
-                                  {targets.map((target) => (
-                                    <option key={target.item_id} value={target.item_id}>
-                                      {target.data && 'waste_type' in target.data ? target.data.waste_type : '候选项'} · {candidateLabel(target).slice(0, 42)}
-                                    </option>
-                                  ))}
-                                </select>
+                                  onChange={(value) => setMergeTargets((current) => ({ ...current, [key]: value }))}
+                                  options={[
+                                    { value: '', label: '选择归并目标' },
+                                    ...targets.map((target) => ({
+                                      value: target.item_id,
+                                      label: `${target.data && 'waste_type' in target.data ? target.data.waste_type : '候选项'} · ${candidateLabel(target).slice(0, 42)}`,
+                                    })),
+                                  ]}
+                                  triggerClassName="aw-analysis-merge-select"
+                                />
                                 <button type="button" className="btn sm" disabled={busyKey !== null || needsReview || !mergeTargets[key]}
                                   title={needsReview ? '请先在问题清单完成人工复核' : undefined}
                                   onClick={() => void decide(candidate, 'merge', mergeTargets[key])}>归并</button>

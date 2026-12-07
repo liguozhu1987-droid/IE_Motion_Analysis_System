@@ -1,0 +1,311 @@
+{
+  "schema": "ie-gate-report/v1",
+  "generatedAt": "2026-12-07T13:13:19.732Z",
+  "startedAt": "2026-12-07T13:11:55.984Z",
+  "finishedAt": "2026-12-07T13:13:19.732Z",
+  "profile": "fast",
+  "overall": "PASS",
+  "blocking": {
+    "total": 13,
+    "executed": 13,
+    "failed": 0,
+    "passed": 13
+  },
+  "advisory": {
+    "total": 2,
+    "failed": 1,
+    "failedIds": [
+      "repo:traceability"
+    ]
+  },
+  "skipped": [
+    {
+      "id": "eval:ai-segment",
+      "reason": "EVAL_REASON=真值 segments 为空"
+    }
+  ],
+  "noGo": {
+    "maintained": true,
+    "note": "门禁基线不等于解禁声明；QA No-Go 仍以 todo.md §一 与 risk_log.md §四 为准。"
+  },
+  "repo": {
+    "head": "bc37534b038d2722382cfd2a1edec689f3f1f5b1",
+    "headShort": "bc37534",
+    "dirtyCount": 76,
+    "tags": [],
+    "branch": "feature/new_login_information_amend"
+  },
+  "gates": [
+    {
+      "id": "api:typecheck",
+      "title": "API 类型检查（tsc --noEmit）",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 5550,
+      "counts": {
+        "pass": 1,
+        "fail": 0,
+        "unit": "编译错误"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "npm run typecheck",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/api_typecheck.log"
+    },
+    {
+      "id": "api:improvement-scoring",
+      "title": "改善闭环评分内核（统一 ScoringService 纯函数）",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 15059,
+      "counts": {
+        "pass": 10,
+        "fail": 0,
+        "unit": "用例"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "npm run test:improvement-scoring",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/api_improvement_scoring.log"
+    },
+    {
+      "id": "api:cases-isolated",
+      "title": "改善闭环 Case 契约（隔离 SQLite：生成/5W1H/审核/回填/幂等/权限）",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 17091,
+      "counts": {
+        "pass": 1,
+        "fail": 0,
+        "unit": "命令"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "node test/isolated-run.cjs improvement-cases --repeat 1",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/api_cases_isolated.log"
+    },
+    {
+      "id": "api:improvement-eval",
+      "title": "改善闭环规则黄金样本（VA/浪费/ECRSA）",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 9989,
+      "counts": {
+        "pass": 1,
+        "fail": 0,
+        "unit": "命令"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "npm run test:improvement-eval",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/api_improvement_eval.log"
+    },
+    {
+      "id": "web:typecheck",
+      "title": "Web 类型检查（tsc --noEmit）",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 12089,
+      "counts": {
+        "pass": 1,
+        "fail": 0,
+        "unit": "编译错误"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "npm run typecheck",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/web_typecheck.log"
+    },
+    {
+      "id": "web:css-classes",
+      "title": "CSS 类名「用了但未定义」静态门禁",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 549,
+      "counts": {
+        "pass": 1,
+        "fail": 0,
+        "unit": "未定义类名"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "npm run test:css-classes",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/web_css_classes.log"
+    },
+    {
+      "id": "web:desc-hints",
+      "title": "描述联想（公司标准骨架）离线回归",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 962,
+      "counts": {
+        "pass": 6,
+        "fail": 0,
+        "unit": "用例"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "npm run test:desc-hints",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/web_desc_hints.log"
+    },
+    {
+      "id": "web:ms15",
+      "title": "动作标准 MS1.5 + 部位词表离线回归",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 708,
+      "counts": {
+        "pass": 15,
+        "fail": 0,
+        "unit": "用例"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "npm run test:ms15",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/web_ms15.log"
+    },
+    {
+      "id": "web:ms16",
+      "title": "动作标准 MS1.6 离线回归",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 819,
+      "counts": {
+        "pass": 15,
+        "fail": 0,
+        "unit": "用例"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "npm run test:ms16",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/web_ms16.log"
+    },
+    {
+      "id": "web:ai-segment-thresholds",
+      "title": "AI 分解分类阈值规则配置离线回归",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 872,
+      "counts": {
+        "pass": 12,
+        "fail": 0,
+        "unit": "用例"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "npm run test:ai-segment-thresholds",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/web_ai_segment_thresholds.log"
+    },
+    {
+      "id": "web:no-native-select",
+      "title": "禁用原生 <select> 静态扫描（复发≥3轮）",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 271,
+      "counts": {
+        "pass": 1,
+        "fail": 0,
+        "unit": "原生 select"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "node scripts/gates/check-no-native-select.cjs",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/web_no_native_select.log"
+    },
+    {
+      "id": "api:batch-export-contract",
+      "title": "批量导出工作簿离线契约（6-sheet）",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 1251,
+      "counts": {
+        "pass": 20,
+        "fail": 0,
+        "unit": "用例"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "node test/batch-export-contract.cjs",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/api_batch_export_contract.log"
+    },
+    {
+      "id": "api:smoke-isolated",
+      "title": "隔离冒烟契约（临时 SQLite，双遍一致 + 正式库/存储指纹不变）",
+      "blocking": true,
+      "status": "PASS",
+      "exitCode": 0,
+      "durationMs": 17255,
+      "counts": {
+        "pass": 160,
+        "fail": 0,
+        "unit": "用例"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": null,
+      "command": "node test/isolated-run.cjs smoke",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/api_smoke_isolated.log"
+    },
+    {
+      "id": "eval:ai-segment",
+      "title": "AI 分解评测基线（真值/候选缺省时明确 SKIPPED）",
+      "blocking": false,
+      "status": "SKIP",
+      "exitCode": 78,
+      "durationMs": 103,
+      "counts": {
+        "pass": 0,
+        "fail": 0,
+        "unit": "命令"
+      },
+      "skipReason": "EVAL_REASON=真值 segments 为空",
+      "error": null,
+      "note": "0c：首次基线落档。真值必须由人独立标注（模板占位视为未配置）；P0-4 完成后再转 blocking 并按同一真值对比上一版。",
+      "command": "node scripts/gates/run-eval-gate.cjs",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/eval_ai_segment.log"
+    },
+    {
+      "id": "repo:traceability",
+      "title": "版本可追溯（0b 三项判据：工作区干净 / 已打 tag / 某 tag 含 scripts/gates 全部文件）",
+      "blocking": false,
+      "status": "FAIL",
+      "exitCode": 1,
+      "durationMs": 373,
+      "counts": {
+        "pass": 0,
+        "fail": 3,
+        "unit": "判据"
+      },
+      "skipReason": null,
+      "error": null,
+      "note": "0a 落地时必然未达成（待 0b 提交+tag）；保持 advisory，不改变门禁退出码。",
+      "command": "node scripts/gates/check-repo-traceability.cjs",
+      "log": "deliverables/gates/logs/gate-report-20261207-211156/repo_traceability.log"
+    }
+  ],
+  "reportBase": "deliverables/gates/gate-report-20261207-211156"
+}

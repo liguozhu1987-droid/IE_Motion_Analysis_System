@@ -44,7 +44,8 @@ function checkR(name: string, r: { status: number; data: any }, cond: boolean): 
  * 「单版本工位对比 → 409」偶发返回 200。改为统一分配 + 进程内去重，消除随机碰撞。
  */
 const usedStationIds = new Set<string>();
-function uniqueStationId(): string {
+let smokeTaskId: string | null = null;
+function uniqueStationCode(): string {
   for (let i = 0; i < 200; i += 1) {
     const id = `L01-ST${String(Math.floor(Math.random() * 90) + 10)}`;
     if (!usedStationIds.has(id)) { usedStationIds.add(id); return id; }
@@ -52,14 +53,37 @@ function uniqueStationId(): string {
   throw new Error('无法分配唯一测试工位号（L01-ST10..99 已用尽）');
 }
 
-async function api(base: string, method: string, path: string, opts: { token?: string; body?: unknown; tenant?: string } = {}) {
+async function api(base: string, method: string, path: string, opts: {
+  token?: string;
+  body?: unknown;
+  tenant?: string;
+  taskScope?: boolean;
+} = {}) {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (opts.token) headers['authorization'] = `Bearer ${opts.token}`;
   if (opts.tenant) headers['x-tenant-id'] = opts.tenant;
-  const res = await fetch(`${base}${path}`, {
+  const taskScopedEndpoint = path.startsWith('/api/stations/')
+    || path.startsWith('/api/lines/')
+    || path.startsWith('/api/improvements');
+  let requestPath = path;
+  if (smokeTaskId && taskScopedEndpoint && opts.taskScope !== false) {
+    const [pathname, query = ''] = path.split('?', 2);
+    const params = new URLSearchParams(query);
+    if (!params.has('task_id')) params.set('task_id', smokeTaskId);
+    requestPath = `${pathname}?${params.toString()}`;
+  }
+  const bodyRecord = opts.body && typeof opts.body === 'object' && !Array.isArray(opts.body)
+    ? opts.body as Record<string, unknown>
+    : null;
+  const needsTaskBody = path === '/api/stations' && method === 'POST'
+    || path.startsWith('/api/stations/') && path.includes('/elements/');
+  const requestBody = smokeTaskId && needsTaskBody && bodyRecord
+    ? { ...bodyRecord, task_id: bodyRecord.task_id ?? smokeTaskId }
+    : opts.body;
+  const res = await fetch(`${base}${requestPath}`, {
     method,
     headers,
-    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+    body: requestBody === undefined ? undefined : JSON.stringify(requestBody),
   });
   const text = await res.text();
   let json: any = null;
@@ -226,14 +250,31 @@ async function main() {
   check('other1 只见 L02-ST01（反向隔离）', otherIds.length === 1 && otherIds[0] === 'L02-ST01', otherIds);
 
   // —— 6. 业务写入（权限+租户上下文自动注入）——
-  const newStationId = uniqueStationId(); // 幂等：随机工位号（符合 L01-ST01 格式）
-  await cleanStation(cfg, newStationId); // 清理历史碰撞（sqlite/mssql 均适用）
+  const smokeTask = await api(base, 'POST', '/api/tasks', {
+    token: admin.data.accessToken,
+    body: { line_id: 'L01', name: '冒烟测试任务', station_ids: ['L01-ST01', 'L01-ST02'] },
+  });
+  checkR('创建任务级冒烟上下文', smokeTask, smokeTask.status === 200 || smokeTask.status === 201);
+  smokeTaskId = smokeTask.data?.task_id ?? null;
+  if (!smokeTaskId) throw new Error('创建冒烟任务未返回 task_id');
+  const viewerMember = await api(base, 'POST', `/api/tasks/${smokeTaskId}/members`, {
+    token: admin.data.accessToken,
+    body: { user_id: 'u_viewer1', member_role: 'viewer' },
+  });
+  checkR('将 viewer 纳入冒烟任务（只读）', viewerMember, viewerMember.status === 200 || viewerMember.status === 201);
+  const startedTask = await api(base, 'POST', `/api/tasks/${smokeTaskId}/start`, { token: admin.data.accessToken });
+  checkR('启动冒烟任务', startedTask, startedTask.status === 200 || startedTask.status === 201);
+
+  const newStationCode = uniqueStationCode(); // 随机工位编码（符合 L01-ST01 格式）
+  await cleanStation(cfg, newStationCode); // 清理历史碰撞（sqlite/mssql 均适用）
   const created = await api(base, 'POST', '/api/stations', {
     token: admin.data.accessToken,
-    body: { station_id: newStationId, line_id: 'L01', name: '冒烟测试工位', tt: 55 },
+    body: { station_code: newStationCode, line_id: 'L01', name: '冒烟测试工位', tt: 55 },
   });
   checkR('admin 新建工位 → 200/201', created, created.status === 200 || created.status === 201);
   check('新工位自动归属 DEFAULT 租户', created.data?.tenant_id === 'DEFAULT', created.data?.tenant_id);
+  const newStationId = created.data?.station_id;
+  if (!newStationId) throw new Error('新建冒烟工位未返回 station_id');
 
   const badFormat = await api(base, 'POST', '/api/stations', {
     token: admin.data.accessToken,
@@ -258,9 +299,19 @@ async function main() {
 
   // —— 7. 规则库 ——
   const rules = await api(base, 'GET', '/api/rules', { token: admin.data.accessToken });
-  check('规则快照 7 组（含 motion_standard + motion_economy）', rules.status === 200 && Object.keys(rules.data ?? {}).length === 7, rules.data);
-  // 版本号随规则迭代变化（RNVA 改名即 RV1.1、动作标准 MS1.0），断言语义化格式而非写死值
-  check('规则版本齐备（RVx.y/MSx.y/MEx.y 语义化）', Object.values(rules.data ?? {}).every((r: any) => /^(RV|MS|ME)\d+\.\d+$/.test(String(r.version))), rules.data);
+  const requiredRuleCodes = [
+    'va_rules', 'waste_triggers', 'ecrsa_map', 'redline_keywords', 'benefit_params',
+    'motion_standard', 'motion_economy', 'cycle_sample_policy', 'ai_waste_validation',
+  ];
+  check('规则快照含全部9组规则（含 motion_standard + motion_economy）',
+    rules.status === 200 && requiredRuleCodes.every((code) => !!rules.data?.[code]), rules.data);
+  // 核心规则版本随规则迭代变化；周期样本/AI 校验策略使用各自版本前缀。
+  const semanticRuleCodes = [
+    'va_rules', 'waste_triggers', 'ecrsa_map', 'redline_keywords', 'benefit_params',
+    'motion_standard', 'motion_economy',
+  ];
+  check('核心规则版本齐备（RVx.y/MSx.y/MEx.y 语义化）',
+    semanticRuleCodes.every((code) => /^(RV|MS|ME)\d+\.\d+$/.test(String(rules.data?.[code]?.version))), rules.data);
 
   // v3.19 版本号治理：同 code 版本号撞车自动顺延次版本（历史 56 条同名 RV1.0 的修复）
   const curVa = (rules.data as any)?.va_rules?.version ?? 'RV1.0';
@@ -318,13 +369,15 @@ async function main() {
   }
 
   // —— 11. 要素分解模块（V1/V2/V3 / 写守卫 / 事务 / CSV / VA 改判）——
-  const elStationId = uniqueStationId();
-  await cleanStation(cfg, elStationId); // 清理历史碰撞（sqlite/mssql 均适用）
+  const elStationCode = uniqueStationCode();
+  await cleanStation(cfg, elStationCode); // 清理历史碰撞（sqlite/mssql 均适用）
   const elStation = await api(base, 'POST', '/api/stations', {
     token: admin.data.accessToken,
-    body: { station_id: elStationId, line_id: 'L01', name: '要素冒烟工位', tt: 60 },
+    body: { station_code: elStationCode, line_id: 'L01', name: '要素冒烟工位', tt: 60 },
   });
   checkR('要素测试工位创建', elStation, elStation.status === 200 || elStation.status === 201);
+  const elStationId = elStation.data?.station_id;
+  if (!elStationId) throw new Error('要素冒烟工位未返回 station_id');
 
   const baseEl = (over: Record<string, unknown> = {}) => ({
     seq: 1, start_ms: 0, dur_s: 3.2, hand: 'R', type: '移物', desc: '取前壳',
@@ -332,10 +385,10 @@ async function main() {
   });
   const submitEl = (body: Record<string, unknown>, token = admin.data.accessToken) =>
     api(base, 'POST', `/api/stations/${elStationId}/elements/submit`, { token, body });
-  const validateEl = (element: Record<string, unknown>) =>
+  const validateEl = (element: Record<string, unknown>, cycleCount = 15, cv = 0.05) =>
     api(base, 'POST', `/api/stations/${elStationId}/elements/validate`, {
       token: admin.data.accessToken,
-      body: { cycle_count: 15, cv: 0.05, elements: [baseEl(element)] },
+      body: { cycle_count: cycleCount, cv, elements: [baseEl(element)] },
     });
 
   // V1 必填完整性（每条一个拦截点）
@@ -385,10 +438,10 @@ async function main() {
   checkR('V2 回归：按落库值判定(重叠5ms提交前拦截)', v2Stored, v2Stored.status === 400 && (v2Stored.data?.errors ?? []).some((e: any) => e.code === 'V2' && /重叠5ms/.test(e.message)));
 
   // V3 循环数
-  const v3Low = await submitEl({ cycle_count: 10, cv: 0.05, elements: [baseEl()] });
-  checkR('V3 拦截：循环数不足15', v3Low, v3Low.status === 400 && (v3Low.data?.errors ?? []).some((e: any) => e.code === 'V3' && /不足15个/.test(e.message)));
-  const v3Cv = await submitEl({ cycle_count: 20, cv: 0.2, elements: [baseEl()] });
-  checkR('V3 拦截：CV>0.15 须加测至25', v3Cv, v3Cv.status === 400 && (v3Cv.data?.errors ?? []).some((e: any) => e.code === 'V3' && /加测至25/.test(e.message)));
+  const v3Low = await validateEl({}, 2);
+  checkR('V3 拦截：2个有效循环不足3个', v3Low, (v3Low.status === 200 || v3Low.status === 201) && (v3Low.data?.errors ?? []).some((e: any) => e.code === 'V3' && /不足3个/.test(e.message)));
+  const v3HighCv = await validateEl({}, 3, 0.2);
+  checkR('V3 通过：3个有效循环即使CV偏高也可提交', v3HighCv, (v3HighCv.status === 200 || v3HighCv.status === 201) && v3HighCv.data?.ok === true && (v3HighCv.data?.errors ?? []).length === 0);
 
   // 合法提交（4 要素双手并行；CT=3.68+3.22+2.88+2.30=12.08；L手含 W2 间隙警告）
   const validElements = [
@@ -404,18 +457,26 @@ async function main() {
   const elList = await api(base, 'GET', `/api/stations/${elStationId}/elements`, { token: admin.data.accessToken });
   check('要素列表按 seq 升序返回4条', elList.status === 200 && (elList.data?.elements ?? []).length === 4
     && (elList.data?.elements ?? []).map((e: any) => e.seq).join(',') === '1,2,3,4');
-  check('要素ID四层一码（工位-版本-序号）', elList.data?.elements?.[0]?.element_id === `${elStationId}-V1-001`);
+  check('任务要素ID包含任务-工位-版本-序号',
+    elList.data?.elements?.[0]?.element_id === `${smokeTaskId}-${elStationId}-V1-1`);
 
   const validateOk = await api(base, 'POST', `/api/stations/${elStationId}/elements/validate`, {
     token: admin.data.accessToken, body: { cycle_count: 15, cv: 0.05, elements: validElements },
   });
   checkR('validate 干跑 → ok=true 无错误', validateOk, (validateOk.status === 200 || validateOk.status === 201) && validateOk.data?.ok === true && (validateOk.data?.errors ?? []).length === 0);
 
-  // 写守卫：复测封存 v1 后，bol_version=1 的提交必须 409
+  // 任务分析依据按显式选择版本；跳过紧邻修订号不得提交。
   const retest2 = await api(base, 'POST', `/api/stations/${elStationId}/retest`, { token: admin.data.accessToken });
   checkR('开始复测 → v2', retest2, (retest2.status === 200 || retest2.status === 201) && retest2.data?.version === 2);
-  const sealedSubmit = await submitEl({ bol_version: 1, cycle_count: 15, cv: 0.05, elements: validElements });
-  checkR('写守卫：封存版本提交 → 409', sealedSubmit, sealedSubmit.status === 409);
+  const v2Seed = await submitEl({ bol_version: 2, cycle_count: 15, cv: 0.05, elements: validElements });
+  checkR('复测版提交 → v2', v2Seed, (v2Seed.status === 200 || v2Seed.status === 201) && v2Seed.data?.version === 2);
+  const selectedElVersion = await api(base, 'POST',
+    `/api/tasks/${smokeTaskId}/stations/${elStationId}/analysis-version`, {
+      token: admin.data.accessToken, body: { bol_version: 2, element_source: 'manual' },
+    });
+  checkR('任务分析依据切换至 v2', selectedElVersion, selectedElVersion.status === 200 || selectedElVersion.status === 201);
+  const invalidRevision = await submitEl({ bol_version: 99, cycle_count: 15, cv: 0.05, elements: validElements });
+  checkR('写守卫：跳过下一修订号提交 → 409', invalidRevision, invalidRevision.status === 409);
 
   // CSV 导入 v2（整批语义：任一行失败整批拒绝）
   // v3.29 修复回归：导入按量化后时长链接——旧实现按 1.996 原值累加 1996ms，落库 round2→2.0s
@@ -444,16 +505,16 @@ async function main() {
   check('CSV 导出含表头与4行数据', csvExport.status === 200 && /工位编码,版本,序号/.test(csvExport.text ?? '') && (csvExport.text ?? '').split('\r\n').length === 5);
 
   // VA 改判（留痕标记 + CT 不变：VA 归类不影响 std_time）
-  const v2El1 = `${elStationId}-V2-001`;
+  const v2El1 = `${smokeTaskId}-${elStationId}-V2-1`;
   const vaOverride = await api(base, 'PATCH', `/api/stations/${elStationId}/elements/${v2El1}/va-class`, {
     token: admin.data.accessToken, body: { va_class: 'NVA', reason: '治具改善后移物可消除' },
   });
   checkR('VA 改判 → 200 且 desc 带 [VA改判| 标记', vaOverride, vaOverride.status === 200 && /\[VA改判\|原:VA\|新:NVA/.test(vaOverride.data?.desc ?? '') && vaOverride.data?.va_class === 'NVA' && vaOverride.data?.ct === 12.08);
-  const vaConfirm = await api(base, 'POST', `/api/stations/${elStationId}/elements/${elStationId}-V2-002/va-confirm`, {
+  const vaConfirm = await api(base, 'POST', `/api/stations/${elStationId}/elements/${smokeTaskId}-${elStationId}-V2-2/va-confirm`, {
     token: admin.data.accessToken, body: { va_class: 'VA' },
   });
   checkR('VA 确认 → 200/201 且 desc 带 [VA确认| 标记', vaConfirm, (vaConfirm.status === 200 || vaConfirm.status === 201) && /\[VA确认\|类:VA/.test(vaConfirm.data?.desc ?? ''));
-  const sealedVa = await api(base, 'PATCH', `/api/stations/${elStationId}/elements/${elStationId}-V1-001/va-class`, {
+  const sealedVa = await api(base, 'PATCH', `/api/stations/${elStationId}/elements/${smokeTaskId}-${elStationId}-V1-1/va-class`, {
     token: admin.data.accessToken, body: { va_class: 'VA', reason: '封存版本不允许改判' },
   });
   checkR('封存版本 VA 改判 → 409', sealedVa, sealedVa.status === 409);
@@ -485,12 +546,15 @@ async function main() {
     stAnalysis.data?.rule_versions);
 
   // 12b. 规则例外链：装配desc含"重装"→NVA(low)；定位dur>2→NVA(low)；装配默认→VA(high)
-  const vaStationId = uniqueStationId();
-  await cleanStation(cfg, vaStationId); // 清理历史碰撞（sqlite/mssql 均适用）
-  await api(base, 'POST', '/api/stations', {
+  const vaStationCode = uniqueStationCode();
+  await cleanStation(cfg, vaStationCode); // 清理历史碰撞（sqlite/mssql 均适用）
+  const vaStation = await api(base, 'POST', '/api/stations', {
     token: admin.data.accessToken,
-    body: { station_id: vaStationId, line_id: 'L01', name: 'VA归类验证工位', tt: 40 },
+    body: { station_code: vaStationCode, line_id: 'L01', name: 'VA归类验证工位', tt: 40 },
   });
+  checkR('VA 验证工位创建', vaStation, vaStation.status === 200 || vaStation.status === 201);
+  const vaStationId = vaStation.data?.station_id;
+  if (!vaStationId) throw new Error('VA 验证工位未返回 station_id');
   const vaSubmit = await api(base, 'POST', `/api/stations/${vaStationId}/elements/submit`, {
     token: admin.data.accessToken,
     body: {
@@ -522,7 +586,7 @@ async function main() {
   const maxGap = Math.max(...allRows.map((r: any) => Number(r.ct_s) - Number(r.tt_s)));
   check('瓶颈榜 Top1 = 全场缺口最大工位', Math.abs((lineAnalysis.data?.bottleneck?.[0]?.gap_s ?? NaN) - maxGap) < 0.005
     && (lineAnalysis.data?.bottleneck ?? []).length <= 5, lineAnalysis.data?.bottleneck?.[0]);
-  const lineMissing = await api(base, 'GET', '/api/lines/L99/analysis', { token: admin.data.accessToken });
+  const lineMissing = await api(base, 'GET', '/api/lines/L99/analysis', { token: admin.data.accessToken, taskScope: false });
   checkR('不存在的产线 → 404', lineMissing, lineMissing.status === 404);
 
   // 12d. 权限与租户边界
@@ -544,12 +608,15 @@ async function main() {
   checkR('他租户产线分析 → 404（无 L01 工位）', crossLine, crossLine.status === 404);
 
   // —— 13. 前后对比与收益（三层配对 / ΔCT / 收益估算 / 一页报告）——
-  const cmpStationId = uniqueStationId();
-  await cleanStation(cfg, cmpStationId); // 清理历史碰撞（sqlite/mssql 均适用）
-  await api(base, 'POST', '/api/stations', {
+  const cmpStationCode = uniqueStationCode();
+  await cleanStation(cfg, cmpStationCode); // 清理历史碰撞（sqlite/mssql 均适用）
+  const cmpStation = await api(base, 'POST', '/api/stations', {
     token: admin.data.accessToken,
-    body: { station_id: cmpStationId, line_id: 'L01', name: '对比验证工位', tt: 40 },
+    body: { station_code: cmpStationCode, line_id: 'L01', name: '对比验证工位', tt: 40 },
   });
+  checkR('对比验证工位创建', cmpStation, cmpStation.status === 200 || cmpStation.status === 201);
+  const cmpStationId = cmpStation.data?.station_id;
+  if (!cmpStationId) throw new Error('对比验证工位未返回 station_id');
   // v1：三要素 CT=9.78
   const cmpV1 = await api(base, 'POST', `/api/stations/${cmpStationId}/elements/submit`, {
     token: admin.data.accessToken,
@@ -622,12 +689,15 @@ async function main() {
   checkR('他租户对比 → 404（行级隔离）', crossCmp, crossCmp.status === 404);
 
   // —— 14. 改善建议（ECRSA 映射 / 三因子优先级 / 红线 / 三态流转 / 建议书）——
-  const sugStationId = uniqueStationId();
-  await cleanStation(cfg, sugStationId); // 清理历史碰撞（sqlite/mssql 均适用）
-  await api(base, 'POST', '/api/stations', {
+  const sugStationCode = uniqueStationCode();
+  await cleanStation(cfg, sugStationCode); // 清理历史碰撞（sqlite/mssql 均适用）
+  const sugStation = await api(base, 'POST', '/api/stations', {
     token: admin.data.accessToken,
-    body: { station_id: sugStationId, line_id: 'L01', name: '建议验证工位', tt: 40 },
+    body: { station_code: sugStationCode, line_id: 'L01', name: '建议验证工位', tt: 40 },
   });
+  checkR('建议验证工位创建', sugStation, sugStation.status === 200 || sugStation.status === 201);
+  const sugStationId = sugStation.data?.station_id;
+  if (!sugStationId) throw new Error('建议验证工位未返回 station_id');
   // v1：持住3.2 + 移物2.8 + 可避免延迟2.5 + 定位2.5 → CT=12.66；浪费：WT01/WT02(持住) + WT05/WT06(搬运) + WT07/WT08(等待)
   const sugSubmit = await api(base, 'POST', `/api/stations/${sugStationId}/elements/submit`, {
     token: admin.data.accessToken,
@@ -737,6 +807,12 @@ async function main() {
     },
   });
   checkR('建议工位 v2 提交 → CT=11.28（持住缩短2.0s）', sugV2, (sugV2.status === 200 || sugV2.status === 201) && sugV2.data?.ct === 11.28);
+  const selectedSugVersion = await api(base, 'POST',
+    `/api/tasks/${smokeTaskId}/stations/${sugStationId}/analysis-version`, {
+      token: admin.data.accessToken, body: { bol_version: 2, element_source: 'manual' },
+    });
+  checkR('建议工位任务分析依据切换至 v2', selectedSugVersion,
+    selectedSugVersion.status === 200 || selectedSugVersion.status === 201);
   const verify1 = await api(base, 'PATCH', `/api/improvements/${imp1}/status`, { token: admin.data.accessToken, body: { status: '已验证' } });
   checkR('已完成 → 已验证（回填 after_ct=11.28）', verify1, verify1.status === 200 && verify1.data?.status === '已验证' && verify1.data?.after_ct === 11.28);
   const byStatus = await api(base, 'GET', `/api/improvements?status=已验证&station_id=${sugStationId}`, { token: admin.data.accessToken });
@@ -763,7 +839,10 @@ async function main() {
   check('viewer 读建议清单 → 403', viewerImp.status === 403);
   const viewerStatus = await api(base, 'PATCH', `/api/improvements/${imp1}/status`, { token: viewer.data.accessToken, body: { status: '已完成' } });
   check('viewer 流转状态 → 403', viewerStatus.status === 403);
-  const crossImp = await api(base, 'GET', `/api/improvements?station_id=${sugStationId}`, { token: other.data.accessToken });
+  const crossImp = await api(base, 'GET', `/api/improvements?station_id=${sugStationId}`, {
+    token: other.data.accessToken,
+    taskScope: false,
+  });
   check('他租户读建议清单 → 空（行级隔离）', crossImp.status === 200 && (crossImp.data?.improvements ?? []).length === 0);
   const crossReport = await api(base, 'GET', `/api/improvements/${imp1}/report`, { token: other.data.accessToken });
   checkR('他租户读建议书 → 404（行级隔离）', crossReport, crossReport.status === 404);

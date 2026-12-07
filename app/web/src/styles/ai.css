@@ -649,7 +649,7 @@
 .aw-advanced-filters, .aw-more-tools, .aw-batch-technical { position: relative; }
 .aw-advanced-filters { margin-left: auto; }
 .aw-advanced-filters > summary, .aw-more-tools > summary, .aw-batch-technical > summary,
-.aw-row-more > summary, .aw-candidate-more > summary {
+.aw-candidate-more > summary {
   color: var(--steel); cursor: pointer; font-size: 12px; font-weight: 600;
 }
 .aw-advanced-filter-content, .aw-more-tools-menu {
@@ -679,9 +679,6 @@
 .aw-diagnostics-head h2 { margin: 0; font-size: 16px; }
 .aw-next-step { justify-content: flex-end; margin: 4px 0 14px; padding: 8px 0; }
 .aw-next-step > .muted { margin-right: auto; font-size: 12px; }
-.aw-row-more { display: grid; gap: 5px; }
-.aw-row-more > summary { align-self: flex-start; }
-
 /* 问题清单：补上被 .card 缺失的卡片间距（此前相邻卡片粘连） */
 .aw-issues { display: flex; flex-direction: column; gap: 10px; }
 .aw-issue-card { transition: opacity var(--dur) var(--ease), box-shadow var(--dur) var(--ease); }
@@ -721,7 +718,7 @@
 .aw-analysis-head, .aw-analysis-section-head { justify-content: space-between; }
 .aw-analysis-head h3 { margin: 0 0 4px; }
 .aw-analysis-select { display: flex; align-items: center; gap: 6px; }
-.aw-analysis-select select, .aw-analysis-merge-select {
+.aw-analysis-select .sm-trigger, .aw-analysis-merge-select {
   max-width: 320px; min-width: 150px; border: 1px solid var(--line); border-radius: var(--r-sm);
   background: var(--card-solid); color: var(--ink); padding: 6px 8px;
 }

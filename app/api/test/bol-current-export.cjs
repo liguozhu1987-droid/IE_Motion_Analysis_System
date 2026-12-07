@@ -196,7 +196,7 @@ async function serviceContract() {
   assert.equal(wct.getCell('E8').value, 5, 'included cycles are averaged into one WCT action');
   assert.equal(wct.getCell('D8').value, '取出工件并装入工装', 'the first included cycle supplies the action description');
   assert.equal(wct.getCell('D10').value, '【循环变体】循环新增检查动作');
-  assert.equal(wct.getCell('E10').value, 2, 'extra actions are separately marked and normalized by total good output');
+  assert.equal(wct.getCell('E10').value, 0, 'low-coverage variant remains visible but is excluded from standard time');
   assert.equal(wct.getCell('G14').value, 1.72);
   assert.equal(wct.getCell('B14').value, 'S02');
   assert.equal(wct.getCell('B16').value, null, 'unselected stations and old versions are excluded');

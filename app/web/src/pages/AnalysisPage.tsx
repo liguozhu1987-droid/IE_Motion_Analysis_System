@@ -127,8 +127,8 @@ export default function AnalysisPage({
   }
 
   const m = analysis.metrics;
-  const cycleMetrics = analysis.cycle_metrics;
-  const cycleVariations = analysis.cycle_action_variations ?? [];
+  const templateCoverage = analysis.template_coverage;
+  const cycleActionOutliers = analysis.cycle_action_outliers ?? [];
   const wasteGroups = Object.values((analysis.wastes ?? []).reduce<Record<string, { type: string; count: number; involved_s: number; pct: number; evidences: string[] }>>(
     (acc, w) => {
       const cur = acc[w.waste] ?? { type: w.waste, count: 0, involved_s: 0, pct: 0, evidences: [] };
@@ -176,34 +176,69 @@ export default function AnalysisPage({
         <div className="metric"><div className="v amber">{m.outlier_count}</div><div className="l">异常要素（不计入ST）</div></div>
       </div>
 
-      {cycleMetrics && (
+      {templateCoverage && (
         <div className="card" style={{ marginBottom: 14 }}>
-          <h3>循环样本与单件口径</h3>
+          <h3>模板动作覆盖率</h3>
           <div className="row" style={{ flexWrap: 'wrap' }}>
-            <span className="tag t-blue">循环样本 {cycleMetrics.sample_count}</span>
-            <span className="tag t-blue">合格产量 {cycleMetrics.total_good_qty} 件</span>
-            <span className="tag t-gray">批次循环时长均值 {cycleMetrics.average_batch_ct ?? '—'}s</span>
-            <span className="tag t-teal">实测单件CT {cycleMetrics.observed_ct_average ?? '—'}s</span>
-            <span className="tag t-teal">标准单件CT {cycleMetrics.standard_ct_average ?? '—'}s</span>
-            <span className="tag t-gray">单件循环CV {cycleMetrics.cv == null ? '—' : `${(cycleMetrics.cv * 100).toFixed(1)}%`}</span>
+            <span className="tag t-blue">
+              总覆盖率 {(templateCoverage.coverage_pct * 100).toFixed(1)}%
+            </span>
+            <span className="tag t-blue">有效观测 {templateCoverage.observed_action_samples}/{templateCoverage.expected_action_samples}</span>
+            <span className="tag t-gray">模板动作 {templateCoverage.action_count} 项</span>
+          </div>
+          <div className="table-scroll" style={{ marginTop: 10 }}>
+            <table>
+              <thead><tr>
+                <th className="num">步序</th><th>类型</th><th>模板动作</th>
+                <th>有效样本</th><th>覆盖率</th><th>缺失循环</th><th>统计异常循环</th>
+              </tr></thead>
+              <tbody>
+                {templateCoverage.actions.map((action) => (
+                  <tr key={action.template_element_id}>
+                    <td className="num">{action.step_no}</td>
+                    <td>{action.type}</td>
+                    <td>{action.desc}</td>
+                    <td>{action.effective_sample_count}</td>
+                    <td>{action.coverage_cycle_count}/{action.eligible_cycle_count} ({(action.coverage_pct * 100).toFixed(0)}%)</td>
+                    <td>{action.missing_cycle_numbers.length
+                      ? action.missing_cycle_numbers.map((cycleNo) => `循环${cycleNo}`).join('、')
+                      : '—'}</td>
+                    <td>{action.statistical_outlier_cycle_numbers.length
+                      ? action.statistical_outlier_cycle_numbers.map((cycleNo) => `循环${cycleNo}`).join('、')
+                      : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
           <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
-            动作描述以首个正常且纳入统计的完整循环为基准；其余纳入循环提供时间样本。单件CT = 纳入循环总时长 ÷ 合格总产量。
+            覆盖率以正常纳入统计循环为分母；异常值样本保留在记录中，但不计入有效样本与标准工时。
           </div>
-          {cycleVariations.length > 0 && (
-            <div className="note" style={{ marginTop: 8 }}>
-              <b>循环动作变体 {cycleVariations.length} 项：</b>
-              {cycleVariations.slice(0, 10).map((variation, index) => (
-                <div key={`${variation.cycle_id}-${variation.kind}-${variation.sample_seq ?? variation.representative_seq ?? index}`}>
-                  循环 {variation.cycle_no} · {variation.kind === 'missing' ? '缺失' : variation.kind === 'additional' ? '新增' : '描述/分类变化'}
-                  {variation.representative_desc ? ` · 基准：${variation.representative_desc}` : ''}
-                  {variation.sample_desc ? ` · 样本：${variation.sample_desc}` : ''}
-                </div>
-              ))}
-              {cycleVariations.length > 10 && <div>另有 {cycleVariations.length - 10} 项，详见导出说明。</div>}
-            </div>
-          )}
         </div>
+      )}
+
+      {cycleActionOutliers.length > 0 && (
+        <details className="card" style={{ marginBottom: 14 }}>
+          <summary><b>统计异常值动作样本（{cycleActionOutliers.length} 个动作）</b></summary>
+          <div className="table-scroll" style={{ marginTop: 10 }}>
+            <table>
+              <thead><tr>
+                <th className="num">#</th><th>类型</th><th>动作</th><th>剔除循环</th><th>保留有效样本</th>
+              </tr></thead>
+              <tbody>
+                {cycleActionOutliers.map((action) => (
+                  <tr key={action.element_id}>
+                    <td className="num">{action.seq}</td>
+                    <td>{action.type}</td>
+                    <td>{action.desc}</td>
+                    <td>{action.statistical_outlier_cycle_numbers.map((cycleNo) => `循环${cycleNo}`).join('、')}</td>
+                    <td>{action.effective_sample_count}/{action.eligible_cycle_count}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
       )}
 
       <div className="card" style={{ marginBottom: 14 }}>

@@ -5,6 +5,7 @@ import {
   type WasteEcrsAction, type WasteValidationDisposition,
 } from '../api';
 import { useAuth } from '../auth';
+import SelectMenu from '../components/SelectMenu';
 
 /** 规则展示顺序（与后端 RULE_CODES 对齐） */
 const RULE_ORDER = ['va_rules', 'waste_triggers', 'ecrsa_map', 'redline_keywords', 'benefit_params', 'motion_standard', 'motion_economy', 'cycle_sample_policy', 'ai_waste_validation'];
@@ -606,13 +607,15 @@ export default function SettingsPage() {
                           'W3.1': '单要素引用上限', 'W3.2': '条目数量上限',
                           'W3.4': '全要素覆盖', 'W3.5': '5W2H 完整度',
                         }[ruleCode]}</span>
-                        <select value={wastePolicy.dispositions[ruleCode]} disabled={!canRuleWrite}
-                          onChange={(event) => changeDisposition(
-                            ruleCode, event.target.value as WasteValidationDisposition,
-                          )}>
-                          <option value="reject">拒绝整批</option>
-                          <option value="review">保留安全结果并标人工复核</option>
-                        </select>
+                        <SelectMenu ariaLabel={`${ruleCode}质量校验失败处置`}
+                          value={wastePolicy.dispositions[ruleCode]}
+                          options={[
+                            { value: 'reject', label: '拒绝整批' },
+                            { value: 'review', label: '保留安全结果并标人工复核' },
+                          ]}
+                          disabled={!canRuleWrite}
+                          onChange={(value) => changeDisposition(ruleCode, value as WasteValidationDisposition)}
+                          triggerStyle={{ width: '100%' }} />
                       </label>
                     ))}
                   </div>

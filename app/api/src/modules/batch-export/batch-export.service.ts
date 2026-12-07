@@ -18,9 +18,12 @@ import type { ExportModel, FocusRow, StationExportRow } from './export-model';
 import {
   aggregateCycleElements,
   computeCycleMetrics,
+  elementsWithPeriodicUnitTime,
   type CycleActionVariation,
+  type UnobservedCycleTemplateAction,
   type CycleMetrics,
 } from '../elements/cycle-metrics';
+import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 
 /** 单批上限（定稿 §7.2）：不静默截断，超限直接 400 让用户拆分范围 */
 const MAX_STATIONS = 200;
@@ -165,14 +168,26 @@ export class BatchExportService {
     if (totalElements > MAX_ELEMENTS) {
       throw new BadRequestException(`本次导出 ${totalElements} 条要素，超过 ${MAX_ELEMENTS} 条上限，请缩小范围分批导出`);
     }
-    const cycleDataByStation = new Map<string, { metrics: CycleMetrics; variations: CycleActionVariation[] }>();
+    const allTemplateActions = await loadCycleTemplateActions(this.ds, cycleRows);
+    const cycleDataByStation = new Map<string, {
+      metrics: CycleMetrics;
+      variations: CycleActionVariation[];
+      unobservedTemplateActions: UnobservedCycleTemplateAction[];
+    }>();
     for (const [stationId, stationElements] of byStation) {
       const stationCycles = cyclesByStation.get(stationId) ?? [];
-      if (!stationCycles.length) continue;
-      const metrics = computeCycleMetrics(stationCycles, stationElements);
-      const aggregation = aggregateCycleElements(stationElements, stationCycles);
-      cycleDataByStation.set(stationId, { metrics, variations: aggregation.variations });
-      byStation.set(stationId, aggregation.actions);
+      if (stationCycles.length) {
+        const metrics = computeCycleMetrics(stationCycles, stationElements, allTemplateActions);
+        const aggregation = aggregateCycleElements(stationElements, stationCycles, allTemplateActions);
+        cycleDataByStation.set(stationId, {
+          metrics,
+          variations: aggregation.variations,
+          unobservedTemplateActions: aggregation.unobserved_template_actions,
+        });
+        byStation.set(stationId, aggregation.actions);
+      } else {
+        byStation.set(stationId, elementsWithPeriodicUnitTime(stationElements, stationCycles));
+      }
     }
 
     const options = {
@@ -186,7 +201,8 @@ export class BatchExportService {
     // 未分解工位不进导出行时，也不参与聚合计算（否则 balance_rate / ΣCT 与表格对不上）
     const chosen = options.includeUndecomposed
       ? pool
-      : pool.filter((s) => (byStation.get(String(s.station_id)) ?? []).length > 0);
+      : pool.filter((s) => (byStation.get(String(s.station_id)) ?? []).length > 0
+        || (cycleDataByStation.get(String(s.station_id))?.unobservedTemplateActions.length ?? 0) > 0);
     const rows = chosen.map((station) => ({
       station,
       elements: byStation.get(String(station.station_id)) ?? [],
@@ -204,7 +220,10 @@ export class BatchExportService {
     const stations: StationExportRow[] = analyses.map((analysis, i) => {
       const station = rows[i].station;
       const classified: any[] = analysis.elements;
-      const active = classified.filter((el) => Number(el.outlier_flag) === 0);
+      const active = classified.filter((el) =>
+        Number(el.outlier_flag) === 0
+        && el.is_cycle_variation !== true
+        && el.counts_toward_standard_ct !== false);
       const ct = num(analysis.metrics.ct);
       const buckets: Record<TimeBucket, number> = { manual: 0, machine: 0, walk: 0, wait: 0 };
       let unknownTypeS = 0;
@@ -225,6 +244,7 @@ export class BatchExportService {
         wastes: analysis.wastes,
         cycleMetrics: cycleDataByStation.get(String(station.station_id))?.metrics ?? null,
         cycleActionVariations: cycleDataByStation.get(String(station.station_id))?.variations ?? [],
+        unobservedTemplateActions: cycleDataByStation.get(String(station.station_id))?.unobservedTemplateActions ?? [],
         buckets,
         focusIds: new Set<string>(),
         isBottleneck: maxCt > 0 && Math.abs(ct - maxCt) < 1e-6,

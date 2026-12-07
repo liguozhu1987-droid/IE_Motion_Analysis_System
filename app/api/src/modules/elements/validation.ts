@@ -45,7 +45,7 @@ function isBareVerb(type: string, desc: string): boolean {
  * 3 条即时校验（文档01 §7，命中即拦截提交）——MVP validation.js 1:1 平移：
  *   V1 必填完整性（seq/起点/时长/手别/类型/描述/VA类别/异常原因/评比/宽放/VA改判标记）
  *   V2 时间轴重叠（同一只手，>500ms 间隙转 W2 警告）
- *   V3 循环数不足（<15 拦截；CV>0.15 须加测至 25）
+ *   V3 有效循环数不足 3 个时拦截；CV 继续展示但不提高最低循环数
  * 返回 errors（拦截）与 warnings（黄条提示，不拦截）。
  * @param defaults 类型→默认 VA 映射，由 RulesService.getActive('va_rules') 注入（单一来源）
  */
@@ -115,7 +115,7 @@ export function validateSubmission(input: ValidateInput, defaults: Record<string
   // V2 同一只手的时间轴不得重叠（双手并行合法，不做跨手校验）
   for (const hand of HANDS) {
     const list = elements
-      .filter((el) => el.hand === hand)
+      .filter((el) => el.hand === hand && el.activity_kind !== 'periodic')
       .sort((a, b) => Number(a.start_ms) - Number(b.start_ms));
     for (let i = 0; i < list.length - 1; i += 1) {
       const cur = list[i];
@@ -140,11 +140,14 @@ export function validateSubmission(input: ValidateInput, defaults: Record<string
   // V3 循环数（有效样本量，CT 可信度前提）
   const cycles = Number(cycleCount);
   const cvValue = Number(cv ?? 0);
-  const minCycles = Number(input.min_cycles ?? 15);
+  const minCycles = Number(input.min_cycles ?? 3);
   const cvThreshold = Number(input.cv_threshold ?? 0.15);
-  const highCvMinCycles = Number(input.high_cv_min_cycles ?? 25);
+  const highCvMinCycles = Number(input.high_cv_min_cycles ?? 3);
   if (!Number.isInteger(cycles) || cycles < minCycles) {
-    errors.push({ code: 'V3', message: `有效循环${Number.isFinite(cycles) ? cycles : 0}个，不足${minCycles}个，不能提交；CV>${cvThreshold}时须加测至${highCvMinCycles}` });
+    const cvGuidance = highCvMinCycles > minCycles
+      ? `；CV>${cvThreshold}时须加测至${highCvMinCycles}`
+      : '';
+    errors.push({ code: 'V3', message: `有效循环${Number.isFinite(cycles) ? cycles : 0}个，不足${minCycles}个，不能提交${cvGuidance}` });
   } else if (cvValue > cvThreshold && cycles < highCvMinCycles) {
     errors.push({ code: 'V3', message: `CV=${round2(cvValue)}>${cvThreshold}，循环数须加测至${highCvMinCycles}（当前${cycles}）` });
   }

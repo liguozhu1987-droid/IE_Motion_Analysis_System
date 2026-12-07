@@ -57,6 +57,7 @@ function insertAiSuggestion(taskId, {
   }
   const db = new DatabaseSync(process.env.DB_PATH);
   try {
+    db.exec('PRAGMA busy_timeout = 5000');
     const taskStation = db.prepare(
       'SELECT bol_version FROM t_task_station WHERE task_id = ? AND station_id = ?',
     ).get(taskId, 'L01-ST01');
@@ -92,6 +93,19 @@ function insertAiSuggestion(taskId, {
       elementId ?? element.element_id, measure, riskFlags, now,
     );
     return suggestionId;
+  } finally {
+    db.close();
+  }
+}
+
+function dbQuery(sql, ...params) {
+  if (process.env.ISOLATED_HARNESS !== '1' || process.env.DB_TYPE !== 'sqlite' || !process.env.DB_PATH) {
+    throw new Error('AI 建议 Case 契约查询只允许在隔离 SQLite 环境中执行');
+  }
+  const db = new DatabaseSync(process.env.DB_PATH);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    return db.prepare(sql).all(...params);
   } finally {
     db.close();
   }
@@ -163,12 +177,14 @@ async function main() {
   const staleAdopted = await call(
     'POST', `/ai-suggestions/${staleSuggestionId}/adopt?${taskQuery}`, { token, body: {} },
   );
-  const staleCases = await dbQuery(
-    `SELECT case_id FROM t_improvement_case WHERE source_ref = '${staleSuggestionId}' AND producer = 'ai_suggest'`,
+  const staleCases = dbQuery(
+    'SELECT case_id FROM t_improvement_case WHERE source_ref = ? AND producer = ?',
+    staleSuggestionId,
+    'ai_suggest',
   );
   ok('当前版本不含引用要素时给出明确冲突且不创建 Case',
     staleAdopted.status === 409
-      && String(staleAdopted.data?.message ?? '').includes('不在当前任务选定的')
+      && String(staleAdopted.data?.detail ?? staleAdopted.data?.message ?? '').includes('不在当前任务选定的')
       && staleCases.length === 0, staleAdopted);
 
   const redlineSuggestionId = insertAiSuggestion(taskId, {

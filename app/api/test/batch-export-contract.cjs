@@ -26,13 +26,24 @@ const el = (o) => ({
   hand: o.hand ?? 'R', type: o.type ?? '装配', desc: o.desc ?? '装配外壳于工位',
   va_class: o.va ?? 'VA', va_effective: o.va ?? 'VA',
   rating: 1, allowance: 0.15, std_time: o.st ?? 1,
+  activity_kind: o.activityKind ?? 'cycle',
+  frequency_qty: o.frequencyQty ?? 1,
+  frequency_unit: o.frequencyUnit ?? 'piece',
+  effective_sample_count: o.sampleCount,
+  coverage_cycle_count: o.coverageCount,
+  eligible_cycle_count: o.eligibleCount,
+  coverage_pct: o.coveragePct,
+  missing_cycle_numbers: o.missingCycles ?? [],
+  outlier_cycle_numbers: o.outlierCycles ?? [],
+  statistical_outlier_cycle_numbers: o.statisticalOutliers ?? [],
   outlier_flag: o.outlier ?? 0, outlier_reason: o.outlier ? '读数异常' : null,
   bol_version: 1,
 });
 
 function makeModel(withFocus = true, task = null, resolver = undefined) {
   const e1 = [
-    el({ id: 'S1-E1', seq: 1, st: 2.30, type: '装配', va: 'VA', desc: '装配外壳于工装' }),
+    el({ id: 'S1-E1', seq: 1, st: 2.30, type: '装配', va: 'VA', desc: '装配外壳于工装',
+      sampleCount: 3, coverageCount: 3, eligibleCount: 3, coveragePct: 1 }),
     el({ id: 'S1-E2', seq: 2, st: 1.20, type: '机器自动', va: 'RNVA', desc: '设备自动压合' }),
     el({ id: 'S1-E3', seq: 3, st: 0.80, type: '移物', va: 'VA', desc: '移物料架至工位' }),
     el({ id: 'S1-E4', seq: 4, st: 0.50, type: '等待', va: 'NVA', desc: '等待设备复位' }),
@@ -57,6 +68,13 @@ function makeModel(withFocus = true, task = null, resolver = undefined) {
     mk('L01-ST02', '后保险杠预装', e2, 4.50,
       { manual: 3.10, machine: 0, walk: 1.40, wait: 0 }, []),
   ];
+  stations[1].unobservedTemplateActions = [{
+    template_element_id: 'S2-T3', step_no: 3, offset_ms: 4200, dur_s: 0, std_time: 0,
+    hand: 'R', type: '检查', desc: '模板动作无观测', va_class: 'RNVA',
+    rating: 1, allowance: 0.15, eligible_cycle_count: 3,
+    sample_cycle_count: 0, coverage_cycle_count: 0, coverage_pct: 0,
+    missing_cycle_numbers: [1, 2, 3], outlier_cycle_numbers: [],
+  }];
   const focus = [
     { elementId: 'S1-E2', stationId: 'L01-ST01', seq: 2, desc: '设备自动压合', vaLabel: '必要非增值(RNVA)',
       stdTime: 1.20, waste: '等待', ecrs: '重排', measure: '重叠内外时间（人机并行）', compressible: 0.6, potential: 0.6, ctPct: 25 },
@@ -144,11 +162,52 @@ async function main() {
     assert.equal(Number(ws.getCell(7, 5).value), 9.30);
   });
 
-  ok('02 表 11 列、异常要素标灰保留且不计入合计', () => {
+  ok('02 表新增样本覆盖字段、异常要素标灰保留且不计入合计', () => {
     const ws = sheet('02_动作分解');
-    assert.equal(ws.getRow(4).values.length - 1, 11);
+    assert.equal(ws.getRow(4).values.length - 1, 17);
+    assert.deepEqual(ws.getRow(4).values.slice(12), [
+      '有效样本(n)', '覆盖循环', '缺失循环', '作业类别', '周期频次', '单件分摊(s)',
+    ]);
     assert.equal(ws.getCell(5, 11).value, null);
+    assert.equal(Number(ws.getCell(5, 12).value), 3);
+    assert.equal(ws.getCell(5, 13).value, '3/3 (100%)');
     assert.ok(String(ws.getCell(9, 11).value).startsWith('异常'));
+    assert.equal(ws.getCell(12, 7).value, '模板动作无观测');
+    assert.equal(ws.getCell(12, 12).value, 0);
+    assert.equal(ws.getCell(12, 13).value, '0/3 (0%)');
+    assert.equal(ws.getCell(12, 14).value, '循环1、循环2、循环3');
+  });
+
+  const periodicModel = makeModel();
+  periodicModel.stations[0].elements.push(el({
+    id: 'S1-E6', seq: 6, dur: 10, st: 1.15, type: '其他', va: 'RNVA',
+    desc: '整理包装箱', activityKind: 'periodic', frequencyQty: 10, frequencyUnit: 'piece',
+  }));
+  const periodicBuffer = await buildWorkbook(periodicModel);
+  const periodicWb = new ExcelJS.Workbook();
+  await periodicWb.xlsx.load(periodicBuffer);
+  ok('02 表导出周期作业类别、频次与单件分摊', () => {
+    const ws = periodicWb.getWorksheet('02_动作分解');
+    let periodicRow = 0;
+    ws.eachRow((row, rowNumber) => {
+      if (row.getCell(7).value === '整理包装箱') periodicRow = rowNumber;
+    });
+    assert.ok(periodicRow > 0);
+    assert.equal(ws.getCell(periodicRow, 15).value, '周期作业');
+    assert.equal(ws.getCell(periodicRow, 16).value, '每 10 件');
+    assert.equal(Number(ws.getCell(periodicRow, 17).value), 1.15);
+  });
+
+  const statisticalOutlierModel = makeModel(false);
+  statisticalOutlierModel.stations[0].elements[0].outlier_cycle_numbers = [2];
+  statisticalOutlierModel.stations[0].elements[0].statistical_outlier_cycle_numbers = [2];
+  const statisticalOutlierBuffer = await buildWorkbook(statisticalOutlierModel);
+  const statisticalOutlierWb = new ExcelJS.Workbook();
+  await statisticalOutlierWb.xlsx.load(statisticalOutlierBuffer);
+  ok('02 表区分手工异常与自动统计异常值', () => {
+    const note = String(statisticalOutlierWb.getWorksheet('02_动作分解').getCell('K5').value);
+    assert.match(note, /循环2统计异常值剔除/);
+    assert.doesNotMatch(note, /循环2异常观测/);
   });
 
   ok('03 表 12 列、四类时间独立成列且每有效要素恰一桶有值', () => {
@@ -315,6 +374,8 @@ async function main() {
     assert.ok(text.includes('3 件合格产量'));
     assert.ok(text.includes('单件实测CT 10s'));
     assert.ok(text.includes('装配变化描述'));
+    assert.ok(text.includes('modified Z-score'));
+    assert.ok(text.includes('异常动作时间区间并集'));
   });
 
   const bufNoFocus = await buildWorkbook(makeModel(false));

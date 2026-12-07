@@ -39,6 +39,7 @@ const AiWastePage = lazy(() => import('./pages/AiWastePage'));
 const CasesPage = lazy(() => import('./pages/CasesPage'));
 const AiUsagePage = lazy(() => import('./pages/AiUsagePage'));
 const HelpPage = lazy(() => import('./pages/HelpPage'));
+const FeedbackPage = lazy(() => import('./pages/FeedbackPage'));
 const TasksPage = lazy(() => import('./pages/TasksPage'));
 const TaskDetailPage = lazy(() => import('./pages/TaskDetailPage'));
 const MyWorkbenchPage = lazy(() => import('./pages/MyWorkbenchPage'));
@@ -50,7 +51,7 @@ function PageFallback() {
 }
 
 type Route =
-  | { page: 'dashboard' | 'stations' | 'improvements' | 'settings' | 'standard' | 'master' | 'ai-config' | 'ai-usage' | 'videos' | 'tasks' | 'my-workbench' }
+  | { page: 'dashboard' | 'stations' | 'improvements' | 'settings' | 'standard' | 'master' | 'ai-config' | 'ai-usage' | 'videos' | 'tasks' | 'my-workbench' | 'feedback' }
   | { page: 'task-detail'; id: string }
   | { page: 'workbench' | 'compare' | 'ai-suggestions' | 'ai-segment' | 'cases'; id: string; taskId?: string; source?: AiSuggestElementSource }
   | { page: 'analysis'; id: string; taskId?: string; source?: 'manual' | 'ai_assisted' }
@@ -63,6 +64,7 @@ type Route =
 const ROUTE_PERMISSION: Record<Route['page'], string> = {
   dashboard: 'group:read',
   'my-workbench': 'element:read',
+  feedback: 'auth:self',
   stations: 'station:read',
   tasks: 'element:read',
   'task-detail': 'element:read',
@@ -105,6 +107,7 @@ function parseHash(): Route {
   if (page === 'forgot-password') return { page };
   if (page === 'admin-users') return { page };
   if (page === 'help') return { page: 'help' };
+  if (page === 'feedback') return { page: 'feedback' };
   if (page === 'dashboard') return { page: 'dashboard' };
   if (page === 'my-workbench') return { page: 'my-workbench' };
   if (page === 'improvements') return { page: 'improvements' };
@@ -533,6 +536,9 @@ function Shell() {
             )            }
           </div>
           <a className={route.page === 'help' ? 'active' : ''} href="#/help">帮助</a>
+          {can('auth:self') && (
+            <a className={route.page === 'feedback' ? 'active' : ''} href="#/feedback">问题反馈</a>
+          )}
         </nav>
         {/* v3.56 用户区下沉为组件：头像 + 角色 + 行级可见范围 + 权限清单浮层 */}
         <UserMenu />
@@ -548,7 +554,7 @@ function Shell() {
             onFilter={patchDashFilters}
             onOpenLine={openLine}
           />
-        ) : route.page === 'help' ? null : (
+        ) : route.page === 'help' || route.page === 'feedback' ? null : (
           <StationTree
             stations={navigationStations}
             lines={navigationLines}
@@ -587,7 +593,7 @@ function Shell() {
                 taskId={routeTaskId || undefined}
                 source={routeSource === 'manual' || routeSource === 'ai_assisted' ? routeSource : undefined} />
             </div>
-          ) : route.page === 'help' ? null : (
+          ) : route.page === 'help' || route.page === 'feedback' ? null : (
             <Breadcrumb
               page={route.page}
               lineId={lineForPanel}
@@ -738,6 +744,8 @@ function Shell() {
               <CasesPage stationId={route.id} />
             ) : route.page === 'help' ? (
               <HelpPage />
+            ) : route.page === 'feedback' ? (
+              <FeedbackPage />
             ) : (
               <ChangePasswordPage forced={false} />
             )}

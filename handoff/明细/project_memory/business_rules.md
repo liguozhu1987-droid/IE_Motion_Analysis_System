@@ -34,7 +34,7 @@
 | C3 | **CT 与 VA/RNVA/NVA 占比一律基于 `std_time`**，不是裸 `dur_s`；异常时长同样按 ST | `app/api/src/modules/analysis/engine.ts:190,192,216` |
 | C4 | 批量导出含评比/宽放/ST 三列，说明行明写 ST 公式；`Σ四桶 = ΣST = CT` 三级校验失败不出表 | `app/api/src/modules/batch-export/workbook.ts:262-265,439` |
 | C5 | **收益公式固定**：`节省秒数 × 日产量 × 365 × 费率(元/h) ÷ 3600 × 落地率`；费率/日产量**无默认值**，未配置即阻断（不猜） | `app/config/benefit_params.json`；`modules/compare/` |
-| C6 | 样本充分性：V3 校验要求循环数 ≥15；交付条「循环/CV 实时引导」（CV>0.15 时须 ≥25） | `modules/elements/validation.ts`；`WorkbenchPage.tsx:1948-1953` |
+| C6 | 样本充分性：至少 3 个有效循环即可通过 V3；CV 持续展示但不提高循环数门槛；不足 3 个时，任务负责人/管理员可填写原因覆盖 | `app/config/rules/cycle_sample_policy.json`；`app/api/src/modules/elements/validation.ts`；`app/web/src/pages/WorkbenchPage.tsx` |
 | C7 | 止点恒等式 `start_ms + round(量化 dur_s × 1000)`；时间量纲统一（起点整数毫秒、时长 10ms 网格） | `modules/elements/validation.ts` V2；`AGENT必读.md` 看板 #82 |
 | C8 | 帧级精度按视频实测 fps 吸附（23.976~120），时间码 `mm:ss.mmm`；**负 playbackRate 必抛异常**，倒放一律「点按后退」 | `app/web/src/video/useVideoEngine.ts` |
 | C9 | **时间基准不得用变帧率/剪辑过的视频**（行业共识）；不得重复播放同一素材充当新增独立样本 | 行业对标结论，见 `progress.md` 2026-11-18 |

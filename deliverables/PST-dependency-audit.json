@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-10-30T06:04:37.280Z",
+  "generated_at": "2026-12-07T14:11:55.368Z",
   "command": "npm audit --omit=dev --json（app/api 与 app/web 分别执行）",
   "passed": false,
   "results": [
@@ -8,10 +8,10 @@
       "npm_exit_code": 1,
       "counts": {
         "info": 0,
-        "low": 2,
-        "moderate": 7,
-        "high": 10,
-        "critical": 1,
+        "low": 0,
+        "moderate": 14,
+        "high": 6,
+        "critical": 0,
         "total": 20
       },
       "pass": false,

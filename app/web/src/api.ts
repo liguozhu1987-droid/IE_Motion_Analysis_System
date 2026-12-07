@@ -403,6 +403,9 @@ export interface Element {
   cycle_id?: string | null;
   cycle_action_key?: string | null;
   template_element_id?: string | null;
+  activity_kind?: 'cycle' | 'periodic';
+  frequency_qty?: number;
+  frequency_unit?: 'piece' | 'cycle';
 }
 export interface CycleObservation {
   cycle_id: string; tenant_id?: string; task_id: string; station_id: string;
@@ -426,6 +429,23 @@ export interface CycleMetrics {
   sample_count: number; total_good_qty: number; average_batch_ct: number | null;
   observed_ct_average: number | null; standard_ct_average: number | null;
   sample_stdev: number | null; cv: number | null;
+  excluded_outlier_element_count?: number; statistical_outlier_element_count?: number;
+  excluded_outlier_duration_s?: number;
+}
+export interface CycleActionOutlier {
+  element_id: string; seq: number; type: string; desc: string;
+  statistical_outlier_cycle_numbers: number[];
+  effective_sample_count: number; eligible_cycle_count: number;
+}
+export interface CycleTemplateCoverage {
+  template_id: string; action_count: number; observed_action_samples: number;
+  expected_action_samples: number; coverage_pct: number;
+  actions: {
+    template_element_id: string; step_no: number; desc: string; type: string;
+    effective_sample_count: number; coverage_cycle_count: number; eligible_cycle_count: number;
+    coverage_pct: number; missing_cycle_numbers: number[]; outlier_cycle_numbers: number[];
+    statistical_outlier_cycle_numbers: number[];
+  }[];
 }
 export interface ValidationIssue {
   code: string; element_seq?: number | null; line?: number; message: string;
@@ -464,6 +484,8 @@ export interface StationAnalysis {
   element_source?: 'all' | 'manual' | 'ai_assisted';
   source_counts?: { manual: number; ai_assisted: number };
   cycle_metrics?: CycleMetrics | null;
+  template_coverage?: CycleTemplateCoverage | null;
+  cycle_action_outliers?: CycleActionOutlier[];
   cycle_action_variations?: {
     cycle_id: string; cycle_no: number; source?: 'manual' | 'ai_assisted'; kind: 'missing' | 'additional' | 'changed';
     representative_seq?: number; sample_seq?: number; analysis_seq?: number;
@@ -685,7 +707,7 @@ export const RULE_META: Record<string, { name: string; desc: string }> = {
   benefit_params: { name: '收益参数', desc: '按线费率/日产量/落地率（建议在「收益参数」页签维护）' },
   motion_standard: { name: '动作分解标准', desc: '一级/二级动作类型 + 描述格式 + 分界标准（起止点）+ 默认增值判定（「动作标准」配置页维护）' },
   motion_economy: { name: '动作经济原则', desc: 'ME1–ME10 编码与措施关键词（用于措施生成与审核必填）' },
-  cycle_sample_policy: { name: '循环样本规则', desc: '有效循环数、CV 阈值与样本不足覆盖权限（仅系统管理员可发布）' },
+  cycle_sample_policy: { name: '循环样本规则', desc: '至少 3 个有效循环；CV 仍展示但不提高门槛，样本不足可由负责人/管理员填写原因覆盖（仅系统管理员可发布）' },
   ai_waste_validation: { name: 'AI 浪费识别校验策略', desc: '证据阈值、VA/ECRS 口径、数量上限与拒绝/人工复核处置' },
 };
 export interface AdminUserVo {
@@ -823,6 +845,39 @@ export interface CaseListResult { station_id: string; items: ImprovementCaseVo[]
 export interface CaseRejectSummary {
   total: number;
   rows: { reject_code: string; waste_type: string | null; ecrs: string | null; count: number }[];
+}
+export interface SystemFeedbackVo {
+  feedback_id: string;
+  tenant_id: string;
+  created_by_user_id: string;
+  created_by_username: string;
+  created_by_display_name: string;
+  category: 'bug' | 'feature' | 'question' | 'other';
+  area: 'workbench' | 'tasks' | 'analysis' | 'exports' | 'ai' | 'master_data' | 'accounts' | 'other';
+  status: 'new' | 'triaging' | 'needs_info' | 'planned' | 'in_progress' | 'resolved' | 'closed' | 'duplicate' | 'rejected';
+  priority: 'low' | 'normal' | 'high' | 'urgent';
+  impact: 'low' | 'medium' | 'high' | 'critical';
+  frequency: 'once' | 'intermittent' | 'always' | 'unknown';
+  title: string;
+  description: string;
+  reproduction_steps: string | null;
+  expected_behavior: string | null;
+  actual_behavior: string | null;
+  route_key: string | null;
+  browser_info: string | null;
+  assigned_to: string | null;
+  triage_notes: string | null;
+  root_cause: string | null;
+  resolution: string | null;
+  verification: string | null;
+  fix_version: string | null;
+  created_at: string;
+  updated_at: string;
+}
+export interface SystemFeedbackAgentExport {
+  filename: string;
+  content_type: string;
+  content: string;
 }
 
 /* ---------------- 端点 ---------------- */
@@ -1311,6 +1366,42 @@ export const api = {
       post<ImprovementCaseVo>(`/improvement-cases/${encodeURIComponent(caseId)}/verify`, payload),
     rejectSummary: (stationId?: string) =>
       get<CaseRejectSummary>(`/improvement-cases/reject-summary${stationId ? `?station_id=${encodeURIComponent(stationId)}` : ''}`),
+  },
+
+  /* 问题反馈：个人查看；user:read 管理和导出 */
+  systemFeedback: {
+    mine: () => get<SystemFeedbackVo[]>('/system-feedback/mine'),
+    admin: (filters: { status?: string; category?: string; limit?: number } = {}) => {
+      const qs = new URLSearchParams(
+        Object.entries(filters).filter(([, value]) => value !== undefined && value !== '') as [string, string][],
+      ).toString();
+      return get<{ items: SystemFeedbackVo[]; total: number }>(`/system-feedback/admin${qs ? `?${qs}` : ''}`);
+    },
+    create: (payload: {
+      category: SystemFeedbackVo['category'];
+      area: SystemFeedbackVo['area'];
+      impact: SystemFeedbackVo['impact'];
+      frequency: SystemFeedbackVo['frequency'];
+      route_key: string;
+      title: string;
+      description: string;
+      reproduction_steps?: string;
+      expected_behavior?: string;
+      actual_behavior?: string;
+    }) => post<SystemFeedbackVo>('/system-feedback', payload),
+    detail: (id: string) => get<SystemFeedbackVo>(`/system-feedback/${encodeURIComponent(id)}`),
+    updateTriage: (id: string, payload: {
+      status?: SystemFeedbackVo['status'];
+      priority?: SystemFeedbackVo['priority'];
+      assigned_to?: string | null;
+      triage_notes?: string | null;
+      root_cause?: string | null;
+      resolution?: string | null;
+      verification?: string | null;
+      fix_version?: string | null;
+    }) => patch<SystemFeedbackVo>(`/system-feedback/${encodeURIComponent(id)}/triage`, payload),
+    agentExport: (id: string, format: 'markdown' | 'json' = 'markdown') =>
+      get<SystemFeedbackAgentExport>(`/system-feedback/${encodeURIComponent(id)}/agent-export?format=${format}`),
   },
 
   /* 集团综合驾驶舱（v3.3；group:read，仅聚合指标） */

@@ -12,7 +12,8 @@ export class RulesController {
 
   @Get()
   @RequirePermission('rule:read')
-  snapshot() {
+  async snapshot() {
+    await this.rules.refreshFromDb();
     return this.rules.snapshot();
   }
 
@@ -48,7 +49,8 @@ export class RulesController {
    */
   @Get(':code')
   @RequirePermission('rule:read')
-  content(@Param('code') code: string) {
+  async content(@Param('code') code: string) {
+    await this.rules.refreshFromDb();
     try {
       const entry = this.rules.getActive(code);
       return { code, version: entry.version, source: entry.source, content: entry.json };

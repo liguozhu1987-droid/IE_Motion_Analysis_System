@@ -1,8 +1,8 @@
 {
-  "rv": "CS1.0",
-  "min_cycles": 15,
+  "rv": "CS1.1",
+  "min_cycles": 3,
   "cv_threshold": 0.15,
-  "high_cv_min_cycles": 25,
+  "high_cv_min_cycles": 3,
   "cv_method": "sample_std_dev_over_mean",
   "allow_override": true,
   "override_authority": "task_owner_or_admin"

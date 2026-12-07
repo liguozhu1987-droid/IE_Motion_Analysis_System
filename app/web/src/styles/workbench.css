@@ -15,7 +15,7 @@ kbd {
 .note kbd, .muted kbd { margin-left: 3px; }
 
 /* 快捷键帮助浮层 */
-.shortcut-modal { max-width: 720px; width: calc(100vw - 48px); }
+.shortcut-modal { max-width: 900px; width: calc(100vw - 48px); }
 .sc-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-top: 10px; }
 .sc-group { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
 .sc-group h4 { margin: 0 0 6px; font-size: 13px; color: var(--blue); }
@@ -111,6 +111,9 @@ main.container-wide { padding: 6px 10px 8px; }
   /* v3.15.2: 检查器最小宽度从 344 降至 280（紧凑模式，表单仍可用），视频确保 ≥55% 主区宽度 */
   grid-template-columns: var(--wb-stage-w, minmax(0, 1fr)) minmax(280px, 1fr);
   justify-content: start;
+}
+@media (min-width: 1081px) {
+  .wb-main { min-height: clamp(170px, 24vh, 280px); }
 }
 /* 检查器吃剩余宽度（上限 560：再宽就是留白，不必把输入框拉成一条） */
 .wb-main > .wb-inspector { width: 100%; max-width: 560px; }
@@ -333,6 +336,54 @@ main.container-wide { padding: 6px 10px 8px; }
 .wb-tsel-foot kbd { margin: 0 1px; }
 .wb-sec { padding: 8px 0 2px; border-top: 1px dashed var(--line); }
 .wb-insp-head + .wb-sec { border-top: none; padding-top: 2px; }
+.wb-reuse-tools { display: flex; align-items: stretch; gap: 6px; min-width: 0; margin: 0 0 8px; }
+.wb-reuse-next {
+  flex: 1; min-width: 0; display: grid; grid-template-columns: auto minmax(0, 1fr);
+  align-items: center; gap: 2px 8px; padding: 6px 9px; text-align: left;
+  color: var(--ink); background: var(--blue-bg); border: 1px solid var(--blue-line);
+  border-radius: 8px; cursor: pointer; font-family: inherit;
+}
+.wb-reuse-next:hover { border-color: var(--blue); }
+.wb-reuse-next-label { grid-row: 1 / 3; color: var(--blue); font-size: 10px; font-weight: 700; white-space: nowrap; }
+.wb-reuse-next-desc { overflow: hidden; color: var(--ink); font-size: 12px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.wb-reuse-next-meta { overflow: hidden; color: var(--ink3); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.wb-reuse-choose {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 5px 9px; color: var(--blue); background: #fff; border: 1px solid var(--line2);
+  border-radius: 8px; cursor: pointer; font-family: inherit; font-size: 11px; font-weight: 600; white-space: nowrap;
+}
+.wb-reuse-choose:hover { border-color: var(--blue); background: var(--blue-bg); }
+.wb-reuse-choose span { color: var(--ink3); font-variant-numeric: tabular-nums; }
+.wb-station-reuse-mask { z-index: 200; }
+.wb-station-reuse-modal {
+  display: flex; flex-direction: column; gap: 10px; width: min(640px, 100%);
+  max-height: 86vh; overflow: hidden;
+}
+.wb-station-reuse-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.wb-station-reuse-head h3 { margin: 0 0 3px; }
+.wb-station-reuse-head .muted, .wb-station-reuse-help { font-size: 12px; }
+.wb-station-reuse-help { margin: 0; line-height: 1.5; }
+.wb-station-reuse-search { display: grid; gap: 4px; color: var(--ink3); font-size: 11px; }
+.wb-station-reuse-search input { width: 100%; padding: 7px 9px; font-size: 12px; }
+.wb-station-reuse-list {
+  display: grid; gap: 6px; flex: 1; min-height: 0; max-height: min(52vh, 420px);
+  overflow: auto; padding: 2px;
+}
+.wb-station-reuse-option {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  width: 100%; min-width: 0; padding: 8px 10px; text-align: left;
+  background: #fff; border: 1px solid var(--line); border-radius: 8px;
+  cursor: pointer; font-family: inherit;
+}
+.wb-station-reuse-option:hover { border-color: var(--blue); background: var(--blue-bg); }
+.wb-station-reuse-option-copy { display: grid; gap: 3px; min-width: 0; }
+.wb-station-reuse-option-copy strong, .wb-station-reuse-option-copy small {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.wb-station-reuse-option-copy strong { color: var(--ink); font-size: 12px; font-weight: 600; }
+.wb-station-reuse-option-copy small { color: var(--ink3); font-size: 10.5px; }
+.wb-station-reuse-option-action { flex: 0 0 auto; color: var(--blue); font-size: 11px; font-weight: 700; }
+.wb-station-reuse-empty { padding: 20px 8px; color: var(--ink3); font-size: 12px; text-align: center; }
 .wb-sec-t { font-size: 10.5px; font-weight: 700; color: var(--ink3); letter-spacing: 0.12em; text-transform: uppercase; margin-bottom: 5px; }
 .wb-sec-t-sub { font-weight: 400; letter-spacing: 0; text-transform: none; margin-left: 6px; }
 button.wb-sec-t-sub { background: none; border: none; padding: 0; font-family: inherit; font-size: inherit; color: var(--blue); cursor: pointer; }
@@ -375,7 +426,6 @@ button.wb-sec-t-sub:hover { text-decoration: underline; }
 .wb-rec-btn.io { font-weight: 600; }
 .wb-insp-idle { padding: 14px 4px; }
 .wb-insp-idle-t { font-size: 13.5px; font-weight: 700; }
-.wb-insp-idle-d { font-size: 12px; color: var(--ink3); margin-top: 4px; line-height: 1.6; }
 
 /* ---- 结构化描述（v3.18：动作要素→对象→位置→行程，按描述语序一行紧凑排布，窄检查器自动换行）---- */
 .wb-sd { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 5px; }
@@ -524,20 +574,28 @@ button.wb-sec-t-sub:hover { text-decoration: underline; }
 .wb-list tbody tr:hover { background: var(--bg); }
 .wb-list tbody tr.on { background: var(--blue-bg); }
 
-/* ---- 交付条（常驻底部，单行紧凑 ≈46px）---- */
+/* ---- 交付条（常驻底部，单行紧凑 ≈46px）----
+   宽度不足时整条换行到第二行，而不是把中文标签逐字折成竖排（用户反馈：竖排既难读又拉高整条）。 */
 .wb-actionbar {
   flex: 0 0 auto;
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: nowrap;
+  display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap;
   padding: 4px 10px; min-height: 36px; border: 1px solid var(--line); border-radius: 10px;
   background: rgba(255, 255, 255, 0.94); backdrop-filter: blur(10px);
   box-shadow: 0 12px 28px -20px rgba(16, 30, 54, 0.35);
 }
-.wb-deliver { display: flex; align-items: center; gap: 10px; flex-wrap: nowrap; min-width: 0; }
-.wb-ab-label { font-size: 10.5px; font-weight: 700; color: var(--ink3); letter-spacing: 0.12em; text-transform: uppercase; }
-.wb-ab-field { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--ink2); }
+.wb-deliver { display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap; flex: 1 1 auto; min-width: 0; }
+/* 交付条内的短标签一律不折行：整块要么在一行内，要么整块换到下一行 */
+.wb-ab-label { flex: 0 0 auto; white-space: nowrap; font-size: 10.5px; font-weight: 700; color: var(--ink3); letter-spacing: 0.12em; text-transform: uppercase; }
+.wb-ab-field { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--ink2); white-space: nowrap; }
+.wb-ab-field span { white-space: nowrap; }
 .wb-ab-field input { width: 60px; padding: 3px 7px; font-size: 12px; }
-.wb-ab-unit { font-style: normal; font-size: 10.5px; color: var(--ink3); margin-left: -2px; }
-.wb-ab-actions { display: flex; align-items: center; gap: 7px; }
+.wb-ab-unit { flex: 0 0 auto; font-style: normal; font-size: 10.5px; color: var(--ink3); margin-left: -2px; }
+.wb-ab-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; justify-content: flex-end; flex: 0 0 auto; margin-left: auto; }
+.wb-draft-status {
+  display: inline-block; max-width: 150px; overflow: hidden; text-overflow: ellipsis;
+  color: var(--ink3); font-size: 10.5px; white-space: nowrap;
+}
+.wb-draft-status.failed { color: var(--red); }
 .wb-more { position: relative; }
 .wb-more > summary { list-style: none; }
 .wb-more > summary::-webkit-details-marker { display: none; }
@@ -764,22 +822,68 @@ input[type="radio"], input[type="checkbox"] { width: auto; flex: 0 0 auto; }
 .wb-idle-tbl td.num.t-red { color: var(--red); }
 .wb-idle-tbl a { color: var(--blue); font-weight: 600; }
 
-.wb-cycle-panel { flex: 0 0 auto; padding: 8px 12px; }
-.wb-cycle-panel > summary { cursor: pointer; list-style: none; }
+/* 循环标记面板：默认收起（仅标题行≈26px），需要标记/修改循环时再展开；
+   展开态为内容区，收起态去掉标题下多余内边距，避免白占竖向空间。 */
+.wb-cycle-panel { flex: 0 0 auto; padding: 4px 12px; }
+.wb-cycle-panel[open] {
+  display: flex; flex-direction: column; min-height: 0; max-height: min(28vh, 280px);
+  overflow: hidden; padding: 6px 12px;
+}
+.wb-cycle-panel > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none; font-size: 12.5px; line-height: 1.6; }
+.wb-cycle-panel[open] > summary { flex: 0 0 auto; }
 .wb-cycle-panel > summary::-webkit-details-marker { display: none; }
-.wb-cycle-body { display: grid; gap: 10px; padding-top: 10px; }
-.wb-cycle-list { display: grid; gap: 8px; max-height: 240px; overflow: auto; }
+.wb-cycle-summary-action {
+  margin-left: auto; padding: 2px 8px; border: 1px solid var(--line2); border-radius: 6px;
+  color: var(--blue); background: #fff; font-size: 11px; font-weight: 600; white-space: nowrap;
+}
+/* 检查器空闲态「快速操作」：默认折叠一行，展开才显示三条提示（此前常驻三行长文案，挤压检查器）。 */
+.wb-insp-quick {
+  margin-top: 8px; padding: 0; display: block;
+  border-left: 3px solid var(--blue); border-radius: 7px; background: var(--blue-bg);
+}
+.wb-insp-quick > summary {
+  display: flex; align-items: center; gap: 6px; padding: 5px 9px;
+  cursor: pointer; list-style: none; color: var(--blue); font-size: 11.5px; font-weight: 700;
+}
+.wb-insp-quick > summary::-webkit-details-marker { display: none; }
+.wb-insp-quick > summary em { font-style: normal; font-weight: 600; color: var(--ink3); }
+.wb-insp-quick[open] > summary { padding-bottom: 2px; }
+.wb-insp-quick-body { display: grid; gap: 3px; padding: 0 9px 7px; }
+.wb-insp-quick-body span { color: var(--ink2); font-size: 11px; line-height: 1.5; }
+.wb-cycle-body {
+  display: grid; gap: 8px; padding-top: 6px; flex: 1 1 auto; min-height: 0;
+  overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin;
+}
+.wb-cycle-guide {
+  border: 1px solid var(--blue-line); border-radius: 8px; background: var(--blue-bg);
+  color: var(--ink2); font-size: 11px; line-height: 1.5;
+}
+.wb-cycle-guide > summary { cursor: pointer; padding: 5px 9px; color: var(--blue); font-weight: 600; }
+.wb-cycle-guide-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; padding: 0 9px 8px; }
+.wb-cycle-guide-grid b { color: var(--blue); }
+.wb-cycle-list { display: grid; gap: 8px; }
 .wb-cycle-row {
   display: grid; grid-template-columns: auto repeat(3, minmax(85px, 110px)) minmax(100px, auto);
   align-items: end; gap: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 8px;
   background: var(--bg);
 }
 .wb-cycle-row label, .wb-cycle-override { display: grid; gap: 3px; font-size: 11px; color: var(--ink3); }
-.wb-cycle-row input, .wb-cycle-row select, .wb-cycle-override input { min-width: 0; width: 100%; padding: 4px 6px; font-size: 12px; }
+.wb-cycle-row input, .wb-cycle-row .sm-trigger, .wb-cycle-override input { min-width: 0; width: 100%; padding: 4px 6px; font-size: 12px; }
 .wb-cycle-check { display: flex !important; align-items: center; gap: 5px !important; white-space: nowrap; }
 .wb-cycle-check input { width: auto; }
 .wb-cycle-reason, .wb-cycle-template-name, .wb-cycle-template-select { grid-column: span 2; }
 .wb-cycle-override { max-width: 600px; }
+.wb-periodic-list { display: grid; gap: 8px; overflow-x: auto; }
+.wb-periodic-row {
+  display: grid; grid-template-columns: minmax(180px, 1.4fr) repeat(8, minmax(82px, .7fr)) auto auto;
+  align-items: end; gap: 8px; min-width: 1120px; padding: 8px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--bg);
+}
+.wb-periodic-row label { display: grid; gap: 3px; color: var(--ink3); font-size: 11px; }
+.wb-periodic-row input, .wb-periodic-row .sm-trigger { min-width: 0; width: 100%; padding: 4px 6px; font-size: 12px; }
+.wb-periodic-value { display: flex; align-items: center; min-height: 30px; padding: 4px 6px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--stone-100); color: var(--ink); font-size: 12px; }
+.wb-periodic-st { white-space: nowrap; color: var(--blue); font-size: 12px; }
+.wb-periodic-modal { width: min(1200px, 100%); }
 .wb-tl .tl-lane { isolation: isolate; }
 .wb-cycle-range {
   position: absolute; inset-block: 0; z-index: 0; pointer-events: none;
@@ -801,6 +905,7 @@ input[type="radio"], input[type="checkbox"] { width: auto; flex: 0 0 auto; }
 .wb-cycle-end-mark.abnormal, .wb-cycle-end-mark.incomplete { background: rgb(220 38 38 / 65%); }
 .wb-cycle-end-mark.variant { background: rgb(217 119 6 / 65%); }
 @media (max-width: 980px) {
+  .wb-cycle-guide-grid { grid-template-columns: 1fr; }
   .wb-cycle-row { grid-template-columns: repeat(2, minmax(120px, 1fr)); }
   .wb-cycle-reason, .wb-cycle-template-name, .wb-cycle-template-select { grid-column: span 2; }
 }
@@ -852,7 +957,7 @@ input[type="radio"], input[type="checkbox"] { width: auto; flex: 0 0 auto; }
 
 /* ---- 交付条实时引导（固定高度条：有提示/无提示等高，监看区高度不抖动） ---- */
 .wb-hint-strip {
-  display: inline-flex; align-items: center; min-width: 26ch; height: 22px;
+  display: inline-flex; align-items: center; flex: 0 1 auto; min-width: 0; max-width: 34ch; height: 22px;
   overflow: hidden; white-space: nowrap;
 }
 .wb-hint { font-style: normal; font-size: 11.5px; white-space: nowrap; }
