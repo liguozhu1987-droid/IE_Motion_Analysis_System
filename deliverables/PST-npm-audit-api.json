@@ -15,24 +15,6 @@
       ],
       "fixAvailable": true
     },
-    "@nestjs/config": {
-      "name": "@nestjs/config",
-      "severity": "high",
-      "isDirect": true,
-      "via": [
-        "lodash"
-      ],
-      "effects": [],
-      "range": "1.1.6 - 4.0.3",
-      "nodes": [
-        "node_modules/@nestjs/config"
-      ],
-      "fixAvailable": {
-        "name": "@nestjs/config",
-        "version": "12.1.1",
-        "isSemVerMajor": true
-      }
-    },
     "@nestjs/core": {
       "name": "@nestjs/core",
       "severity": "moderate",
@@ -72,17 +54,15 @@
     },
     "@nestjs/platform-express": {
       "name": "@nestjs/platform-express",
-      "severity": "high",
+      "severity": "moderate",
       "isDirect": true,
       "via": [
-        "@nestjs/core",
-        "body-parser",
-        "multer"
+        "@nestjs/core"
       ],
       "effects": [
         "@nestjs/core"
       ],
-      "range": "<=11.1.14 || 12.0.0-alpha.0 - 12.0.0-alpha.7",
+      "range": "<=11.0.0-next.4",
       "nodes": [
         "node_modules/@nestjs/platform-express"
       ],
@@ -151,57 +131,6 @@
       "fixAvailable": {
         "name": "exceljs",
         "version": "3.4.0",
-        "isSemVerMajor": true
-      }
-    },
-    "body-parser": {
-      "name": "body-parser",
-      "severity": "high",
-      "isDirect": false,
-      "via": [
-        {
-          "source": 1123977,
-          "name": "body-parser",
-          "dependency": "body-parser",
-          "title": "body-parser vulnerable to denial of service when invalid limit value silently disables size enforcement",
-          "url": "https://github.com/advisories/GHSA-v422-hmwv-36x6",
-          "severity": "low",
-          "cwe": [
-            "CWE-770"
-          ],
-          "cvss": {
-            "score": 3.7,
-            "vectorString": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:L"
-          },
-          "range": "<1.20.6"
-        },
-        {
-          "source": 1243073,
-          "name": "body-parser",
-          "dependency": "body-parser",
-          "title": "body-parser vulnerable to Denial of Service via trailing bytes after a compressed request body",
-          "url": "https://github.com/advisories/GHSA-27r3-jxmh-p828",
-          "severity": "high",
-          "cwe": [
-            "CWE-248"
-          ],
-          "cvss": {
-            "score": 7.5,
-            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
-          },
-          "range": "<1.20.9"
-        }
-      ],
-      "effects": [
-        "@nestjs/platform-express"
-      ],
-      "range": "<=1.20.8",
-      "nodes": [
-        "node_modules/body-parser"
-      ],
-      "fixAvailable": {
-        "name": "@nestjs/platform-express",
-        "version": "12.6.3",
         "isSemVerMajor": true
       }
     },
@@ -330,57 +259,6 @@
         "isSemVerMajor": true
       }
     },
-    "lodash": {
-      "name": "lodash",
-      "severity": "high",
-      "isDirect": false,
-      "via": [
-        {
-          "source": 1115806,
-          "name": "lodash",
-          "dependency": "lodash",
-          "title": "lodash vulnerable to Code Injection via `_.template` imports key names",
-          "url": "https://github.com/advisories/GHSA-r5fr-rjxr-66jc",
-          "severity": "high",
-          "cwe": [
-            "CWE-94"
-          ],
-          "cvss": {
-            "score": 8.1,
-            "vectorString": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"
-          },
-          "range": ">=4.0.0 <=4.17.23"
-        },
-        {
-          "source": 1244531,
-          "name": "lodash",
-          "dependency": "lodash",
-          "title": "Lodash has Prototype Pollution Vulnerability in `_.unset`, `_.omit`, and `_.pullAt` functions",
-          "url": "https://github.com/advisories/GHSA-xxjr-mmjv-4gpg",
-          "severity": "moderate",
-          "cwe": [
-            "CWE-1321"
-          ],
-          "cvss": {
-            "score": 6.5,
-            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:L/A:L"
-          },
-          "range": ">=4.0.0 <=4.17.22"
-        }
-      ],
-      "effects": [
-        "@nestjs/config"
-      ],
-      "range": "4.0.0 - 4.17.23",
-      "nodes": [
-        "node_modules/lodash"
-      ],
-      "fixAvailable": {
-        "name": "@nestjs/config",
-        "version": "12.1.1",
-        "isSemVerMajor": true
-      }
-    },
     "minimatch": {
       "name": "minimatch",
       "severity": "moderate",
@@ -431,249 +309,6 @@
         "version": "1.1.4",
         "isSemVerMajor": true
       }
-    },
-    "multer": {
-      "name": "multer",
-      "severity": "high",
-      "isDirect": false,
-      "via": [
-        {
-          "source": 1113635,
-          "name": "multer",
-          "dependency": "multer",
-          "title": "Multer vulnerable to Denial of Service via incomplete cleanup",
-          "url": "https://github.com/advisories/GHSA-xf7r-hgr6-v32p",
-          "severity": "high",
-          "cwe": [
-            "CWE-459"
-          ],
-          "cvss": {
-            "score": 0,
-            "vectorString": null
-          },
-          "range": "<2.1.0"
-        },
-        {
-          "source": 1113636,
-          "name": "multer",
-          "dependency": "multer",
-          "title": "Multer vulnerable to Denial of Service via resource exhaustion",
-          "url": "https://github.com/advisories/GHSA-v52c-386h-88mc",
-          "severity": "high",
-          "cwe": [
-            "CWE-772"
-          ],
-          "cvss": {
-            "score": 0,
-            "vectorString": null
-          },
-          "range": "<2.1.0"
-        },
-        {
-          "source": 1113996,
-          "name": "multer",
-          "dependency": "multer",
-          "title": "Multer Vulnerable to Denial of Service via Uncontrolled Recursion",
-          "url": "https://github.com/advisories/GHSA-5528-5vmv-3xc2",
-          "severity": "high",
-          "cwe": [
-            "CWE-674"
-          ],
-          "cvss": {
-            "score": 0,
-            "vectorString": null
-          },
-          "range": "<2.1.1"
-        },
-        {
-          "source": 1121089,
-          "name": "multer",
-          "dependency": "multer",
-          "title": "Multer vulnerable to Denial of Service via deeply nested field names",
-          "url": "https://github.com/advisories/GHSA-72gw-mp4g-v24j",
-          "severity": "high",
-          "cwe": [
-            "CWE-400"
-          ],
-          "cvss": {
-            "score": 7.5,
-            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
-          },
-          "range": ">=1.0.0 <2.2.0"
-        },
-        {
-          "source": 1121091,
-          "name": "multer",
-          "dependency": "multer",
-          "title": "Multer vulnerable to Denial of Service via incomplete cleanup of aborted uploads",
-          "url": "https://github.com/advisories/GHSA-3p4h-7m6x-2hcm",
-          "severity": "moderate",
-          "cwe": [
-            "CWE-459"
-          ],
-          "cvss": {
-            "score": 5.3,
-            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L"
-          },
-          "range": ">=2.0.0-alpha.1 <2.2.0"
-        },
-        {
-          "source": 1193790,
-          "name": "multer",
-          "dependency": "multer",
-          "title": "multer vulnerable to Denial of Service via crafted multipart field names",
-          "url": "https://github.com/advisories/GHSA-wc9g-mqfw-jrwm",
-          "severity": "high",
-          "cwe": [
-            "CWE-248"
-          ],
-          "cvss": {
-            "score": 7.5,
-            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
-          },
-          "range": "<2.3.0"
-        },
-        {
-          "source": 1193792,
-          "name": "multer",
-          "dependency": "multer",
-          "title": "multer vulnerable to file size limit bypass via async fileFilter race condition",
-          "url": "https://github.com/advisories/GHSA-qvfw-j98x-7q72",
-          "severity": "low",
-          "cwe": [
-            "CWE-362"
-          ],
-          "cvss": {
-            "score": 3.7,
-            "vectorString": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:L/A:N"
-          },
-          "range": "<2.3.0"
-        },
-        {
-          "source": 1193793,
-          "name": "multer",
-          "dependency": "multer",
-          "title": "multer vulnerable to Denial of Service via oversized array index in field names",
-          "url": "https://github.com/advisories/GHSA-535w-7cp7-47q4",
-          "severity": "high",
-          "cwe": [
-            "CWE-400"
-          ],
-          "cvss": {
-            "score": 7.5,
-            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
-          },
-          "range": "<2.3.0"
-        },
-        {
-          "source": 1243083,
-          "name": "multer",
-          "dependency": "multer",
-          "title": "multer vulnerable to Denial of Service via a pending asynchronous fileFilter after request teardown",
-          "url": "https://github.com/advisories/GHSA-q7qp-rjg7-q26m",
-          "severity": "high",
-          "cwe": [
-            "CWE-248",
-            "CWE-404"
-          ],
-          "cvss": {
-            "score": 7.5,
-            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
-          },
-          "range": ">=2.0.0 <2.5.0"
-        }
-      ],
-      "effects": [
-        "@nestjs/platform-express"
-      ],
-      "range": "<=2.4.0",
-      "nodes": [
-        "node_modules/multer"
-      ],
-      "fixAvailable": {
-        "name": "@nestjs/platform-express",
-        "version": "12.6.3",
-        "isSemVerMajor": true
-      }
-    },
-    "qs": {
-      "name": "qs",
-      "severity": "moderate",
-      "isDirect": false,
-      "via": [
-        {
-          "source": 1119502,
-          "name": "qs",
-          "dependency": "qs",
-          "title": "qs has a remotely triggerable DoS: qs.stringify crashes with TypeError on null/undefined entries in comma-format arrays when encodeValuesOnly is set",
-          "url": "https://github.com/advisories/GHSA-q8mj-m7cp-5q26",
-          "severity": "moderate",
-          "cwe": [
-            "CWE-476"
-          ],
-          "cvss": {
-            "score": 5.3,
-            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L"
-          },
-          "range": ">=6.11.1 <=6.15.1"
-        },
-        {
-          "source": 1158506,
-          "name": "qs",
-          "dependency": "qs",
-          "title": "qs array-limit bypass via bracket-key comma parsing",
-          "url": "https://github.com/advisories/GHSA-x5fp-wj9c-mxmx",
-          "severity": "moderate",
-          "cwe": [
-            "CWE-770"
-          ],
-          "cvss": {
-            "score": 3.7,
-            "vectorString": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:L"
-          },
-          "range": ">=6.14.2 <=6.15.3"
-        },
-        {
-          "source": 1158507,
-          "name": "qs",
-          "dependency": "qs",
-          "title": "qs: Denial of Service via Attacker Controlled isBuffer",
-          "url": "https://github.com/advisories/GHSA-4mjr-xmp4-gh2g",
-          "severity": "moderate",
-          "cwe": [
-            "CWE-248",
-            "CWE-703"
-          ],
-          "cvss": {
-            "score": 5.3,
-            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L"
-          },
-          "range": ">=2.2.5 <6.16.0"
-        },
-        {
-          "source": 1243687,
-          "name": "qs",
-          "dependency": "qs",
-          "title": "qs : qs.stringify with arrayFormat 'comma' throws an uncaught TypeError on array elements carrying a non-callable own toString (DoS)",
-          "url": "https://github.com/advisories/GHSA-6pq8-jhm2-2vcw",
-          "severity": "moderate",
-          "cwe": [
-            "CWE-248",
-            "CWE-704"
-          ],
-          "cvss": {
-            "score": 5.3,
-            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L"
-          },
-          "range": ">=6.7.0 <=6.16.0"
-        }
-      ],
-      "effects": [],
-      "range": "2.2.5 - 6.16.0",
-      "nodes": [
-        "node_modules/qs"
-      ],
-      "fixAvailable": true
     },
     "rimraf": {
       "name": "rimraf",
@@ -1028,6 +663,40 @@
             "vectorString": null
           },
           "range": "<8.0.0"
+        },
+        {
+          "source": 1251785,
+          "name": "tar",
+          "dependency": "tar",
+          "title": "node-tar async extract: deep symlink linkpath reaches quadratic getDirs, causing uncatchable heap-exhaustion DoS",
+          "url": "https://github.com/advisories/GHSA-5qxq-cgm8-6j7r",
+          "severity": "high",
+          "cwe": [
+            "CWE-400",
+            "CWE-407"
+          ],
+          "cvss": {
+            "score": 0,
+            "vectorString": null
+          },
+          "range": "<8.0.0"
+        },
+        {
+          "source": 1251786,
+          "name": "tar",
+          "dependency": "tar",
+          "title": "node-tar: Uncapped linkpath drives quadratic getDirs in async path reservation causing uncatchable OOM DoS",
+          "url": "https://github.com/advisories/GHSA-343g-5v7x-x325",
+          "severity": "high",
+          "cwe": [
+            "CWE-400",
+            "CWE-407"
+          ],
+          "cvss": {
+            "score": 0,
+            "vectorString": null
+          },
+          "range": "<8.0.0"
         }
       ],
       "effects": [],
@@ -1113,14 +782,14 @@
       "info": 0,
       "low": 0,
       "moderate": 14,
-      "high": 6,
+      "high": 1,
       "critical": 0,
-      "total": 20
+      "total": 15
     },
     "dependencies": {
-      "prod": 473,
-      "dev": 246,
-      "optional": 40,
+      "prod": 472,
+      "dev": 247,
+      "optional": 41,
       "peer": 15,
       "peerOptional": 0,
       "total": 729

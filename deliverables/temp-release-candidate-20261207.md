@@ -2,14 +2,14 @@
 
 日期：2026-12-07
 基线：`feature/new_login_information_amend` / `bc37534`
-状态：候选清单，不是已批准发布包。工作区存在混合 staged/unstaged 修改；未提交、未打 tag、未生成 SEA 包、未部署。
+状态：候选清单，不是已批准发布包。当前 HEAD 为 `e94c32b`；未打 tag、未生成 SEA 包、未部署。
 
 ## 已确认的发布范围
 
 - 纳入：除视频 AI 自动分解外的本轮功能，包括工作台/周期作业与分析、AI 浪费识别、AI 改善建议/分析集、结构化反馈、T126 共享规则缓存修复。
 - 排除：本轮对视频 AI 自动分解页面的变更。`app/web/src/pages/AiSegmentPage.tsx` 相对 `bc37534` 的全部差异必须从发布提交和构建中排除；差异涉及循环默认数 15→3、最低值 15→3 及相应提示文字。不要直接使用当前 `app/web/dist`，它由含该排除差异的工作树构建。
 - 依赖风险处置：用户选择先解决 API 生产依赖 High 风险，不接受风险豁免。
-- 签名：用户要求发布包必须完成代码签名。
+- 签名：用户确认发布包无需代码签名。
 
 ## 建议纳入人工审阅的源码变更
 
@@ -128,10 +128,10 @@ deliverables/temp-release-candidate-20261207.md
 
 ## 发布阻塞与人工动作
 
-1. API 生产依赖审计仍为 6 High / 14 Moderate，Web 为 0；本清单不能作为安全门禁通过证明。当前 NestJS 10 范围内 `npm audit fix` 无更新可应用；强制修复建议跳至 NestJS 12.6.3。Registry 元数据显示 NestJS 11.1.18 已修复 `@nestjs/core`（受影响版本 ≤11.1.17）及 `@nestjs/platform-express`（受影响版本 ≤11.1.14）的公告，但这仍是 NestJS 10→11 主版本升级；用户已明确暂不授权，因此不升级、不绕过门禁、不部署。
+1. API 生产依赖审计仍为 1 High / 14 Moderate，Web 为 0；本清单不能作为安全门禁通过证明。已将 body-parser、file-type、lodash、multer、qs 固定到兼容修复版；剩余 High 为 `tar@7.5.24`，经 `typeorm -> sqlite3 -> node-gyp` 引入。该依赖链要求 `tar ^7`；尝试在 node-gyp 子树覆盖到 `tar 8.0.3` 后，源码构建在解析 Node headers 时失败（`TypeError: extract needs input or file`），已撤销覆盖。需等待上游兼容更新或评估其他升级路径；NestJS 主版本升级仍未获授权。
 2. 当前 `app/web/src/pages/AiSegmentPage.tsx` 的两个变更块都必须排除；应由人工审阅后的发布提交保持基线内容。不要通过重置整个工作树或覆盖用户更改来实现排除。
-3. 发布包必须由签名流程签名；未签名 SEA 或 `postject` 后签名失效的包不得部署。
-4. 版本追溯门禁目前为 advisory 0/3。用户需人工审阅候选、手工提交并打 tag，随后提供最终 commit/tag；Agent 不执行 `git add` 或 commit。
+3. 发布包无需代码签名；未签名本身不构成阻塞。
+4. 版本追溯门禁仍待 tag。按用户明确授权，当前变更已提交为 `e94c32b`；尚未打 tag，候选范围仍需人工审阅。
 5. 不要在本机当前连接的生产配置上运行写操作。当前未发现本次发布准备需要新增数据库迁移；既有迁移状态依看板/开发记录，部署前仍需重跑 `npm run ops:db-scope-check`。
 6. 409 部署后需复测 `GET /api/lines/summary` 与 `GET /api/dashboard/summary`；根因是 PA10 属于两个活动任务，按当前 API 的默认最新任务选择逻辑验证，不删除或改写任务关系。
 
@@ -141,4 +141,4 @@ deliverables/temp-release-candidate-20261207.md
 - `npm run test:gate -- --profile fast`：阻断门 13/13 通过；AI 分解真值评测因缺少真值而 SKIPPED；版本追溯为 advisory 失败。
 - 改善闭环隔离 SQLite 契约：在 5 秒 busy timeout 后 33/0 连跑三次；正式开发库与 storage 指纹未变化。
 - `npm run ops:db-scope-check`：通过，234 个文件 / 42 张白名单表，CMC 只读。
-- 该基线不代表依赖安全门禁通过，也不代表已生成、签名或部署候选包。
+- API/Web build 与 Fast 阻断门通过不代表依赖安全门禁通过；当前未生成或部署候选包，且无需签名。

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-07T14:11:55.368Z",
+  "generated_at": "2026-12-07T23:13:32.040Z",
   "command": "npm audit --omit=dev --json（app/api 与 app/web 分别执行）",
   "passed": false,
   "results": [
@@ -10,9 +10,9 @@
         "info": 0,
         "low": 0,
         "moderate": 14,
-        "high": 6,
+        "high": 1,
         "critical": 0,
-        "total": 20
+        "total": 15
       },
       "pass": false,
       "policy": "生产依赖 high/critical=0 才通过；moderate/low 记录但不阻断"
