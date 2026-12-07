@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   api, ApiError,
   type AiWasteElementSource, type AiWasteFinding, type AiWasteIssue, type AiWasteItemsResult,
+  type AiWasteReviewReasonCode,
   type AiWasteLatestResult, type CaseFiveW, type Waste, type StationAnalysis,
 } from '../api';
 import { useAuth } from '../auth';
@@ -10,6 +11,14 @@ import AiWasteManualDialog from '../components/AiWasteManualDialog';
 import AiWasteAnalysisSetPanel from '../components/AiWasteAnalysisSetPanel';
 import AiWasteKbPanel from '../components/AiWasteKbPanel';
 import { getCurrentTaskId, taskRouteHref } from '../taskContext';
+
+const REVIEW_REASON_OPTIONS: { code: AiWasteReviewReasonCode; label: string }[] = [
+  { code: 'not_observed', label: '现场未发现该现象' },
+  { code: 'necessary_operation', label: '属于正常或必要作业' },
+  { code: 'evidence_mismatch', label: '关联要素或证据不匹配' },
+  { code: 'other', label: '其他' },
+];
+const DEFAULT_REVIEW_REASON_CODE: AiWasteReviewReasonCode = 'necessary_operation';
 
 /**
  * P3-9 浪费识别 + 改善问题清单（#/ai-waste/:stationId · 工位工作区第六页签）。
@@ -313,21 +322,31 @@ export default function AiWastePage(
   };
 
   const reviewIssue = async (issue: AiWasteIssue, verdict: 'confirmed' | 'rejected') => {
-    const note = window.prompt(verdict === 'confirmed'
-      ? '请记录现场核实依据（至少 8 个字）'
-      : '请记录判定问题不成立的原因（至少 8 个字）');
-    if (note === null) return;
-    if (note.trim().length < 8) {
-      setError('复核依据至少需要 8 个字。');
-      return;
+    let reasonCode: AiWasteReviewReasonCode | undefined;
+
+    if (verdict === 'rejected') {
+      const options = REVIEW_REASON_OPTIONS.map((option, index) => `${index + 1}. ${option.label}`).join('\n');
+      const defaultReasonNumber = REVIEW_REASON_OPTIONS.findIndex(
+        (option) => option.code === DEFAULT_REVIEW_REASON_CODE,
+      ) + 1;
+      const selection = window.prompt(`请选择问题不成立的原因，输入编号：\n${options}`, String(defaultReasonNumber));
+      if (selection === null) return;
+      const index = Number(selection.trim()) - 1;
+      if (!Number.isInteger(index) || index < 0 || index >= REVIEW_REASON_OPTIONS.length) {
+        setError(`请输入 1 到 ${REVIEW_REASON_OPTIONS.length} 之间的原因编号。`);
+        return;
+      }
+      reasonCode = REVIEW_REASON_OPTIONS[index].code;
     }
     const message = verdict === 'confirmed'
-      ? '确认现场核实该问题成立？复核依据将留档；此操作不创建改善项，预计节省仍为 0。'
-      : '确认该问题不成立？判定依据将留档，系统会将其标记为已忽略。';
+      ? '确认该问题成立？复核结论会留档；此操作不创建改善项，预计节省仍为 0。'
+      : '确认该问题不成立？所选原因会留档，系统会将其标记为已忽略。';
     if (!window.confirm(message)) return;
     setIssueActionBusyId(issue.issue_id); setError(null); setMsg(null);
     try {
-      await api.aiWaste.review(issue.issue_id, verdict, note.trim());
+      await api.aiWaste.review(issue.issue_id, verdict, verdict === 'rejected'
+        ? { reason_code: reasonCode }
+        : {});
       setMsg(verdict === 'confirmed' ? '已记录人工复核：问题成立；尚未创建改善项。' : '已记录人工复核：问题不成立并忽略。');
       await load();
     } catch (err) {

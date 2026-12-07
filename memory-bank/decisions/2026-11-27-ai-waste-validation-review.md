@@ -7,6 +7,8 @@ supersedes: 2026-11-27-ai-waste-wv6-stability.md
 
 # AI 浪费校验规则维护与人工复核
 
+> 其中“所有待复核问题都需记录依据”的要求已由 [2026-12-05-ai-waste-review-evidence.md](2026-12-05-ai-waste-review-evidence.md) 收窄替代；其余规则与安全边界继续有效。
+
 ## 目标
 提高 AI 浪费识别规则的可维护性与可用性，同时保留证据、结构和引用安全边界。
 

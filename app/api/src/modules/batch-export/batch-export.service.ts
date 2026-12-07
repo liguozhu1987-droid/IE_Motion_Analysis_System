@@ -8,12 +8,19 @@ import { analyzeStation, buildLineAnalysis } from '../analysis/engine';
 import { TasksService, isoDate } from '../decomposition-tasks/tasks.service';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
 import { TaskStation } from '../../entities/task-station.entity';
+import { CycleObservation } from '../../entities/cycle-observation.entity';
 import { AuthUser } from '../../auth/auth-user.interface';
 import { round1, round2 } from '../../core/shared/util';
 import { BatchExportQueryDto, flagOf } from './batch-export.dto';
 import { bucketTable, makeBucketResolver, TimeBucket } from './time-buckets';
 import { shortDesc, vaLabel } from './format';
 import type { ExportModel, FocusRow, StationExportRow } from './export-model';
+import {
+  aggregateCycleElements,
+  computeCycleMetrics,
+  type CycleActionVariation,
+  type CycleMetrics,
+} from '../elements/cycle-metrics';
 
 /** 单批上限（定稿 §7.2）：不静默截断，超限直接 400 让用户拆分范围 */
 const MAX_STATIONS = 200;
@@ -140,9 +147,32 @@ export class BatchExportService {
       const locked = task ? Number(linkByStation.get(sid)?.bol_version) : Number(station?.version);
       byStation.set(sid, list.filter((el) => Number(el.bol_version) === locked));
     }
+    const cycleRows = task && poolIds.length
+      ? await this.ds.getRepository(CycleObservation).find({
+        where: { tenant_id: user.tenantId, task_id: task.task_id, station_id: In(poolIds) },
+        order: { cycle_no: 'ASC' },
+      })
+      : [];
+    const cyclesByStation = new Map<string, CycleObservation[]>();
+    for (const cycle of cycleRows) {
+      const stationId = String(cycle.station_id);
+      if (Number(cycle.bol_version) !== Number(linkByStation.get(stationId)?.bol_version)) continue;
+      const stationCycles = cyclesByStation.get(stationId) ?? [];
+      stationCycles.push(cycle);
+      cyclesByStation.set(stationId, stationCycles);
+    }
     const totalElements = [...byStation.values()].reduce((acc, list) => acc + list.length, 0);
     if (totalElements > MAX_ELEMENTS) {
       throw new BadRequestException(`本次导出 ${totalElements} 条要素，超过 ${MAX_ELEMENTS} 条上限，请缩小范围分批导出`);
+    }
+    const cycleDataByStation = new Map<string, { metrics: CycleMetrics; variations: CycleActionVariation[] }>();
+    for (const [stationId, stationElements] of byStation) {
+      const stationCycles = cyclesByStation.get(stationId) ?? [];
+      if (!stationCycles.length) continue;
+      const metrics = computeCycleMetrics(stationCycles, stationElements);
+      const aggregation = aggregateCycleElements(stationElements, stationCycles);
+      cycleDataByStation.set(stationId, { metrics, variations: aggregation.variations });
+      byStation.set(stationId, aggregation.actions);
     }
 
     const options = {
@@ -193,6 +223,8 @@ export class BatchExportService {
         active,
         metrics: analysis.metrics,
         wastes: analysis.wastes,
+        cycleMetrics: cycleDataByStation.get(String(station.station_id))?.metrics ?? null,
+        cycleActionVariations: cycleDataByStation.get(String(station.station_id))?.variations ?? [],
         buckets,
         focusIds: new Set<string>(),
         isBottleneck: maxCt > 0 && Math.abs(ct - maxCt) < 1e-6,
@@ -304,7 +336,7 @@ export class BatchExportService {
           elementId: String(el.element_id),
           stationId: s.stationId,
           seq: Number(el.seq),
-          desc: shortDesc(el.desc),
+          desc: `${el.is_cycle_variation ? '【循环变体】' : ''}${shortDesc(el.desc)}`,
           vaLabel: vaLabel(va),
           stdTime: round2(st),
           waste: String(best?.waste ?? wasteTypes[0] ?? ''),

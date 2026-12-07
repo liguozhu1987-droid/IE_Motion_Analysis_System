@@ -142,8 +142,8 @@ assert.match(WASTE_SYSTEM_PROMPT, /转身 180° 与转身 90° 应分别识别/)
 assert.match(WASTE_SYSTEM_PROMPT, /只分析该循环/);
 
 const cycleSelection = selectWasteAnalysisCycle([
-  { cycle_id: 'c2', cycle_no: 2, start_ms: 10, end_ms: 20, include_in_stats: 1 },
-  { cycle_id: 'c1', cycle_no: 1, start_ms: 0, end_ms: 10, include_in_stats: 1 },
+  { cycle_id: 'c2', cycle_no: 2, start_ms: 10, end_ms: 20, status: 'normal', include_in_stats: 1 },
+  { cycle_id: 'c1', cycle_no: 1, start_ms: 0, end_ms: 10, status: 'normal', include_in_stats: 1 },
   { cycle_id: 'c3', cycle_no: 3, start_ms: 20, end_ms: 30, include_in_stats: 0 },
 ], [
   { cycle_id: 'c2', seq: 3 },
@@ -429,9 +429,23 @@ console.log('AI waste analysis WV9: PASS');
 
 void (async () => {
   const { AiWasteService } = require('../dist/src/modules/ai-waste/ai-waste.service.js');
+  const { ReviewWasteIssueDto } = require('../dist/src/modules/ai-waste/dto.js');
+  const { validate } = require('class-validator');
   const { AiFeedbackPattern } = require('../dist/src/modules/ai-suggest/entities/ai-feedback-pattern.entity.js');
   const { ENTITIES } = require('../dist/src/core/database/database.module.js');
   assert.ok(ENTITIES.includes(AiFeedbackPattern), 'feedback entity must be registered with TypeORM');
+  const ordinaryReviewDto = Object.assign(new ReviewWasteIssueDto(), { verdict: 'confirmed' });
+  assert.equal((await validate(ordinaryReviewDto)).length, 0, 'ordinary confirmation accepts an omitted note');
+  const rejectedReviewDto = Object.assign(new ReviewWasteIssueDto(), { verdict: 'rejected' });
+  assert.ok(
+    (await validate(rejectedReviewDto)).some((error) => error.property === 'reason_code'),
+    'rejection requires a structured reason code',
+  );
+  const validRejectedReviewDto = Object.assign(new ReviewWasteIssueDto(), {
+    verdict: 'rejected', reason_code: 'not_observed',
+  });
+  assert.equal((await validate(validRejectedReviewDto)).length, 0, 'a listed rejection reason passes DTO validation');
+
   const reviewGuard = Object.create(AiWasteService.prototype);
   assert.equal(reviewGuard.issueRequiresManualReview({
     five_w: JSON.stringify({ assessment_status: 'supported' }),
@@ -465,10 +479,14 @@ void (async () => {
   };
   reviewService.taskScope = { assertWritable: async () => undefined };
   reviewService.issueVo = (row) => row;
-  const reviewedIssue = await reviewService.review('I-review', 'confirmed', '现场观察确认存在重复取料', 'reviewer');
+  const reviewedIssue = await reviewService.review(
+    'I-review', 'confirmed', {}, 'reviewer',
+  );
   assert.equal(reviewedIssue.status, '已复核', 'confirming a flagged issue only records review state');
   assert.equal(reviewedIssue.imp_id, undefined, 'review confirmation does not create an improvement');
   assert.equal(reviewService.issueRequiresManualReview(reviewedIssue), false, 'reviewed issue can be transferred later');
+  const confirmedReviewEvent = JSON.parse(reviewedIssue.validation_trace).find((event) => event.rule === 'H1');
+  assert.equal(confirmedReviewEvent.reason, '人工复核：问题成立', 'evidence-insufficient confirmation needs no input');
 
   const rejectedIssueRow = {
     issue_id: 'I-reject', station_id: 'S1', batch_id: null, status: '待处理',
@@ -477,8 +495,18 @@ void (async () => {
   };
   reviewService.issueRepo.findOne = async () => rejectedIssueRow;
   reviewService.issueRepo.update = async (_where, patch) => Object.assign(rejectedIssueRow, patch);
-  const rejectedIssue = await reviewService.review('I-reject', 'rejected', '现场观察未发现该问题', 'reviewer');
+  await assert.rejects(
+    () => reviewService.review('I-reject', 'rejected', {}, 'reviewer'),
+    /判定问题不成立时必须选择原因/,
+    'rejecting an issue requires a structured reason',
+  );
+  const rejectedIssue = await reviewService.review(
+    'I-reject', 'rejected', { reason_code: 'not_observed' }, 'reviewer',
+  );
   assert.equal(rejectedIssue.status, '已忽略', 'rejecting a flagged issue marks it ignored');
+  const rejectedReviewEvent = JSON.parse(rejectedIssue.validation_trace).find((event) => event.rule === 'H1');
+  assert.equal(rejectedReviewEvent.reason_code, 'not_observed', 'the selected rejection reason is retained');
+  assert.equal(rejectedReviewEvent.reason, '人工复核：问题不成立；原因：现场未发现该现象');
   let storedPattern = null;
   let findOptions = null;
   const repository = {

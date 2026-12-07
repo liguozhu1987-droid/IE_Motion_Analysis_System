@@ -127,6 +127,8 @@ export default function AnalysisPage({
   }
 
   const m = analysis.metrics;
+  const cycleMetrics = analysis.cycle_metrics;
+  const cycleVariations = analysis.cycle_action_variations ?? [];
   const wasteGroups = Object.values((analysis.wastes ?? []).reduce<Record<string, { type: string; count: number; involved_s: number; pct: number; evidences: string[] }>>(
     (acc, w) => {
       const cur = acc[w.waste] ?? { type: w.waste, count: 0, involved_s: 0, pct: 0, evidences: [] };
@@ -173,6 +175,36 @@ export default function AnalysisPage({
         <div className="metric"><div className="v red">{m.nva_pct}%</div><div className="l">NVA占比</div></div>
         <div className="metric"><div className="v amber">{m.outlier_count}</div><div className="l">异常要素（不计入ST）</div></div>
       </div>
+
+      {cycleMetrics && (
+        <div className="card" style={{ marginBottom: 14 }}>
+          <h3>循环样本与单件口径</h3>
+          <div className="row" style={{ flexWrap: 'wrap' }}>
+            <span className="tag t-blue">循环样本 {cycleMetrics.sample_count}</span>
+            <span className="tag t-blue">合格产量 {cycleMetrics.total_good_qty} 件</span>
+            <span className="tag t-gray">批次循环时长均值 {cycleMetrics.average_batch_ct ?? '—'}s</span>
+            <span className="tag t-teal">实测单件CT {cycleMetrics.observed_ct_average ?? '—'}s</span>
+            <span className="tag t-teal">标准单件CT {cycleMetrics.standard_ct_average ?? '—'}s</span>
+            <span className="tag t-gray">单件循环CV {cycleMetrics.cv == null ? '—' : `${(cycleMetrics.cv * 100).toFixed(1)}%`}</span>
+          </div>
+          <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+            动作描述以首个正常且纳入统计的完整循环为基准；其余纳入循环提供时间样本。单件CT = 纳入循环总时长 ÷ 合格总产量。
+          </div>
+          {cycleVariations.length > 0 && (
+            <div className="note" style={{ marginTop: 8 }}>
+              <b>循环动作变体 {cycleVariations.length} 项：</b>
+              {cycleVariations.slice(0, 10).map((variation, index) => (
+                <div key={`${variation.cycle_id}-${variation.kind}-${variation.sample_seq ?? variation.representative_seq ?? index}`}>
+                  循环 {variation.cycle_no} · {variation.kind === 'missing' ? '缺失' : variation.kind === 'additional' ? '新增' : '描述/分类变化'}
+                  {variation.representative_desc ? ` · 基准：${variation.representative_desc}` : ''}
+                  {variation.sample_desc ? ` · 样本：${variation.sample_desc}` : ''}
+                </div>
+              ))}
+              {cycleVariations.length > 10 && <div>另有 {cycleVariations.length - 10} 项，详见导出说明。</div>}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="card" style={{ marginBottom: 14 }}>
         <h3>VA / RNVA / NVA <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>RNVA = Required Non-Value Added（必要非增值）</span></h3>
@@ -227,7 +259,7 @@ export default function AnalysisPage({
                   <tr key={row.element_id}>
                     <td className="num">{row.seq}</td>
                     <td>{row.type}</td>
-                    <td>{row.desc}</td>
+                    <td>{row.desc}{row.is_cycle_variation && <span className="tag t-amber" style={{ marginLeft: 6 }}>循环变体</span>}</td>
                     <td className="num">{row.std_time}</td>
                     <td><span className={`tag ${row.va_class === 'VA' ? 't-teal' : row.va_class === 'RNVA' ? 't-amber' : 't-red'}`}>{row.va_class}</span></td>
                   </tr>

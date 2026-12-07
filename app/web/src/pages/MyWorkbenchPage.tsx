@@ -332,7 +332,12 @@ export default function MyWorkbenchPage({ lines }: Props) {
                   </div>
                   <div className="my-workbench-task-actions">
                     {task.todo_items.length > 0
-                      ? task.todo_items.slice(0, 2).map((todo) => todoLink(task, todo))
+                      ? (
+                        <a className="btn primary sm" href={`#/tasks/${encodeURIComponent(task.task_id)}`}
+                          title={task.todo_items.map((todo) => todo.label).join('；')}>
+                          打开任务（{task.todo_items.length}项待办）
+                        </a>
+                      )
                       : <a className="btn ghost sm" href={`#/tasks/${encodeURIComponent(task.task_id)}`}>查看任务</a>}
                   </div>
                 </article>

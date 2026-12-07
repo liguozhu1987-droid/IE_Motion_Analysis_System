@@ -5,6 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { RulesService } from '../../core/rules/rules.service';
 import { BaseRepository } from '../../core/database/base.repository';
 import { AuditLog } from '../../entities/audit-log.entity';
+import { AiTask } from '../../entities/ai-task.entity';
+import { BatchExportRecord } from '../../entities/batch-export-record.entity';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
 import { TaskStation } from '../../entities/task-station.entity';
 import { TaskMember } from '../../entities/task-member.entity';
@@ -17,6 +19,7 @@ import { Line } from '../../entities/line.entity';
 import { Station } from '../../entities/station.entity';
 import { AiSuggestionBatch } from '../ai-suggest/entities/ai-suggestion-batch.entity';
 import { AiWasteBatch } from '../ai-waste/entities/ai-waste-batch.entity';
+import { AiWasteAnalysisSet } from '../ai-waste/entities/ai-waste-analysis-set.entity';
 import { AiWasteFinding } from '../ai-waste/entities/ai-waste-finding.entity';
 import { AiWasteIssue } from '../ai-waste/entities/ai-waste-issue.entity';
 import { StationsService } from '../stations/stations.service';
@@ -674,19 +677,29 @@ export class TasksService {
     };
   }
 
-  /** 生成 DT-{YYYY}-{NNN}：取本租户当年最大序号 +1；DB 唯一索引兜底并发 */
+  /** 生成 DT-{YYYY}-{NNN}：已删除任务号也从审计记录保留，避免重新分配。 */
   private async nextTaskNo(tenantId: string): Promise<string> {
     const year = new Date().getFullYear();
     const prefix = `DT-${year}-`;
-    const rows = await this.ds.getRepository(DecompositionTask)
+    const [rows, deletedRows] = await Promise.all([
+      this.ds.getRepository(DecompositionTask)
       .createQueryBuilder('t')
       .select('t.task_no', 'task_no')
       .where('t.tenant_id = :tenant', { tenant: tenantId })
       .andWhere('t.task_no LIKE :prefix', { prefix: `${prefix}%` })
-      .getRawMany<{ task_no: string }>();
+      .getRawMany<{ task_no: string }>(),
+      this.ds.getRepository(AuditLog)
+        .createQueryBuilder('a')
+        .select('a.task_id', 'task_id')
+        .where('a.tenant_id = :tenant', { tenant: tenantId })
+        .andWhere('a.entity = :entity', { entity: 'decomposition_task' })
+        .andWhere('a.action = :action', { action: 'task_delete' })
+        .andWhere('a.task_id LIKE :prefix', { prefix: `${prefix}%` })
+        .getRawMany<{ task_id: string }>(),
+    ]);
     let max = 0;
-    for (const r of rows) {
-      const n = Number.parseInt(String(r.task_no).slice(prefix.length), 10);
+    for (const taskNo of [...rows.map((row) => row.task_no), ...deletedRows.map((row) => row.task_id)]) {
+      const n = Number.parseInt(String(taskNo).slice(prefix.length), 10);
       if (Number.isFinite(n) && n > max) max = n;
     }
     return `${prefix}${String(max + 1).padStart(3, '0')}`;
@@ -894,6 +907,42 @@ export class TasksService {
     return this.transition(taskId, user, 'archive');
   }
 
+  async deleteTask(taskId: string, user: AuthUser) {
+    return this.ds.transaction('SERIALIZABLE', async (manager) => {
+      const task = await manager.getRepository(DecompositionTask).findOne({
+        where: { task_id: taskId, tenant_id: user.tenantId } as any,
+      });
+      if (!task) throw new NotFoundException(`任务 ${taskId} 不存在`);
+      if (task.created_by !== user.username && !hasFullAccess(user.roles)) {
+        throw new ForbiddenException('只有任务建立用户或管理员可以删除任务');
+      }
+      if (task.round_type === 'legacy') {
+        throw new ConflictException('历史归集任务不能删除');
+      }
+
+      const dependentTasks = await manager.getRepository(DecompositionTask).count({
+        where: { tenant_id: user.tenantId, baseline_task_id: taskId } as any,
+      });
+      if (dependentTasks > 0) {
+        throw new ConflictException('该任务已被其他任务用作基线，不能删除');
+      }
+      if (await this.hasTaskBusinessData(manager, taskId, user.tenantId)) {
+        throw new ConflictException('该任务已有分解、AI、改善或导出数据，不能删除；请归档以保留履历');
+      }
+
+      await this.audit(manager, user, taskId, 'task_delete', 'decomposition_task', taskId, {
+        task_no: task.task_no,
+        name: task.name,
+        status: task.status,
+        created_by: task.created_by,
+      }, null);
+      await manager.getRepository(TaskMember).delete({ task_id: taskId, tenant_id: user.tenantId } as any);
+      await manager.getRepository(TaskStation).delete({ task_id: taskId, tenant_id: user.tenantId } as any);
+      await manager.getRepository(DecompositionTask).delete({ task_id: taskId, tenant_id: user.tenantId } as any);
+      return { task_id: taskId, deleted: true };
+    });
+  }
+
   private async transition(taskId: string, user: AuthUser, operation: TaskLifecycleAction) {
     await this.ds.transaction(async (manager) => {
       const task = await this.assertTaskManager(taskId, user);
@@ -941,6 +990,22 @@ export class TasksService {
       manager.getRepository(Improvement).count({
         where: { tenant_id: tenantId, station_id: stationId, task_id: IsNull() } as any,
       }),
+    ]);
+    return counts.some((count) => count > 0);
+  }
+
+  private async hasTaskBusinessData(manager: EntityManager, taskId: string, tenantId: string) {
+    const where = { tenant_id: tenantId, task_id: taskId };
+    const counts = await Promise.all([
+      manager.getRepository(Element).count({ where: where as any }),
+      manager.getRepository(CycleObservation).count({ where: where as any }),
+      manager.getRepository(AiTask).count({ where: { tenant_id: tenantId, decomp_task_id: taskId } as any }),
+      manager.getRepository(AiSuggestionBatch).count({ where: where as any }),
+      manager.getRepository(AiWasteBatch).count({ where: where as any }),
+      manager.getRepository(AiWasteAnalysisSet).count({ where: where as any }),
+      manager.getRepository(ImprovementCase).count({ where: where as any }),
+      manager.getRepository(Improvement).count({ where: where as any }),
+      manager.getRepository(BatchExportRecord).count({ where: where as any }),
     ]);
     return counts.some((count) => count > 0);
   }

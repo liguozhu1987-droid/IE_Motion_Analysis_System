@@ -190,6 +190,23 @@ select {
   box-shadow: var(--sh-3);
 }
 .modal h3 { margin: 0 0 12px; font-size: 16px; font-weight: 600; }
+.vae-modal { width: min(680px, 100%); }
+.vae-modal > .muted { line-height: 1.55; }
+.vae-scope-head, .vae-modal-actions {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 12px 0;
+}
+.vae-scope-head > div { display: flex; gap: 6px; }
+.vae-station-list {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 4px 12px;
+  max-height: min(42vh, 360px); overflow: auto; padding: 8px;
+  border: 1px solid var(--line2); border-radius: var(--r-md);
+}
+.vae-station-list label { display: flex; align-items: flex-start; gap: 8px; padding: 6px; font-size: 13px; }
+.vae-station-list input { margin-top: 2px; }
+.vae-modal-actions { justify-content: flex-end; margin-bottom: 0; }
+@media (max-width: 520px) {
+  .vae-scope-head { align-items: flex-start; flex-direction: column; }
+}
 
 /* ---------------- 提示条 / 空态 ---------------- */
 .empty {

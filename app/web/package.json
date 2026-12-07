@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "test:perf": "node test-performance-budget.cjs",
     "test:desc-hints": "node test-desc-hints.cjs",
+    "test:workbench-reuse-order": "node test-workbench-reuse-order.cjs",
     "test:ms15": "node test/ms15.test.cjs",
     "test:ms16": "node test/ms16.test.cjs",
     "test:ai-segment-thresholds": "node test/ai-segment-thresholds.test.cjs",

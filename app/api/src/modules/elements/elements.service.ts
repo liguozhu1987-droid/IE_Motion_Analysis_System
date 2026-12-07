@@ -145,6 +145,11 @@ export class ElementsService {
         errors.push({ code: 'CYCLE', message: `循环序号 ${cycle.cycle_no} 必须是唯一正整数` });
       }
       numbers.add(cycle.cycle_no);
+      const goodQty = Number(cycle.good_qty ?? 1);
+      if (!Number.isInteger(goodQty) || goodQty < 0
+        || (cycle.include_in_stats && goodQty === 0)) {
+        errors.push({ code: 'CYCLE', message: `循环 ${cycle.cycle_no} 纳入统计时，合格件数必须是正整数；排除统计的循环可填写 0` });
+      }
       if (!Number.isInteger(cycle.start_ms) || cycle.start_ms < 0
         || !Number.isInteger(cycle.end_ms) || cycle.end_ms <= cycle.start_ms) {
         errors.push({ code: 'CYCLE', message: `循环 ${cycle.cycle_no} 的起止时间无效` });
@@ -216,6 +221,17 @@ export class ElementsService {
     if (metrics.sample_count === 0) {
       errors.push({ code: 'V3', message: '没有纳入统计的有效循环；请至少保留一个有效循环，异常/未完成循环可排除但不会计入 CT' });
       return { errors, warnings, metrics };
+    }
+    const representative = cycles
+      .filter((cycle) => cycle.status === 'normal'
+        && cycle.include_in_stats
+        && Number(cycle.good_qty ?? 1) > 0)
+      .sort((a, b) => Number(a.cycle_no) - Number(b.cycle_no)
+        || Number(a.start_ms) - Number(b.start_ms))[0];
+    if (!representative) {
+      errors.push({ code: 'CYCLE', message: '至少需要一个纳入统计、合格产量大于 0 的正常循环作为动作描述基准' });
+    } else if (!payload.elements.some((element) => element.cycle_id === representative.cycle_id)) {
+      errors.push({ code: 'CYCLE', message: `正常循环 ${representative.cycle_no} 没有动作要素，无法作为动作描述基准` });
     }
     const policy = this.samplePolicy();
     const required = requiredCycleSamples(metrics, policy);
@@ -426,6 +442,7 @@ export class ElementsService {
 
       const templateIdByCycle = new Map<string, string>();
       const templateElementIdByItem = new Map<ElementItemDto, string>();
+      const cycleActionKeyByItem = new Map<ElementItemDto, string>();
       if (payload.cycles?.length && scope.task_id) {
         for (const cycle of payload.cycles) {
           let templateId = cycle.cycle_template_id ?? null;
@@ -459,10 +476,13 @@ export class ElementsService {
             for (let step = 0; step < cycleElements.length; step += 1) {
               const element = cycleElements[step];
               const templateElementId = randomUUID();
+              const cycleActionKey = String(element.cycle_action_key ?? '').trim() || randomUUID();
               templateElementIdByItem.set(element, templateElementId);
+              cycleActionKeyByItem.set(element, cycleActionKey);
               await mgr.save(mgr.create(CycleTemplateElement, {
                 template_element_id: templateElementId,
                 cycle_template_id: templateId,
+                cycle_action_key: cycleActionKey,
                 step_no: step + 1,
                 offset_ms: Math.round(Number(element.start_ms) - Number(cycle.start_ms)),
                 dur_s: round2(Number(element.dur_s)),
@@ -486,6 +506,7 @@ export class ElementsService {
             station_id: stationId,
             bol_version: version,
             cycle_no: cycle.cycle_no,
+            good_qty: cycle.good_qty ?? 1,
             start_ms: Math.round(cycle.start_ms),
             end_ms: Math.round(cycle.end_ms),
             status: cycle.status,
@@ -528,6 +549,7 @@ export class ElementsService {
           std_time: computeStd(el.dur_s as number, rating, allowance),
           bol_version: version,
           cycle_id: el.cycle_id ?? null,
+          cycle_action_key: cycleActionKeyByItem.get(el) ?? el.cycle_action_key ?? null,
           template_element_id: templateElementIdByItem.get(el) ?? el.template_element_id ?? null,
         });
         await mgr.save(row);

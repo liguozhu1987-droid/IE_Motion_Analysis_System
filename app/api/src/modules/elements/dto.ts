@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { IsArray, IsBoolean, IsIn, IsNumber, IsOptional, IsString, MaxLength, ValidateNested } from 'class-validator';
+import { IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, MaxLength, Min, ValidateNested } from 'class-validator';
 
 /**
  * 要素提交 DTO。
@@ -22,12 +22,14 @@ export class ElementItemDto {
   /** 来源：manual（默认）/ ai_assisted（AI 切分接受）。逐条透传，统计采纳率 */
   @IsOptional() @IsString() source?: 'manual' | 'ai_assisted';
   @IsOptional() @IsString() @MaxLength(36) cycle_id?: string;
+  @IsOptional() @IsString() @MaxLength(36) cycle_action_key?: string;
   @IsOptional() @IsString() @MaxLength(36) template_element_id?: string;
 }
 
 export class CycleObservationDto {
   @IsString() @MaxLength(36) cycle_id!: string;
   @IsNumber() cycle_no!: number;
+  @IsOptional() @IsInt() @Min(0) good_qty?: number;
   @IsNumber() start_ms!: number;
   @IsNumber() end_ms!: number;
   @IsIn(['normal', 'abnormal', 'incomplete', 'variant']) status!: string;

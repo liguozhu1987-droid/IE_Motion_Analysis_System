@@ -500,7 +500,7 @@ export class ImprovementCasesService {
       bol_version: context.version,
     } as any);
     if (!row) {
-      throw new ConflictException('该建议引用的要素未能匹配当前版本，未创建改善闭环 Case');
+      throw new ConflictException('未能为该建议定位可用的改善闭环 Case；请刷新建议列表并检查任务归属及建议状态');
     }
     return {
       case_id: row.case_id,
@@ -533,7 +533,14 @@ export class ImprovementCasesService {
       }
       const ids: string[] = Array.isArray(r.element_ids) ? r.element_ids : [];
       const elements = ids.map((id) => byId.get(id)).filter(Boolean) as any[];
-      if (elements.length === 0) continue;
+      if (ids.length === 0 || elements.length !== ids.length) {
+        if (options.suggestionId) {
+          throw new ConflictException(
+            `该建议引用的要素不在当前任务选定的 v${version}/${source} 来源线中，未创建改善闭环 Case；请切换到来源任务或重新生成建议`,
+          );
+        }
+        continue;
+      }
       const involvedStd = round2(elements.reduce((acc, e) => acc + Number(e.std_time || 0), 0));
       const measure = options.measure ?? String(r.measure ?? '');
       const llmFive = isCompleteFiveW(r.five_w) ? { ...r.five_w, _draft: false } : null;

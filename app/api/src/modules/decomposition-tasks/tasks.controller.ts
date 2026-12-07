@@ -119,6 +119,12 @@ export class TasksController {
     return this.tasks.archive(id, user);
   }
 
+  @Delete(':id')
+  @RequirePermission('element:write')
+  async deleteTask(@Param('id') id: string, @CurrentUser() user: AuthUser) {
+    return this.tasks.deleteTask(id, user);
+  }
+
   @Delete(':id/stations/:stationId')
   @RequirePermission('element:write')
   async removeStation(@Param('id') id: string, @Param('stationId') stationId: string, @CurrentUser() user: AuthUser) {

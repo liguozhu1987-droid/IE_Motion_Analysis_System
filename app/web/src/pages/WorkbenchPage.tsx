@@ -5,9 +5,10 @@ import { uploadVideo } from '../video/chunkedUpload';
 import { useVideoEngine } from '../video/useVideoEngine';
 import { useAuth } from '../auth';
 import { HAND_LABEL, PX_PER_SEC, THERBLIG_GROUPS, TYPE_DEFAULTS, VA_CLASS_LABEL, stdTime, today } from '../constants';
-import { buildPreview, motionFormatHint, parseDescToFields, parseFormat, reachOptionsFor, useMotionStandard, type MotionEntry } from '../motionStandard';
+import { buildPreview, parseDescToFields, parseFormat, reachOptionsFor, useMotionStandard, type MotionEntry } from '../motionStandard';
 import { carryLevel, extractObject, isNewCycleBreak, objectFieldName } from '../actionCarryover';
 import { buildWorkbenchDraftCsv } from '../workbench-csv';
+import { orderStationReuse } from '../workbench-reuse-order';
 import TypeSelect from '../components/TypeSelect';
 import AutoBanner from '../components/AutoBanner';
 import AiCallBanner from '../components/AiCallBanner';
@@ -34,6 +35,7 @@ interface Draft {
    */
   source?: 'manual' | 'ai_assisted';
   cycle_id?: string;
+  cycle_action_key?: string;
   template_element_id?: string;
   /**
    * 评定来源（工时专家会审 P0-1：根治"全默认到底"的虚假精确 ST）。
@@ -56,6 +58,7 @@ interface Loaded {
 interface CycleDraft {
   cycle_id: string;
   cycle_no: number;
+  good_qty: number;
   start_ms: number;
   end_ms: number;
   status: 'normal' | 'abnormal' | 'incomplete' | 'variant';
@@ -145,19 +148,10 @@ function newCycleId(): string {
     ? crypto.randomUUID()
     : `cycle-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
-
-function descriptionSimilarity(left: string, right: string): number {
-  const normalize = (value: string) => value.toLocaleLowerCase().replace(/[\s，。；：、,.!?！？]/g, '');
-  const bigrams = (value: string) => {
-    const text = normalize(value);
-    if (text.length <= 1) return new Set(text ? [text] : []);
-    return new Set(Array.from({ length: text.length - 1 }, (_, index) => text.slice(index, index + 2)));
-  };
-  const a = bigrams(left); const b = bigrams(right);
-  if (a.size === 0 || b.size === 0) return 0;
-  let overlap = 0;
-  for (const token of a) if (b.has(token)) overlap += 1;
-  return (2 * overlap) / (a.size + b.size);
+function newCycleActionKey(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `action-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /**
@@ -375,6 +369,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [draft, setDraft] = useState<Draft[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
+  const [lastReusedCandidateId, setLastReusedCandidateId] = useState<string | null>(null);
+  useEffect(() => { setLastReusedCandidateId(null); }, [stationId, taskId]);
   const [error, setError] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
@@ -622,6 +618,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     const serverCycles: CycleDraft[] = (elementRes.cycles ?? []).map((cycle: CycleObservation) => ({
       cycle_id: cycle.cycle_id,
       cycle_no: cycle.cycle_no,
+      good_qty: Number(cycle.good_qty ?? 1),
       start_ms: cycle.start_ms,
       end_ms: cycle.end_ms,
       status: cycle.status,
@@ -655,6 +652,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       // v3.47：来源原样回灌——AI 要素保持 ai_assisted，避免回写时被后端兜底翻成 manual
       source: el.source,
       cycle_id: el.cycle_id ?? undefined,
+      cycle_action_key: el.cycle_action_key ?? undefined,
       template_element_id: el.template_element_id ?? undefined,
       // 库中已提交要素：入库值即显式评定值（工时专家会审 P0-1）
       rated: 'hand' as const,
@@ -674,7 +672,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       setDraft(merged);
       setCycles(local!.cycles);
       setCv(local!.cv);
-      setCycleObservations(local!.cycle_observations ?? serverCycles);
+      setCycleObservations((local!.cycle_observations ?? serverCycles)
+        .map((cycle) => ({ ...cycle, good_qty: Number(cycle.good_qty ?? 1) })));
       setSampleOverrideReason(local!.sample_override_reason ?? '');
       setMsg(`已恢复本地草稿（${new Date(local!.savedAt).toLocaleString()}，${local!.elements.length} 条）`
         + `${missingAi.length > 0 ? `；已保留服务端 ${missingAi.length} 条 AI 要素` : ''}——尚未提交到服务端的内容。`);
@@ -755,38 +754,42 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const selectedElement = draft.find((d) => d.key === selected) ?? null;
   const matchCandidates = useMemo(() => {
     if (!selectedElement) return [];
-    const candidates = [
-      ...draft
-        .filter((element) => element.key !== selectedElement.key && !!element.desc.trim())
-        .map((element) => ({
+    const cycleNoById = new Map(cycleObservations.map((cycle) => [cycle.cycle_id, cycle.cycle_no]));
+    const localCandidates = draft
+      .filter((element) => element.key !== selectedElement.key && !!element.desc.trim())
+      .map((element) => {
+        const cycleNo = element.cycle_id ? cycleNoById.get(element.cycle_id) ?? 0 : 0;
+        return {
           id: `draft:${element.key}`,
+          cycleNo,
+          sequence: element.seq,
           type: element.type,
           desc: element.desc,
           hand: element.hand,
           va_class: element.va_class,
+          cycle_action_key: element.cycle_action_key,
+          cycle_id: element.cycle_id,
           template_element_id: element.template_element_id,
-          source: '当前视频循环',
-        })),
-      ...cycleTemplates.flatMap((template) => template.elements.map((element) => ({
+          source: cycleNo ? `本工位循环 ${cycleNo} · #${element.seq}` : `本工位 · #${element.seq}`,
+        };
+      });
+    const templateCandidates = cycleTemplates
+      .filter((template) => template.same_station && template.station_id === stationId)
+      .flatMap((template) => template.elements.map((element) => ({
         id: `template:${element.template_element_id}`,
+        cycleNo: Number.MAX_SAFE_INTEGER,
+        sequence: element.step_no,
         type: element.type,
         desc: element.desc,
         hand: element.hand,
         va_class: element.va_class,
+        cycle_action_key: element.cycle_action_key,
+        cycle_id: undefined,
         template_element_id: element.template_element_id,
-        source: `${template.template_name} · ${template.same_station ? '本工位' : template.same_task ? '本任务' : '同产线'}`,
-      }))),
-    ];
-    return candidates
-      .map((candidate) => ({
-        ...candidate,
-        rank: descriptionSimilarity(selectedElement.desc, candidate.desc)
-          + (selectedElement.type === candidate.type ? 0.35 : 0)
-          + (selectedElement.hand === candidate.hand ? 0.1 : 0),
-      }))
-      .sort((a, b) => b.rank - a.rank)
-      .slice(0, 3);
-  }, [cycleTemplates, draft, selectedElement]);
+        source: `本工位模板「${template.template_name}」 · #${element.step_no}`,
+      })));
+    return orderStationReuse([...localCandidates, ...templateCandidates], lastReusedCandidateId);
+  }, [cycleObservations, cycleTemplates, draft, lastReusedCandidateId, selectedElement, stationId]);
 
   /**
    * v3.48 草稿脏检查（派生，零额外状态）：与已提交要素逐字段比对。
@@ -955,6 +958,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       {
         cycle_id: newCycleId(),
         cycle_no: previous.length + 1,
+        good_qty: 1,
         start_ms: startMs,
         end_ms: videoEndMs,
         status: 'normal',
@@ -1044,6 +1048,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       allowance: Number(element.allowance),
       rated: 'hand',
       cycle_id: cycleId,
+      cycle_action_key: element.cycle_action_key ?? undefined,
       template_element_id: element.template_element_id,
     }));
     const merged = reindexByStart([...draft.filter((element) => element.cycle_id !== cycleId), ...copied]);
@@ -1064,7 +1069,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       return;
     }
     if (existing.length && !window.confirm(`循环 ${target.cycle_no} 已有 ${existing.length} 条要素。确认用循环 ${source.cycle_no} 的结构替换？`)) return;
-    const copied = sourceElements.map((element, index) => ({
+    const sourceWithKeys = sourceElements.map((element) => ({
+      ...element,
+      cycle_action_key: element.cycle_action_key ?? newCycleActionKey(),
+    }));
+    const copied = sourceWithKeys.map((element, index) => ({
       ...element,
       key: `new-${Date.now()}-${index}`,
       seq: 0,
@@ -1075,7 +1084,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       setError(`循环 ${source.cycle_no} 的动作超出循环 ${target.cycle_no} 范围；请调整循环止点后重试，未覆盖现有内容。`);
       return;
     }
-    setDraft(reindexByStart([...draft.filter((element) => element.cycle_id !== targetCycleId), ...copied]));
+    setDraft(reindexByStart([
+      ...draft.filter((element) => element.cycle_id !== targetCycleId && element.cycle_id !== sourceCycleId),
+      ...sourceWithKeys,
+      ...copied,
+    ]));
     patchCycle(targetCycleId, { cycle_template_id: source.cycle_template_id });
     setSubmitted(false);
     setError(null);
@@ -1100,13 +1113,20 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   /** 本地即时指标（要素/CT/VA 结构/异常）：免去为看基础数据而跳转分析页 */
   const stats = useMemo(() => {
     let ct = 0; let va = 0; let rnva = 0; let nva = 0; let outliers = 0;
-    const included = new Set(cycleObservations
-      .filter((cycle) => cycle.include_in_stats)
+    const includedCycles = cycleObservations
+      .filter((cycle) => cycle.include_in_stats && cycle.good_qty > 0);
+    const included = new Set(includedCycles
       .map((cycle) => cycle.cycle_id));
-    const divisor = included.size || 1;
+    const divisor = includedCycles.reduce((sum, cycle) => sum + cycle.good_qty, 0) || 1;
+    const representativeCycleId = [...includedCycles]
+      .sort((a, b) => a.cycle_no - b.cycle_no)
+      .find((cycle) => cycle.status === 'normal')?.cycle_id;
     for (const d of draft) {
       if (cycleObservations.length && (!d.cycle_id || !included.has(d.cycle_id))) continue;
-      if (d.outlier_flag === 1) { outliers += 1; continue; }
+      if (d.outlier_flag === 1) {
+        if (!cycleObservations.length || d.cycle_id === representativeCycleId) outliers += 1;
+        continue;
+      }
       const st = stdTime(d.dur_s, d.rating, d.allowance) / (cycleObservations.length ? divisor : 1);
       ct += st;
       if (d.va_class === 'VA') va += st;
@@ -1121,20 +1141,25 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   }, [cycleObservations, draft]);
 
   const localCycleMetrics = useMemo<CycleMetrics | null>(() => {
-    const included = cycleObservations.filter((cycle) => cycle.include_in_stats);
+    const included = cycleObservations.filter((cycle) => cycle.include_in_stats && cycle.good_qty > 0);
     if (included.length === 0) return null;
-    const observed = included.map((cycle) => (cycle.end_ms - cycle.start_ms) / 1000);
-    const mean = observed.reduce((sum, value) => sum + value, 0) / observed.length;
-    const variance = observed.length > 1
-      ? observed.reduce((sum, value) => sum + ((value - mean) ** 2), 0) / (observed.length - 1)
+    const batchTimes = included.map((cycle) => (cycle.end_ms - cycle.start_ms) / 1000);
+    const unitTimes = included.map((cycle, index) => batchTimes[index] / cycle.good_qty);
+    const totalGoodQty = included.reduce((sum, cycle) => sum + cycle.good_qty, 0);
+    const observedMean = batchTimes.reduce((sum, value) => sum + value, 0) / totalGoodQty;
+    const unitMean = unitTimes.reduce((sum, value) => sum + value, 0) / unitTimes.length;
+    const variance = unitTimes.length > 1
+      ? unitTimes.reduce((sum, value) => sum + ((value - unitMean) ** 2), 0) / (unitTimes.length - 1)
       : null;
     const stdev = variance === null ? null : Math.sqrt(variance);
     return {
       sample_count: included.length,
-      observed_ct_average: Math.round(mean * 100) / 100,
+      total_good_qty: totalGoodQty,
+      average_batch_ct: Math.round((batchTimes.reduce((sum, value) => sum + value, 0) / included.length) * 100) / 100,
+      observed_ct_average: Math.round(observedMean * 100) / 100,
       standard_ct_average: stats.ct,
       sample_stdev: stdev === null ? null : Math.round(stdev * 100) / 100,
-      cv: stdev === null || mean === 0 ? null : stdev / mean,
+      cv: stdev === null || unitMean === 0 ? null : stdev / unitMean,
     };
   }, [cycleObservations, stats.ct]);
 
@@ -1679,6 +1704,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       rating: 1,
       allowance: 0.15,
       cycle_id: cycleForRange(startMs, durS)?.cycle_id,
+      cycle_action_key: newCycleActionKey(),
       // 新建要素未评定：界面显"未评定"，督促提交前集中评定（会审 P0-1）
       rated: undefined,
     };
@@ -2111,6 +2137,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
            其余一律 'manual'。不传会被 elements.service 兜底成 manual，造成 AI 成果静默降级。 */
         source: d.source === 'ai_assisted' ? ('ai_assisted' as const) : ('manual' as const),
         cycle_id: d.cycle_id,
+        cycle_action_key: d.cycle_action_key,
         template_element_id: d.template_element_id,
       };
     });
@@ -2122,6 +2149,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       cycles: cycleObservations.map((cycle) => ({
         cycle_id: cycle.cycle_id,
         cycle_no: cycle.cycle_no,
+        good_qty: cycle.good_qty,
         start_ms: Math.round(cycle.start_ms),
         end_ms: Math.round(cycle.end_ms),
         status: cycle.status,
@@ -2146,8 +2174,6 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         version: loaded?.station.version,
         elements: draft,
         cycles: cycleObservations,
-        templates: cycleTemplates,
-        sampleOverrideReason,
         standardTime: (element) => stdTime(element.dur_s, element.rating, element.allowance),
       });
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
@@ -2480,37 +2506,25 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     } catch { /* 隐私模式下静默跳过 */ }
   }, [loaded]);
 
-  /* 描述联想：公司标准骨架（运行时规则发布版）+ 同线历史真实短语；真实短语优先，标准骨架补足冷启动 */
-  const [descHints, setDescHints] = useState<string[]>([]);
-  useEffect(() => {
-    if (!loaded) return;
-    let alive = true;
-    (async () => {
-      try {
-        const la = await api.lineAnalysis(loaded.station.line_id, taskId);
-        const sibIds = la.rows.filter((r) => r.element_count > 0).slice(0, 5).map((r) => r.station_id);
-        const lists = await Promise.all(sibIds.map((id) => api.elements(id, undefined, taskId)));
-        const set = new Set<string>();
-        for (const l of lists) {
-          for (const el of (l as any).elements ?? []) {
-            const d = String(el.desc ?? '').replace(/\[VA[^\]]*\]/g, '').trim();
-            if (d && d.length <= 50) set.add(d);
-          }
-        }
-        for (const d of draft) if (d.desc) set.add(d.desc);
-        if (alive) setDescHints([...set].slice(0, 200));
-      } catch { /* 联想是增强不是依赖，静默失败 */ }
-    })();
-    return () => { alive = false; };
-  }, [loaded?.station.station_id, taskId]);
-  const allDescHints = useMemo(() => {
-    const set = new Set(descHints);
-    for (const entry of motionStd.entries) {
-      const hint = motionFormatHint(entry);
-      if (hint) set.add(hint);
+  const descHints = useMemo(() => {
+    const cycleNoById = new Map(cycleObservations.map((cycle) => [cycle.cycle_id, cycle.cycle_no]));
+    const cycleNoOf = (element: Draft) => element.cycle_id ? cycleNoById.get(element.cycle_id) ?? 0 : 0;
+    const ordered = [...draft].sort((a, b) =>
+      cycleNoOf(a) - cycleNoOf(b) || a.seq - b.seq || a.start_ms - b.start_ms);
+    const descriptions = new Set<string>();
+    for (const element of ordered) {
+      const description = String(element.desc ?? '').replace(/\[VA[^\]]*\]/g, '').trim();
+      if (description && description.length <= 50) descriptions.add(description);
     }
-    return [...set].slice(0, 200);
-  }, [descHints, motionStd]);
+    for (const template of cycleTemplates) {
+      if (!template.same_station || template.station_id !== stationId) continue;
+      for (const element of template.elements) {
+        const description = String(element.desc ?? '').replace(/\[VA[^\]]*\]/g, '').trim();
+        if (description && description.length <= 50) descriptions.add(description);
+      }
+    }
+    return [...descriptions];
+  }, [cycleObservations, cycleTemplates, draft, stationId]);
 
   /* 复用弹窗打开时，拉同线工位清单（含要素数）作为来源选项 */
   useEffect(() => {
@@ -3057,7 +3071,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               </div>
               {matchCandidates.length > 0 && (
                 <div className="wb-sec">
-                  <div className="wb-sec-t">相似动素描述候选 · 需确认后复用</div>
+                  <div className="wb-sec-t">本工位全部要素 · 按循环和编号排列；复用后从下一项开始</div>
                   {matchCandidates.map((candidate) => (
                     <div className="row" key={candidate.id} style={{ justifyContent: 'space-between', marginTop: 6 }}>
                       <span className="muted" style={{ fontSize: 12 }}>
@@ -3066,15 +3080,21 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                       <button
                         type="button"
                         className="btn sm ghost"
-                        onClick={() => update(selectedElement.key, {
-                          type: candidate.type,
-                          desc: candidate.desc,
-                          hand: candidate.hand as Draft['hand'],
-                          va_class: candidate.va_class,
-                          template_element_id: candidate.template_element_id,
-                        })}
+                        onClick={() => {
+                          update(selectedElement.key, {
+                            type: candidate.type,
+                            desc: candidate.desc,
+                            hand: candidate.hand as Draft['hand'],
+                            va_class: candidate.va_class,
+                            cycle_action_key: candidate.cycle_id === selectedElement.cycle_id
+                              ? selectedElement.cycle_action_key
+                              : candidate.cycle_action_key ?? selectedElement.cycle_action_key,
+                            template_element_id: candidate.template_element_id,
+                          });
+                          setLastReusedCandidateId(candidate.id);
+                        }}
                       >
-                        复用描述
+                        复用此项
                       </button>
                     </div>
                   ))}
@@ -3619,6 +3639,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
             <div className="row" style={{ flexWrap: 'wrap', marginTop: 12 }}>
               <span className="tag t-blue">已标记 {cycleObservations.length} 个观察循环</span>
               <span className="tag t-teal">有效样本 {localCycleMetrics?.sample_count ?? 0}</span>
+              <span className="tag t-gray">合格产量 {localCycleMetrics?.total_good_qty ?? 0} 件</span>
               <span className="tag t-gray">实测CT均值 {localCycleMetrics?.observed_ct_average ?? '—'}s</span>
               <span className="tag t-gray">标准CT均值 {localCycleMetrics?.standard_ct_average ?? '—'}s</span>
               <span className="tag t-gray">CV {localCycleMetrics?.cv == null ? '—' : (localCycleMetrics.cv * 100).toFixed(1) + '%'}</span>
@@ -3637,6 +3658,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                     <input type="number" min={0} step={10} value={cycle.end_ms}
                       disabled={!canWrite}
                       onChange={(event) => patchCycle(cycle.cycle_id, { end_ms: Number(event.target.value) })} />
+                  </label>
+                  <label>合格件数
+                    <input type="number" min={0} step={1} value={cycle.good_qty}
+                      disabled={!canWrite}
+                      onChange={(event) => patchCycle(cycle.cycle_id, { good_qty: Number(event.target.value) })} />
                   </label>
                   <label>状态
                     <select value={cycle.status} disabled={!canWrite}
@@ -3900,9 +3926,9 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         );
       })()}
 
-      {/* 描述联想：同线历史短语 + 公司标准骨架（DB 发布版即时生效；仅提示，不代填真实现场值） */}
+      {/* 描述联想只取本工位当前工作稿中的要素，避免跨工位历史干扰。 */}
       <datalist id="wb-desc-hints">
-        {allDescHints.map((h) => <option key={h} value={h} />)}
+        {descHints.map((h) => <option key={h} value={h} />)}
       </datalist>
 
       {/* 快捷键帮助：界面唯一展示快捷键的位置 */}

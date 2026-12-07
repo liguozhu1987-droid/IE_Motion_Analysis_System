@@ -290,9 +290,31 @@ async function main() {
     const all = [];
     ws.eachRow((row) => row.eachCell((c) => all.push(String(c.value ?? ''))));
     const text = all.join('\n');
-    for (const kw of ['不是 REFA', '不得冒充 MTM-1', '不可回导', 'Walk time 会高估', '单循环要素分解汇总表']) {
+    for (const kw of ['不是 REFA', '不得冒充 MTM-1', '不可回导', 'Walk time 会高估', '单循环动作描述与单件工时汇总']) {
       assert.ok(text.includes(kw), `缺少口径声明: ${kw}`);
     }
+  });
+
+  const cycleModel = makeModel(false);
+  cycleModel.stations[0].cycleMetrics = {
+    sample_count: 2, total_good_qty: 3, average_batch_ct: 15,
+    observed_ct_average: 10, standard_ct_average: 4.8, sample_stdev: 0, cv: 0,
+  };
+  cycleModel.stations[0].cycleActionVariations = [{
+    cycle_id: 'cycle-2', cycle_no: 2, kind: 'changed', representative_seq: 1,
+    sample_seq: 8, representative_desc: '装配外壳于工装', sample_desc: '装配变化描述',
+  }];
+  const cycleBuffer = await buildWorkbook(cycleModel);
+  const cycleWb = new ExcelJS.Workbook();
+  await cycleWb.xlsx.load(cycleBuffer);
+  ok('循环导出：动作变化标记并在说明页保留单件/批次口径', () => {
+    assert.match(String(cycleWb.getWorksheet('02_动作分解').getCell('K5').value), /循环2变化/);
+    const notes = [];
+    cycleWb.getWorksheet('99_说明').eachRow((row) => row.eachCell((cell) => notes.push(String(cell.value ?? ''))));
+    const text = notes.join('\n');
+    assert.ok(text.includes('3 件合格产量'));
+    assert.ok(text.includes('单件实测CT 10s'));
+    assert.ok(text.includes('装配变化描述'));
   });
 
   const bufNoFocus = await buildWorkbook(makeModel(false));

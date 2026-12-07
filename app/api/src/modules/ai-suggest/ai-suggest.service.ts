@@ -1140,6 +1140,29 @@ export class AiSuggestService {
     const station = await this.stationRepo.findOne({ station_id: stationId });
     if (!station) throw new NotFoundException(`工位 ${stationId} 不存在`);
     const scope = await this.taskScope.resolveCurrent(stationId, explicitTaskId);
+    if (suggestionId) {
+      const suggestion = await this.suggRepo.findOne({
+        suggestion_id: suggestionId, station_id: stationId, status: '待审',
+      } as any);
+      if (!suggestion) return [];
+      const batch = await this.batchRepo.findOne({
+        batch_id: suggestion.batch_id,
+        station_id: stationId,
+        element_source: source,
+      } as any);
+      if (!batch) return [];
+      if (batch.task_id && String(batch.task_id) !== String(scope.task_id)) {
+        throw new ConflictException('AI 建议来源任务与当前任务不一致；请切换到来源任务后重试');
+      }
+      return [{
+        ...this.suggestionVo(suggestion),
+        element_source: source,
+        task_id: scope.task_id,
+        prompt_version: batch.prompt_version ?? null,
+        model: batch.model ?? null,
+      }];
+    }
+
     const batches = await this.batchRepo.find({
       station_id: stationId, task_id: scope.task_id, element_source: source,
     } as any, { order: { created_at: 'DESC' } });

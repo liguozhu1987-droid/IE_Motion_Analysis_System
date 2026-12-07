@@ -341,6 +341,6 @@ export class AiWasteIssueController {
     const itemTaskId = await this.svc.taskIdOfIssue(id);
     if (taskId && String(taskId) !== String(itemTaskId)) throw new ForbiddenException('该问题条目不属于指定任务');
     await this.stations.assertWritableInTask(stationId, user, itemTaskId);
-    return this.svc.review(id, body.verdict, body.note, user.username, itemTaskId);
+    return this.svc.review(id, body.verdict, body, user.username, itemTaskId);
   }
 }

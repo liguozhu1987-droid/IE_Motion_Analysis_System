@@ -46,7 +46,12 @@ async function login(username) {
   return call('POST', '/auth/login', { body: { username, password: PASS_PWD } });
 }
 
-function insertAiSuggestion(taskId, { riskFlags = null, measure = '治具夹持替代人工持续扶住壳体' } = {}) {
+function insertAiSuggestion(taskId, {
+  riskFlags = null,
+  measure = '治具夹持替代人工持续扶住壳体',
+  batchTaskId = taskId,
+  elementId = null,
+} = {}) {
   if (process.env.ISOLATED_HARNESS !== '1' || process.env.DB_TYPE !== 'sqlite' || !process.env.DB_PATH) {
     throw new Error('AI 建议 Case 契约夹具只允许在隔离 SQLite 环境中写入');
   }
@@ -72,7 +77,7 @@ function insertAiSuggestion(taskId, { riskFlags = null, measure = '治具夹持�
         model, prompt_version, created_at, completed_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, 'manual', 0, 'done', ?, 1, 1, 0, 'contract-test', 'WV-TEST', ?, ?, ?)
     `).run(
-      batchId, taskId, station.tenant_id, 'L01-ST01', taskStation.bol_version,
+      batchId, batchTaskId, station.tenant_id, 'L01-ST01', taskStation.bol_version,
       'u_admin', `case-adoption-${batchId}`, now, now, now,
     );
     db.prepare(`
@@ -84,7 +89,7 @@ function insertAiSuggestion(taskId, { riskFlags = null, measure = '治具夹持�
         2.5, 50, 'P2', 1, 2, ?, '待审', '[]', ?)
     `).run(
       suggestionId, batchId, station.tenant_id, 'L01-ST01', taskStation.bol_version,
-      element.element_id, measure, riskFlags, now,
+      elementId ?? element.element_id, measure, riskFlags, now,
     );
     return suggestionId;
   } finally {
@@ -146,6 +151,25 @@ async function main() {
   ok('重复送入闭环幂等返回同一 Case',
     adoptedAgain.status === 200 && adoptedAgain.data?.case_id === adopted.data?.case_id
       && adoptedAgain.data?.idempotent === true, adoptedAgain);
+
+  const unscopedSuggestionId = insertAiSuggestion(taskId, { batchTaskId: null });
+  const unscopedAdopted = await call(
+    'POST', `/ai-suggestions/${unscopedSuggestionId}/adopt?${taskQuery}`, { token, body: {} },
+  );
+  ok('无任务归属的历史建议可在显式任务中按原要素引用采纳',
+    unscopedAdopted.status === 200 && !!unscopedAdopted.data?.case_id, unscopedAdopted);
+
+  const staleSuggestionId = insertAiSuggestion(taskId, { elementId: 'stale-element-id' });
+  const staleAdopted = await call(
+    'POST', `/ai-suggestions/${staleSuggestionId}/adopt?${taskQuery}`, { token, body: {} },
+  );
+  const staleCases = await dbQuery(
+    `SELECT case_id FROM t_improvement_case WHERE source_ref = '${staleSuggestionId}' AND producer = 'ai_suggest'`,
+  );
+  ok('当前版本不含引用要素时给出明确冲突且不创建 Case',
+    staleAdopted.status === 409
+      && String(staleAdopted.data?.message ?? '').includes('不在当前任务选定的')
+      && staleCases.length === 0, staleAdopted);
 
   const redlineSuggestionId = insertAiSuggestion(taskId, {
     riskFlags: 'needs_quality_redline',

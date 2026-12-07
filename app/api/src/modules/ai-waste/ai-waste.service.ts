@@ -45,6 +45,9 @@ import { buildWasteCalibrationSummary, deriveWasteConfidence } from './confidenc
 import {
   FAIL_CLOSED_WASTE_VALIDATION_POLICY, type AiWasteValidationPolicy,
 } from '../../core/rules/ai-waste-validation-policy';
+import {
+  AI_WASTE_REVIEW_REASON_LABELS, type AiWasteReviewReasonCode,
+} from './dto';
 
 const MAX_WASTE_OUTPUT_TOKENS = 16_000;
 
@@ -314,38 +317,27 @@ export class AiWasteService {
     let selectedOutliers = all.filter((el: any) => Number(el.outlier_flag) === 1);
     let cycleSelection: { cycle_no: number; available_cycles: number } | null = null;
     if (cycleRows.length > 0) {
+      const sourceElements = await this.ds.getRepository(Element).find({
+        where: {
+          tenant_id: station.tenant_id,
+          task_id: explicitTaskId,
+          station_id: station.station_id,
+          bol_version: analysisVersion,
+          source,
+        } as any,
+        order: { seq: 'ASC' },
+      });
       const selected = selectWasteAnalysisCycle(
         cycleRows,
-        elements,
+        sourceElements,
       );
       if (!selected) {
         throw new BadRequestException(
         '当前版本存在循环记录，但没有完整有效循环关联到当前来源的正常要素；请检查循环分段与要素关联后重试',
         );
       }
-      const selectedIds = selected.elements.map((element: any) => element.element_id);
-      const rawCycleElements = selectedIds.length > 0
-        ? await this.ds.getRepository(Element).find({
-          where: {
-            tenant_id: station.tenant_id,
-            task_id: explicitTaskId,
-            station_id: station.station_id,
-            bol_version: analysisVersion,
-            cycle_id: selected.cycle.cycle_id,
-            element_id: In(selectedIds),
-          } as any,
-        })
-        : [];
-      const rawStdTimeById = new Map(rawCycleElements.map((element) =>
-        [element.element_id, Number(element.std_time)]));
-      elements = selected.elements.map((element: any) => {
-        const stdTime = rawStdTimeById.get(element.element_id);
-        if (stdTime === undefined) {
-          throw new BadRequestException(`循环 ${selected.cycle.cycle_no} 的要素 ${element.seq} 缺少原始标准时间，无法安全计算浪费`);
-        }
-        return { ...element, std_time: stdTime };
-      });
-      selectedOutliers = selectedOutliers.filter((element: any) => element.cycle_id === selected.cycle.cycle_id);
+      selectedOutliers = sourceElements.filter((element) =>
+        element.cycle_id === selected.cycle.cycle_id && Number(element.outlier_flag) === 1);
       cycleSelection = {
         cycle_no: Number(selected.cycle.cycle_no),
         available_cycles: selected.availableCycles,
@@ -356,7 +348,8 @@ export class AiWasteService {
       desc: String(el.desc ?? '').slice(0, 60), reason: String(el.outlier_reason ?? ''),
     }));
     // CT 口径：多循环时只按所选循环还原并求和，避免把循环平均值误当作单循环动作时长。
-    const ct = round2(elements.reduce((acc: number, el: any) => acc + Number(el.std_time), 0));
+    const ct = round2(cycleMetrics?.standard_ct_average
+      ?? elements.reduce((acc: number, el: any) => acc + Number(el.std_time), 0));
     return { elements, outliers, ct, cycleMetrics, requiredCycleCount, cycleSelection };
   }
 
@@ -2158,7 +2151,7 @@ export class AiWasteService {
   async review(
     issueId: string,
     verdict: 'confirmed' | 'rejected',
-    note: string,
+    input: { note?: string; reason_code?: AiWasteReviewReasonCode },
     operator: string,
     explicitTaskId?: string | null,
   ) {
@@ -2166,8 +2159,14 @@ export class AiWasteService {
     if (!issue) throw new NotFoundException(`问题条目 ${issueId} 不存在`);
     if (issue.status !== '待处理') throw new ConflictException(`问题条目状态为「${issue.status}」，只有待处理条目可复核`);
     if (!this.issueRequiresManualReview(issue)) throw new ConflictException('该问题没有待人工复核的校验标记');
-    if (note.trim().length < 8 || note.trim().length > 256) {
-      throw new BadRequestException('复核依据长度必须为 8–256 个字');
+    const note = input.note?.trim() ?? '';
+    if (note.length > 256) {
+      throw new BadRequestException('复核说明不能超过 256 个字');
+    }
+    const reasonCode = verdict === 'rejected' ? input.reason_code : undefined;
+    if (verdict === 'rejected'
+      && (!reasonCode || !Object.prototype.hasOwnProperty.call(AI_WASTE_REVIEW_REASON_LABELS, reasonCode))) {
+      throw new BadRequestException('判定问题不成立时必须选择原因');
     }
 
     let trace: any;
@@ -2184,7 +2183,10 @@ export class AiWasteService {
       rule: 'H1',
       hit: false,
       verdict,
-      reason: `${verdict === 'confirmed' ? '人工复核：问题成立' : '人工复核：问题不成立'}；依据：${note.trim().slice(0, 256)}`,
+      ...(reasonCode ? { reason_code: reasonCode } : {}),
+      reason: verdict === 'confirmed'
+        ? `人工复核：问题成立${note ? `；现场依据：${note}` : ''}`
+        : `人工复核：问题不成立；原因：${AI_WASTE_REVIEW_REASON_LABELS[reasonCode!]}${note ? `；补充说明：${note}` : ''}`,
       operator,
       reviewed_at: reviewedAt.toISOString(),
     });

@@ -232,6 +232,7 @@ const DDL: string[] = [
     allowance DECIMAL(4,2) NOT NULL DEFAULT 0.15,
     std_time DECIMAL(10,2) NOT NULL,
     bol_version INT NOT NULL,
+    cycle_action_key NVARCHAR(36) NULL,
     created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     -- Phase 2：唯一键加 task_id —— 同一物理工位可归多个任务，各任务内 (station,version,seq) 不撞号
     CONSTRAINT UQ_element_task_ver_seq UNIQUE (tenant_id, task_id, station_id, bol_version, seq),
@@ -557,6 +558,7 @@ const DDL: string[] = [
   `IF OBJECT_ID('t_cycle_template_element','U') IS NULL CREATE TABLE t_cycle_template_element (
     template_element_id NVARCHAR(36) NOT NULL PRIMARY KEY,
     cycle_template_id NVARCHAR(36) NOT NULL,
+    cycle_action_key NVARCHAR(36) NULL,
     step_no INT NOT NULL,
     offset_ms INT NOT NULL,
     dur_s DECIMAL(10,2) NOT NULL,
@@ -575,6 +577,7 @@ const DDL: string[] = [
     station_id NVARCHAR(32) NOT NULL,
     bol_version INT NOT NULL,
     cycle_no INT NOT NULL,
+    good_qty INT NOT NULL DEFAULT 1,
     start_ms INT NOT NULL,
     end_ms INT NOT NULL,
     status NVARCHAR(16) NOT NULL DEFAULT 'normal',
@@ -718,7 +721,10 @@ const MIGRATIONS: string[] = [
   // v3.33：t_element 来源溯源（source='manual'|'ai_assisted'，供 AI 采纳率统计；候选不入库，接受后落此列）
   `IF COL_LENGTH('t_element','source') IS NULL ALTER TABLE t_element ADD source NVARCHAR(16) NOT NULL DEFAULT 'manual'`,
   `IF COL_LENGTH('t_element','cycle_id') IS NULL ALTER TABLE t_element ADD cycle_id NVARCHAR(36) NULL`,
+  `IF COL_LENGTH('t_element','cycle_action_key') IS NULL ALTER TABLE t_element ADD cycle_action_key NVARCHAR(36) NULL`,
   `IF COL_LENGTH('t_element','template_element_id') IS NULL ALTER TABLE t_element ADD template_element_id NVARCHAR(36) NULL`,
+  `IF COL_LENGTH('t_cycle_template_element','cycle_action_key') IS NULL ALTER TABLE t_cycle_template_element ADD cycle_action_key NVARCHAR(36) NULL`,
+  `IF COL_LENGTH('t_cycle_observation','good_qty') IS NULL ALTER TABLE t_cycle_observation ADD good_qty INT NOT NULL CONSTRAINT DF_t_cycle_observation_good_qty DEFAULT 1 WITH VALUES`,
   `IF COL_LENGTH('t_cycle_template_element','offset_ms') IS NULL ALTER TABLE t_cycle_template_element ADD offset_ms INT NOT NULL CONSTRAINT DF_cycle_template_element_offset DEFAULT 0`,
   `IF COL_LENGTH('t_cycle_template_element','dur_s') IS NULL ALTER TABLE t_cycle_template_element ADD dur_s DECIMAL(10,2) NOT NULL CONSTRAINT DF_cycle_template_element_dur DEFAULT 1`,
   `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_t_element_cycle') ALTER TABLE t_element ADD CONSTRAINT FK_t_element_cycle FOREIGN KEY (cycle_id) REFERENCES t_cycle_observation(cycle_id)`,

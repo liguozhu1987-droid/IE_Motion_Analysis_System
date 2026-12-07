@@ -4,6 +4,7 @@ import { Column, Entity, PrimaryColumn } from 'typeorm';
 export class CycleTemplateElement {
   @PrimaryColumn({ length: 36 }) template_element_id: string;
   @Column({ length: 36 }) cycle_template_id: string;
+  @Column({ length: 36, nullable: true }) cycle_action_key: string | null;
   @Column({ type: 'int' }) step_no: number;
   @Column({ type: 'int', default: 0 }) offset_ms: number;
   @Column({ type: 'decimal', precision: 10, scale: 2 }) dur_s: number;

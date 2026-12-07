@@ -1,4 +1,5 @@
 import type { BucketResolver, TimeBucket } from './time-buckets';
+import type { CycleMetrics, CycleActionVariation } from '../elements/cycle-metrics';
 
 /** 单个工位在导出中的全部派生数据（事实层 + 分类层，不落库） */
 export interface StationExportRow {
@@ -17,6 +18,8 @@ export interface StationExportRow {
     va_pct: number; nva_pct: number;
     outlier_count: number; outlier_s: number;
   };
+  cycleMetrics?: CycleMetrics | null;
+  cycleActionVariations?: CycleActionVariation[];
   wastes: any[];
   /** 本工位四类时间合计（仅有效要素） */
   buckets: Record<TimeBucket, number>;

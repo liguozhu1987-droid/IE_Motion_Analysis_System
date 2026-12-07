@@ -1,5 +1,6 @@
 import {
   ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, MinLength,
+  ValidateIf,
 } from 'class-validator';
 
 /**
@@ -18,10 +19,21 @@ export class UpdateWasteIssueDto {
   @IsIn(['已确认', '已忽略']) status!: '已确认' | '已忽略';
 }
 
+export const AI_WASTE_REVIEW_REASON_LABELS = {
+  not_observed: '现场未发现该现象',
+  necessary_operation: '属于正常或必要作业',
+  evidence_mismatch: '关联要素或证据不匹配',
+  other: '其他',
+} as const;
+export type AiWasteReviewReasonCode = keyof typeof AI_WASTE_REVIEW_REASON_LABELS;
+
 /** 人工复核待确认问题：confirmed=问题成立但不创建改善项，rejected=问题不成立并忽略。 */
 export class ReviewWasteIssueDto {
   @IsIn(['confirmed', 'rejected']) verdict!: 'confirmed' | 'rejected';
-  @IsString() @MinLength(8) @MaxLength(256) note!: string;
+  @ValidateIf((review: ReviewWasteIssueDto) => review.verdict === 'rejected')
+  @IsIn(Object.keys(AI_WASTE_REVIEW_REASON_LABELS))
+  reason_code?: AiWasteReviewReasonCode;
+  @IsOptional() @IsString() @MaxLength(256) note?: string;
 }
 
 /**

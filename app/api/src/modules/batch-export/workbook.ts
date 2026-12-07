@@ -152,7 +152,7 @@ function buildCover(wb: ExcelJS.Workbook, model: ExportModel) {
   put(ws, 15, 4, '关键结论只给 5 个数；其余指标见 01 / 03 合计区与 99_说明', { color: C.muted, size: 9 });
 
   line(21, '规则版本', `va_rules ${m.ruleVersions.va_rules} · waste_triggers ${m.ruleVersions.waste_triggers} · ecrsa_map ${m.ruleVersions.ecrsa_map} · motion_standard ${m.ruleVersions.motion_standard}`);
-  line(22, '数据口径', '仅当前生效版本；Σ四桶 = ΣST = CT；ST = 观测 × 评比 × (1 + 宽放)；异常要素不计入任何合计');
+  line(22, '数据口径', '多循环采用首个正常完整循环的动作描述；动作工时按合格产量归一。Σ四桶 = ΣST = CT；异常要素不计入合计');
   line(23, '图例', '增值(VA) / 必要非增值(RNVA) / 非增值(NVA) / ★焦点 / 异常（颜色 + 文字标签并存，黑白打印可辨）');
   line(24, '生成信息', `${displayStamp(m.exportedAt)}（服务器本地时间）　·　${m.exporter}`);
 
@@ -200,6 +200,7 @@ function buildSummary(wb: ExcelJS.Workbook, model: ExportModel) {
       focusN > 0 ? `焦点 ${focusN}` : '',
       s.elements.length === 0 ? '未分解' : '',
       Number(m.outlier_count) > 0 ? `含异常 ${m.outlier_count}` : '',
+      (s.cycleActionVariations?.length ?? 0) > 0 ? `循环变体 ${s.cycleActionVariations?.length}` : '',
     ].filter(Boolean).join(' · ');
     const base = { bg: s.isBottleneck ? C.redBg : undefined };
     put(ws, r, 1, s.stationId, { ...base, bold: true });
@@ -243,8 +244,8 @@ function buildElements(wb: ExcelJS.Workbook, model: ExportModel) {
   const ws = wb.addWorksheet(SHEETS[2]);
   const headers = ['工位编码', '序号', '起点(s)', '观测(s)', '手别', '动作类型', '作业内容', '评比', '宽放(%)', '标准工时(s)', '异常'];
   setupSheet(ws, `02_动作分解　·　全要素事实层`, headers,
-    [14, 7, 10, 10, 8, 12, 38, 8, 10, 13, 16], model,
-    infoLines(model, '终点 = 起点 + 观测；异常要素标灰且不计入合计'));
+    [14, 7, 10, 10, 8, 12, 38, 8, 10, 13, 32], model,
+    infoLines(model, '多循环时描述取基准循环；工时按合格产量归一，变体行单独标记'));
   let r = 5;
   for (const s of model.stations) {
     const list = model.options.includeOutliers ? s.elements : s.elements.filter((e) => Number(e.outlier_flag) === 0);
@@ -263,7 +264,23 @@ function buildElements(wb: ExcelJS.Workbook, model: ExportModel) {
       // allowance 落库为小数（0.15）；用 Excel 百分比格式显示 15.0%，保持单元格为可计算数值
       put(ws, r, 9, Number(el.allowance), { numFmt: '0.0%', align: 'right', bg, color });
       put(ws, r, 10, Number(el.std_time), { numFmt: '0.00', align: 'right', bold: !outlier, bg, color });
-      put(ws, r, 11, outlier ? `异常·${shortDesc(el.outlier_reason ?? '', 12)}` : null, { size: 9, bg, color });
+      const variationNotes = (s.cycleActionVariations ?? [])
+        .filter((variation) => (variation.analysis_seq ?? variation.representative_seq) === Number(el.seq))
+        .map((variation) => {
+          const label = variation.kind === 'missing' ? '缺失' : variation.kind === 'additional' ? '新增' : '变化';
+          return `循环${variation.cycle_no}${label}${variation.sample_desc ? `:${shortDesc(variation.sample_desc, 18)}` : ''}`;
+        });
+      const notes = [
+        outlier ? `异常·${shortDesc(el.outlier_reason ?? '', 12)}` : '',
+        el.is_cycle_variation ? '循环变体' : '',
+        ...variationNotes,
+      ].filter(Boolean);
+      put(ws, r, 11, notes.join('；') || null, {
+        size: 9,
+        bg: el.is_cycle_variation && !outlier ? C.rnvaBg : bg,
+        color,
+        wrap: true,
+      });
       ws.getRow(r).height = 18;
       r += 1;
     }
@@ -312,6 +329,7 @@ function buildVaAnalysis(wb: ExcelJS.Workbook, model: ExportModel) {
       const vs = vaStyle(va);
       const notes: string[] = [];
       if (outlier) notes.push('异常');
+      if (el.is_cycle_variation) notes.push('循环变体');
       if (/\[VA(改判|确认)\|/.test(String(el.desc ?? ''))) notes.push('VA改判');
       if (String(el.type) === '机器自动') notes.push('机器占位');
       put(ws, r, 1, s.stationId, { bold: true, bg: outlier ? C.grayBg : undefined });
@@ -478,17 +496,33 @@ function buildNotes(wb: ExcelJS.Workbook, model: ExportModel) {
   row('改善前 / 改善后双栏', 'v1 不做；跨期对比请用 #/diff');
   r += 1;
 
-  section('6. 数据边界与口径声明');
-  row('未采集字段', 'cycle_count / CV / 最低重复值 / 多循环读数 / Route / 步数 / MTM 代码 / TMU 均未持久化。本表是**单循环要素分解汇总表，不是 REFA 式原始观测表，也不得冒充 MTM-1 分析表**。');
+  section('6. 多循环与单件口径');
+  row('动作描述基准', '动作描述只取首个正常且纳入统计的完整循环；其他循环只作为时间样本。额外动作以“循环变体”行单独标注，不按循环数重复动作描述。');
+  row('单件实测CT', '纳入循环总时长 ÷ 合格总产量；各循环合格件数按实际记录，旧循环缺省按 1 件。批次循环时间仍单独列作观察值。');
+  row('单件标准工时', '对应动作在纳入循环的标准工时总和 ÷ 合格总产量；同一动作按 cycle_action_key 对齐，历史无键数据按类型、手别、描述及循环内重复次序匹配。');
+  for (const station of model.stations.filter((item) => item.cycleMetrics)) {
+    const metrics = station.cycleMetrics!;
+    row(`工位 ${station.stationId} 循环样本`,
+      `${metrics.sample_count} 个纳入循环 / ${metrics.total_good_qty} 件合格产量 · 批次CT均值 ${metrics.average_batch_ct ?? '—'}s · 单件实测CT ${metrics.observed_ct_average ?? '—'}s · 单件标准CT ${metrics.standard_ct_average ?? '—'}s · 单件CV ${metrics.cv == null ? '—' : `${(metrics.cv * 100).toFixed(1)}%`}`);
+    for (const variation of station.cycleActionVariations ?? []) {
+      const kind = variation.kind === 'missing' ? '缺失' : variation.kind === 'additional' ? '新增' : '变化';
+      row(`循环动作${kind}`,
+        `工位 ${station.stationId} · 循环 ${variation.cycle_no} · 基准序号 ${variation.representative_seq ?? '—'} · 样本序号 ${variation.sample_seq ?? '—'} · ${variation.representative_desc ?? ''}${variation.sample_desc ? ` → ${variation.sample_desc}` : ''}`);
+    }
+  }
+  r += 1;
+
+  section('7. 数据边界与口径声明');
+  row('未采集字段', 'CV / 最低重复值 / Route / 步数 / MTM 代码 / TMU 均未采集。本表是单循环动作描述与单件工时汇总，不是 REFA 式原始观测表，也不得冒充 MTM-1 分析表。');
   row('四类时间性质', '由动作类型推导的派生列，不是采集字段；类型选错即列错。合并区标注 + 三级校验 + 本说明页，须现场复核。');
-  row('版本边界', '仅导出各工位当前生效版本；不导出封存修订版。本版未启用「分解任务」实体，不区分同一产线不同时期的多轮分解。');
+  row('版本边界', '任务模式导出任务锁定版本；兼容模式导出各工位当前生效版本。跨任务或跨期比较请使用 #/diff。');
   row('被砍列的追溯', 'VA 改判理由原文、AI 证据、完整措施、原始读数、element_id、source 一律不进 Excel；取数入口：分解工作台 / 分析页 / 单工位 CSV / #/diff。');
   row('AI 与模块边界', '04 表的浪费与措施只来自 waste_triggers ∪ ecrsa_map 规则口径，不跨模块合并 AI 浪费证据与 AI 建议全文；AI 输出恒为决策辅助，不替代工程判断。');
   row('不可回导', '本 XLSX 列结构不复用单工位 CSV 表头，仅供阅读 / 评审 / 打印归档；回导请使用「导出 CSV」按钮生成的单工位 CSV。');
   row('用途与免责', '推导值与标准工时须经现场实测与工程师复核；涉及安全 / 质量结论须走 EHS 与质量体系复核；公司具体名称对外输出时请自行脱敏。');
   r += 1;
 
-  section('7. 打印签署位');
+  section('8. 打印签署位');
   row('制表 / 复核 / 批准', '____________________　　____________________　　____________________');
   row('日期', '______ 年 ____ 月 ____ 日');
   ws.pageSetup = { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 } as any;

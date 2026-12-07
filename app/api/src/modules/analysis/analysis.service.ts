@@ -11,7 +11,7 @@ import { TaskStation } from '../../entities/task-station.entity';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
 import { currentTenantId } from '../../tenant/tenant-context';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
-import { computeCycleMetrics, normalizeCycleElements } from '../elements/cycle-metrics';
+import { aggregateCycleElements, computeCycleMetrics } from '../elements/cycle-metrics';
 
 export type AnalysisSource = 'manual' | 'ai_assisted';
 
@@ -86,9 +86,11 @@ export class AnalysisService {
         order: { cycle_no: 'ASC' },
       })
       : [];
-    const allElements = cycles.length ? normalizeCycleElements(rawElements as any[], cycles) : rawElements;
+    const cycleActions = cycles.length ? aggregateCycleElements(rawElements as any[], cycles) : null;
+    const allElements = cycleActions?.actions ?? rawElements;
     const elements = filterBySource(allElements, source);
-    const cycleMetrics = cycles.length ? computeCycleMetrics(cycles, rawElements as any[]) : null;
+    const metricElements = filterBySource(rawElements, source);
+    const cycleMetrics = cycles.length ? computeCycleMetrics(cycles, metricElements as any[]) : null;
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
     const result = analyzeStation(analysisStation, elements, vaRules.json, wasteRules.json);
@@ -98,6 +100,8 @@ export class AnalysisService {
       element_source: source ?? 'all',
       source_counts: sourceCounts,
       cycle_metrics: cycleMetrics,
+      cycle_action_variations: (cycleActions?.variations ?? [])
+        .filter((variation) => !source || variation.source === source),
       rule_versions: { va_rules: vaRules.version, waste_triggers: wasteRules.version },
       task_scope: scopeMarker(scope),
     };
@@ -137,6 +141,7 @@ export class AnalysisService {
           seq: Number(el.seq),
           type: el.type,
           desc: el.desc,
+          is_cycle_variation: el.is_cycle_variation === true,
           va_class: el.va_effective,
           std_time: Number(el.std_time),
           waste_types: wasteTypes,
@@ -167,8 +172,10 @@ export class AnalysisService {
         order: { cycle_no: 'ASC' },
       })
       : [];
-    const allElements = cycles.length ? normalizeCycleElements(rawElements as any[], cycles) : rawElements;
+    const cycleActions = cycles.length ? aggregateCycleElements(rawElements as any[], cycles) : null;
+    const allElements = cycleActions?.actions ?? rawElements;
     const elements = filterBySource(allElements, source);
+    const metricElements = filterBySource(rawElements, source);
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
     const result = analyzeStation(station, elements, vaRules.json, wasteRules.json);
@@ -176,7 +183,9 @@ export class AnalysisService {
       ...result,
       element_source: source ?? 'all',
       source_counts: sourceCounts,
-      cycle_metrics: cycles.length ? computeCycleMetrics(cycles, rawElements as any[]) : null,
+      cycle_metrics: cycles.length ? computeCycleMetrics(cycles, metricElements as any[]) : null,
+      cycle_action_variations: (cycleActions?.variations ?? [])
+        .filter((variation) => !source || variation.source === source),
     };
   }
 
@@ -252,6 +261,8 @@ export class AnalysisService {
     const rows: { station: any; elements: any[] }[] = [];
     const sourceStationCounts = { manual: 0, ai_assisted: 0 };
     const sourceMissingStationIds: Record<AnalysisSource, string[]> = { manual: [], ai_assisted: [] };
+    const cycleActionVariations: { station_id: string; cycle_id: string; cycle_no: number; kind: string; representative_seq?: number; sample_seq?: number; analysis_seq?: number; representative_desc?: string; sample_desc?: string }[] = [];
+    const cycleMetricsByStation: Record<string, ReturnType<typeof computeCycleMetrics>> = {};
     const missingStationIds: string[] = [];
     for (const { station, seqNo } of lineStations) {
       const raw = await this.elementRepo.find(
@@ -269,7 +280,14 @@ export class AnalysisService {
           order: { cycle_no: 'ASC' },
         })
         : [];
-      const all = cycles.length ? normalizeCycleElements(raw as any[], cycles) : raw;
+      const cycleActions = cycles.length ? aggregateCycleElements(raw as any[], cycles) : null;
+      const all = cycleActions?.actions ?? raw;
+      const metricElements = filterBySource(raw, source);
+      if (cycles.length) cycleMetricsByStation[station.station_id] = computeCycleMetrics(cycles, metricElements as any[]);
+      for (const variation of cycleActions?.variations ?? []) {
+        if (source && variation.source !== source) continue;
+        cycleActionVariations.push({ station_id: station.station_id, ...variation });
+      }
       if (all.some((el) => el.source !== 'ai_assisted')) sourceStationCounts.manual += 1;
       if (all.some((el) => el.source === 'ai_assisted')) sourceStationCounts.ai_assisted += 1;
       if (!all.some((el) => el.source !== 'ai_assisted')) sourceMissingStationIds.manual.push(station.station_id);
@@ -317,6 +335,8 @@ export class AnalysisService {
       missing_station_ids: source ? sourceMissingStationIds[source] : missingStationIds,
       source_station_counts: sourceStationCounts,
       source_missing_station_ids: sourceMissingStationIds,
+      cycle_action_variations: cycleActionVariations,
+      cycle_metrics_by_station: cycleMetricsByStation,
       rule_versions: { va_rules: vaRules.version, waste_triggers: wasteRules.version },
     };
   }

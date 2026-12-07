@@ -3,6 +3,7 @@ import { api, ApiError, type Improvement, type LineAnalysis, type Station, type 
 import { useAuth } from '../auth';
 import BatchExportDialog from '../components/BatchExportDialog';
 import CreateStationWizard from '../components/CreateStationWizard';
+import VaAnalysisExportDialog from '../components/VaAnalysisExportDialog';
 import SelectMenu from '../components/SelectMenu';
 import { setCurrentTaskId } from '../taskContext';
 
@@ -43,6 +44,9 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
   const [actionStation, setActionStation] = useState('');
   const [withdrawReason, setWithdrawReason] = useState('');
   const [showExport, setShowExport] = useState(false);
+  const [showVaAnalysisExport, setShowVaAnalysisExport] = useState(false);
+  const [showLcaAnalysisExport, setShowLcaAnalysisExport] = useState(false);
+  const [showBolCurrentExport, setShowBolCurrentExport] = useState(false);
   const [showCreateStation, setShowCreateStation] = useState(false);
   const [taskMembers, setTaskMembers] = useState<TaskMember[]>([]);
   const [memberCandidates, setMemberCandidates] = useState<TaskMemberCandidate[]>([]);
@@ -211,6 +215,21 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
     }
   };
 
+  const deleteTask = async () => {
+    if (!detail || busy || !window.confirm(
+      `确定删除任务「${detail.task_no} · ${detail.name}」？\n只有没有分解、AI、改善或导出数据的任务可以删除，此操作不可恢复。`,
+    )) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.deleteTask(taskId);
+      window.location.hash = '#/tasks';
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : (err as Error).message);
+      setBusy(false);
+    }
+  };
+
   const addStation = async () => {
     if (!addSelected || busy) return;
     setBusy(true);
@@ -352,6 +371,8 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
 
   const canManageTask = canWrite && detail.can_manage_task === true;
   const canOperateTask = canWrite && detail.can_operate_task === true;
+  const canDeleteTask = canWrite && !detail.is_legacy
+    && (detail.is_creator === true || detail.can_transfer_owner === true);
   const canEditMembers = canManageTask && ['draft', 'active'].includes(detail.status) && !detail.is_legacy;
   const lineName = lineAnalysis?.line_name ?? detail.line_id;
 
@@ -365,7 +386,16 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
         </div>
         <div className="task-head-actions">
           <a className="btn ghost sm" href="#/tasks">返回任务列表</a>
-          <button className="btn sm" onClick={() => setShowExport(true)}>批量导出</button>
+          <button className="btn sm" onClick={() => setShowExport(true)}>系统多表分析导出</button>
+          {canReadImprovements && (
+            <button className="btn sm" onClick={() => setShowVaAnalysisExport(true)}>VA/NVA分析导出</button>
+          )}
+          {canReadImprovements && (
+            <button className="btn sm" onClick={() => setShowLcaAnalysisExport(true)}>动作分析表（LCA）</button>
+          )}
+          {canReadImprovements && (
+            <button className="btn sm" onClick={() => setShowBolCurrentExport(true)}>BOL汇总表</button>
+          )}
           {canManageTask && detail.status === 'draft' && (
             <button className="btn primary sm" disabled={busy} onClick={() => void runTaskAction('start')}>开始任务</button>
           )}
@@ -374,6 +404,9 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
           )}
           {canManageTask && detail.status === 'closed' && (
             <button className="btn sm" disabled={busy} onClick={() => void runTaskAction('archive')}>归档任务</button>
+          )}
+          {canDeleteTask && (
+            <button className="btn danger sm" disabled={busy} onClick={() => void deleteTask()}>删除任务</button>
           )}
         </div>
       </div>
@@ -591,6 +624,15 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
       <BatchExportDialog open={showExport} lineId={detail.line_id} stations={stations}
         lineAnalysis={lineAnalysis} lockedTaskId={taskId}
         onClose={() => setShowExport(false)} onDone={setMessage} />
+
+      <VaAnalysisExportDialog open={showVaAnalysisExport} taskId={taskId}
+        onClose={() => setShowVaAnalysisExport(false)} onDone={setMessage} />
+
+      <VaAnalysisExportDialog variant="lca" open={showLcaAnalysisExport} taskId={taskId}
+        onClose={() => setShowLcaAnalysisExport(false)} onDone={setMessage} />
+
+      <VaAnalysisExportDialog variant="bol" open={showBolCurrentExport} taskId={taskId}
+        onClose={() => setShowBolCurrentExport(false)} onDone={setMessage} />
 
       <CreateStationWizard open={showCreateStation} stations={stations} company={company} region={region}
         defaultLineId={detail.line_id} taskId={taskId}

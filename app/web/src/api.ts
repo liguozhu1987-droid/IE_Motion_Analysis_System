@@ -401,16 +401,18 @@ export interface Element {
    *  工作台回写必须原样带回，否则后端会兜底为 manual，导致 AI 成果静默降级。 */
   source?: 'manual' | 'ai_assisted';
   cycle_id?: string | null;
+  cycle_action_key?: string | null;
   template_element_id?: string | null;
 }
 export interface CycleObservation {
   cycle_id: string; tenant_id?: string; task_id: string; station_id: string;
-  bol_version: number; cycle_no: number; start_ms: number; end_ms: number;
+  bol_version: number; cycle_no: number; good_qty: number; start_ms: number; end_ms: number;
   status: 'normal' | 'abnormal' | 'incomplete' | 'variant';
   include_in_stats: number; reason: string | null; cycle_template_id: string | null;
 }
 export interface CycleTemplateElement {
   template_element_id: string; cycle_template_id: string; step_no: number;
+  cycle_action_key?: string | null;
   offset_ms: number; dur_s: number;
   hand: string; type: string; desc: string; va_class: string;
   rating: number; allowance: number;
@@ -421,7 +423,8 @@ export interface CycleTemplate {
   same_task: boolean; same_station: boolean; elements: CycleTemplateElement[];
 }
 export interface CycleMetrics {
-  sample_count: number; observed_ct_average: number | null; standard_ct_average: number | null;
+  sample_count: number; total_good_qty: number; average_batch_ct: number | null;
+  observed_ct_average: number | null; standard_ct_average: number | null;
   sample_stdev: number | null; cv: number | null;
 }
 export interface ValidationIssue {
@@ -460,6 +463,12 @@ export interface StationAnalysis {
   /** v3.67 来源线：all=未过滤（legacy 只读）/ manual / ai_assisted */
   element_source?: 'all' | 'manual' | 'ai_assisted';
   source_counts?: { manual: number; ai_assisted: number };
+  cycle_metrics?: CycleMetrics | null;
+  cycle_action_variations?: {
+    cycle_id: string; cycle_no: number; source?: 'manual' | 'ai_assisted'; kind: 'missing' | 'additional' | 'changed';
+    representative_seq?: number; sample_seq?: number; analysis_seq?: number;
+    representative_desc?: string; sample_desc?: string;
+  }[];
   task_scope?: { task_id: string | null; task_no: string | null; source: 'explicit' | 'inherited' | 'legacy-fallback' | 'none'; fallback: boolean };
   /**
    * v3.48 动作分析明细（与「Motion analysis_改善建议.xlsx · 动作分析-VA」同构）：
@@ -472,7 +481,7 @@ export interface StationAnalysis {
 /** 动作分析明细行（v3.48）：seq/ST/作业内容/分类/浪费类型/改善方向 */
 export interface MotionDetailRow {
   element_id: string; seq: number; type: string; desc: string;
-  va_class: string; std_time: number;
+  va_class: string; std_time: number; is_cycle_variation?: boolean;
   /** 命中该要素的浪费类型名（要素级 + 工位级聚合并集，可多个） */
   waste_types: string[];
   /** ecrsa_map 措施模板（按浪费类型去重，可多个） */
@@ -493,6 +502,13 @@ export interface LineAnalysis {
   missing_station_ids?: string[];
   source_station_counts?: { manual: number; ai_assisted: number };
   source_missing_station_ids?: { manual: string[]; ai_assisted: string[] };
+  cycle_metrics_by_station?: Record<string, CycleMetrics>;
+  cycle_action_variations?: {
+    station_id: string; cycle_id: string; cycle_no: number; source?: 'manual' | 'ai_assisted';
+    kind: 'missing' | 'additional' | 'changed';
+    representative_seq?: number; sample_seq?: number; analysis_seq?: number;
+    representative_desc?: string; sample_desc?: string;
+  }[];
   rule_versions: { va_rules: number; waste_triggers: number };
   /** v3.3 产线元数据（t_line + t_tenant enrich；无记录时降级为 lineId/null） */
   line_name?: string; process_type?: string | null; product_type?: string | null;
@@ -936,6 +952,7 @@ export const api = {
   startTask: (id: string) => post<TaskDetail>(`/tasks/${encodeURIComponent(id)}/start`, {}),
   completeTask: (id: string) => post<TaskDetail>(`/tasks/${encodeURIComponent(id)}/complete`, {}),
   archiveTask: (id: string) => post<TaskDetail>(`/tasks/${encodeURIComponent(id)}/archive`, {}),
+  deleteTask: (id: string) => del<{ task_id: string; deleted: boolean }>(`/tasks/${encodeURIComponent(id)}`),
   addTaskStations: (id: string, station_ids: string[]) =>
     post<{ added: number; total: number }>(`/tasks/${encodeURIComponent(id)}/stations`, { station_ids }),
   removeTaskStation: (id: string, stationId: string) =>
@@ -973,6 +990,23 @@ export const api = {
     const safe = p.line_id.replace(/[^A-Za-z0-9_-]/g, '_');
     // 文件名以服务端 Content-Disposition 为准（含任务号 + 时间段）；本地名仅作兜底
     return downloadFile(`/export/batch.xlsx?${qs.toString()}`, `VA分析_${safe}_${stamp}.xlsx`, signal, true);
+  },
+  exportVaAnalysisXlsx: (p: { task_id: string; stations?: string[] }, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ task_id: p.task_id });
+    if (p.stations?.length) qs.set('stations', p.stations.join(','));
+    return downloadFile(`/export/va-analysis.xlsx?${qs.toString()}`, '增值非增值分析表.xlsx', signal, true);
+  },
+  /** 公司动作分析表(LCA)：每个选中工位一张工作表，右侧为改善后动作与预计节省时间 */
+  exportLcaAnalysisXlsx: (p: { task_id: string; stations?: string[] }, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ task_id: p.task_id });
+    if (p.stations?.length) qs.set('stations', p.stations.join(','));
+    return downloadFile(`/export/lca-analysis.xlsx?${qs.toString()}`, '动作分析表(LCA).xlsx', signal, true);
+  },
+  /** Company BOL summary filled from the selected task's locked manual elements. */
+  exportBolCurrentXlsx: (p: { task_id: string; stations?: string[] }, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ task_id: p.task_id });
+    if (p.stations?.length) qs.set('stations', p.stations.join(','));
+    return downloadFile(`/export/bol-current.xlsx?${qs.toString()}`, 'BOL汇总表.xlsx', signal, true);
   },
   /** v3.62 留档：历史导出列表（本人 ∪ 全权角色可见；每行含统计与复下载状态） */
   listBatchExportRecords: (limit = 10) =>
@@ -1156,9 +1190,13 @@ export const api = {
       post<AiWasteLatestResult>(taskQuery(
         `/stations/${encodeURIComponent(stationId)}/ai-waste/generate-manual${force ? '?force=true' : ''}`, getCurrentTaskId())),
     /** 人工复核：确认问题成立只记录“已复核”，不创建改善项；不成立则忽略 */
-    review: (issueId: string, verdict: 'confirmed' | 'rejected', note: string) =>
+    review: (
+      issueId: string,
+      verdict: 'confirmed' | 'rejected',
+      input: { reason_code?: AiWasteReviewReasonCode },
+    ) =>
       post<AiWasteIssue>(taskQuery(
-        `/ai-waste/issues/${encodeURIComponent(issueId)}/review`, getCurrentTaskId()), { verdict, note }),
+        `/ai-waste/issues/${encodeURIComponent(issueId)}/review`, getCurrentTaskId()), { verdict, ...input }),
     /** 问题条目转入改善：单独复制进 t_improvement（source=ai）或忽略 */
     settle: (issueId: string, status: '已确认' | '已忽略') =>
       post<AiWasteIssue>(taskQuery(
@@ -1855,6 +1893,7 @@ export interface SubmitPayload {
   sample_override_reason?: string;
   cycles?: {
     cycle_id: string; cycle_no: number; start_ms: number; end_ms: number;
+    good_qty: number;
     status: 'normal' | 'abnormal' | 'incomplete' | 'variant';
     include_in_stats: boolean; reason?: string; cycle_template_id?: string;
     template_name?: string; template_kind?: 'normal' | 'variant';
@@ -1865,6 +1904,7 @@ export interface SubmitPayload {
     /** v3.33 来源溯源：'ai_assisted' = AI 候选接受而来；缺省视为 manual */
     source?: 'manual' | 'ai_assisted';
     cycle_id?: string;
+    cycle_action_key?: string;
     template_element_id?: string;
   }[];
 }
@@ -1874,6 +1914,7 @@ export interface SubmitPayload {
 export type AiWasteBatchStatus = 'running' | 'done' | 'done_empty' | 'done_review' | 'failed';
 export type AiWasteIssueStatus = '待处理' | '已复核' | '已确认' | '已忽略';
 export type AiWasteTier = 'P1' | 'P2' | 'P3';
+export type AiWasteReviewReasonCode = 'not_observed' | 'necessary_operation' | 'evidence_mismatch' | 'other';
 /** 要素来源线（v3.45 手工分解线）：manual=手工分解写入 / ai_assisted=AI 自动分解写入 */
 export type AiWasteElementSource = 'manual' | 'ai_assisted';
 

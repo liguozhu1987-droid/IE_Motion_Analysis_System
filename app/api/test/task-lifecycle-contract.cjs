@@ -135,6 +135,35 @@ async function main() {
   const crossTenantRead = await request('GET', `/tasks/${taskId}`, otherLogin.data?.accessToken);
   check('跨租户任务读取返回 404', crossTenantRead.status === 404, crossTenantRead);
 
+  const emptyDeleteTask = await request('POST', '/tasks', token, {
+    line_id: station.data.line_id,
+    name: `S1 empty delete ${Date.now()}`,
+    station_ids: [],
+  });
+  check('创建无工位的空任务用于删除权限验证', emptyDeleteTask.status === 201
+    && emptyDeleteTask.data?.stations?.length === 0, emptyDeleteTask);
+  if (!emptyDeleteTask.data?.task_id) throw new Error('empty delete task create failed');
+  const emptyDeleteTaskId = encodeURIComponent(emptyDeleteTask.data.task_id);
+  const invitedForDelete = await request('POST', `/tasks/${emptyDeleteTaskId}/members`, token, {
+    user_id: member.username === 'ie1' ? 'u_ie1' : 'u_viewer1',
+    member_role: 'viewer',
+  });
+  check('为删除权限验证添加非建立者成员', invitedForDelete.status === 201, invitedForDelete);
+  const deniedDelete = await request('DELETE', `/tasks/${emptyDeleteTaskId}`, member.token);
+  check('非建立者成员不能删除空任务', deniedDelete.status === 403, deniedDelete);
+  const deletedEmptyTask = await request('DELETE', `/tasks/${emptyDeleteTaskId}`, token);
+  check('建立者可删除无业务数据任务', deletedEmptyTask.status === 200
+    && deletedEmptyTask.data?.deleted === true, deletedEmptyTask);
+  const deletedEmptyTaskRead = await request('GET', `/tasks/${emptyDeleteTaskId}`, token);
+  check('删除后任务不再可读取', deletedEmptyTaskRead.status === 404, deletedEmptyTaskRead);
+  const taskAfterDelete = await request('POST', '/tasks', token, {
+    line_id: station.data.line_id,
+    name: `S1 post-delete ${Date.now()}`,
+    station_ids: [],
+  });
+  check('新任务不会重用已删除任务号', taskAfterDelete.status === 201
+    && taskAfterDelete.data?.task_no !== emptyDeleteTask.data?.task_no, taskAfterDelete);
+
   const roleChanged = await request('PATCH', `/tasks/${taskId}/members/${member.username === 'ie1' ? 'u_ie1' : 'u_viewer1'}`, token, {
     member_role: 'operator',
   });
@@ -226,6 +255,11 @@ async function main() {
     { write: aiVideoWrite, elements: aiVideoRead.data?.elements?.map((element) => ({
       start_ms: element.start_ms, video_id: element.video_id, source: element.source,
     })) });
+  const deleteTaskWithData = await request('DELETE', `/tasks/${taskId}`, token);
+  check('已有分解数据的任务拒绝删除', deleteTaskWithData.status === 409, deleteTaskWithData);
+  const taskAfterDeleteDenied = await request('GET', `/tasks/${taskId}`, token);
+  check('拒绝删除后任务及其数据仍保留', taskAfterDeleteDenied.status === 200
+    && taskAfterDeleteDenied.data?.task_id === created.data.task_id, taskAfterDeleteDenied);
 
   const completed = await request('POST', `/tasks/${taskId}/complete`, token, {});
   check('无未处理 Case 的进行中任务可完成', completed.status === 201 && completed.data?.status === 'closed', completed);

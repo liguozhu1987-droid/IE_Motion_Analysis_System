@@ -4,6 +4,12 @@ import { TasksModule } from '../decomposition-tasks/tasks.module';
 import { BatchExportController } from './batch-export.controller';
 import { BatchExportService } from './batch-export.service';
 import { ExportArchiveService } from './export-archive.service';
+import { VaAnalysisExportController } from './va-analysis-export.controller';
+import { VaAnalysisExportService } from './va-analysis-export.service';
+import { LcaAnalysisExportController } from './lca-analysis-export.controller';
+import { LcaAnalysisExportService } from './lca-analysis-export.service';
+import { BolCurrentExportController } from './bol-current-export.controller';
+import { BolCurrentExportService } from './bol-current-export.service';
 
 /**
  * 批量导出模块（v1 不改库 MVP → v3.62 留档落库）：
@@ -13,8 +19,8 @@ import { ExportArchiveService } from './export-archive.service';
  */
 @Module({
   imports: [StationsModule, TasksModule],
-  controllers: [BatchExportController],
-  providers: [BatchExportService, ExportArchiveService],
+  controllers: [BatchExportController, VaAnalysisExportController, LcaAnalysisExportController, BolCurrentExportController],
+  providers: [BatchExportService, ExportArchiveService, VaAnalysisExportService, LcaAnalysisExportService, BolCurrentExportService],
   exports: [BatchExportService, ExportArchiveService],
 })
 export class BatchExportModule {}
