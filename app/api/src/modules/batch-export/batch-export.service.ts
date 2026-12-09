@@ -7,6 +7,7 @@ import { ElementRepository } from '../elements/element.repository';
 import { analyzeStation, buildLineAnalysis } from '../analysis/engine';
 import { TasksService, isoDate } from '../decomposition-tasks/tasks.service';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
+import { DecompositionSegment } from '../../entities/decomposition-segment.entity';
 import { TaskStation } from '../../entities/task-station.entity';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
 import { AuthUser } from '../../auth/auth-user.interface';
@@ -14,7 +15,7 @@ import { round1, round2 } from '../../core/shared/util';
 import { BatchExportQueryDto, flagOf } from './batch-export.dto';
 import { bucketTable, makeBucketResolver, TimeBucket } from './time-buckets';
 import { shortDesc, vaLabel } from './format';
-import type { ExportModel, FocusRow, StationExportRow } from './export-model';
+import type { ExportModel, FocusRow, StationExportRow, CycleObservationRow, SegmentExportRow } from './export-model';
 import {
   aggregateCycleElements,
   computeCycleMetrics,
@@ -24,6 +25,7 @@ import {
   type CycleMetrics,
 } from '../elements/cycle-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
+import { aggregateStationSegments } from '../elements/segment-metrics';
 
 /** 单批上限（定稿 §7.2）：不静默截断，超限直接 400 让用户拆分范围 */
 const MAX_STATIONS = 200;
@@ -37,6 +39,99 @@ const num = (v: unknown): number => {
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;
 };
+
+function cycleStatusText(status: unknown): string {
+  const value = String(status ?? 'normal').toLocaleLowerCase();
+  if (value === 'normal') return '正常';
+  if (value === 'variant') return '变体';
+  return `异常(${value})`;
+}
+
+/**
+ * 05_循环观测明细取数：逐循环逐动作保留原始读数，不做任何聚合。
+ * 异常要素、异常/未纳入统计循环一律照原样列出，仅打标记；统计剔除只发生在 02/03。
+ */
+function buildCycleObservationRows(
+  stationId: string,
+  cycles: CycleObservation[],
+  elements: any[],
+  statisticalOutlierIds: Set<string>,
+  segments: DecompositionSegment[],
+): CycleObservationRow[] {
+  const segmentById = new Map(segments.map((segment) => [String(segment.segment_id), segment]));
+  const byCycle = new Map<string, any[]>();
+  for (const element of elements) {
+    if (element.activity_kind === 'periodic' || !element.cycle_id) continue;
+    const cycleId = String(element.cycle_id);
+    const list = byCycle.get(cycleId) ?? [];
+    list.push(element);
+    byCycle.set(cycleId, list);
+  }
+  const ordered = [...cycles].sort((a, b) =>
+    Number(a.cycle_no) - Number(b.cycle_no) || Number(a.start_ms) - Number(b.start_ms));
+  const rows: CycleObservationRow[] = [];
+  for (const cycle of ordered) {
+    const statusCode = String(cycle.status ?? 'normal').toLocaleLowerCase();
+    const standard = statusCode === 'normal' || statusCode === 'variant';
+    const included = Number(cycle.include_in_stats) === 1 && Number(cycle.good_qty ?? 1) > 0;
+    const cycleFlag = !standard ? `非标准循环(${statusCode})` : !included ? '循环未纳入统计' : '';
+    const cycleReason = cycle.reason ? String(cycle.reason) : null;
+    const segment = cycle.segment_id ? segmentById.get(String(cycle.segment_id)) : undefined;
+    const actions = [...(byCycle.get(String(cycle.cycle_id)) ?? [])].sort((a, b) =>
+      Number(a.start_ms) - Number(b.start_ms) || Number(a.seq) - Number(b.seq));
+    const base = {
+      stationId,
+      segmentNo: segment ? Number(segment.segment_no) : null,
+      segmentName: segment ? String(segment.segment_name) : null,
+      cycleNo: Number(cycle.cycle_no),
+      cycleStartS: Number(cycle.start_ms) / 1000,
+      cycleEndS: Number(cycle.end_ms) / 1000,
+      cycleDurationS: round2(Math.max(0, (Number(cycle.end_ms) - Number(cycle.start_ms)) / 1000)),
+      cycleStatus: cycleStatusText(cycle.status),
+      includedInStats: included,
+      goodQty: Number(cycle.good_qty ?? 1),
+      cycleReason,
+    };
+    if (actions.length === 0) {
+      rows.push({
+        ...base,
+        elementId: '',
+        seq: 0,
+        actionStartS: null,
+        actionDurS: null,
+        hand: '',
+        type: '',
+        desc: '',
+        outlierLabel: cycleFlag || '无动作观测',
+        outlierReason: cycleFlag ? cycleReason : null,
+      });
+      continue;
+    }
+    for (const element of actions) {
+      const manual = Number(element.outlier_flag) === 1;
+      const statistical = statisticalOutlierIds.has(String(element.element_id ?? ''));
+      const outlierLabel = manual ? '人工异常' : statistical ? '统计异常' : cycleFlag;
+      const outlierReason = manual
+        ? (element.outlier_reason ? String(element.outlier_reason) : null)
+        : statistical
+          ? '同动作样本统计判异（modified Z>3.5 / 1.5×IQR）'
+          : cycleFlag ? cycleReason : null;
+      rows.push({
+        ...base,
+        elementId: String(element.element_id ?? ''),
+        seq: Number(element.seq ?? 0),
+        actionStartS: Number(element.start_ms) / 1000,
+        actionDurS: Number(element.dur_s),
+        hand: String(element.hand ?? ''),
+        type: String(element.type ?? ''),
+        desc: String(element.desc ?? ''),
+        outlierLabel,
+        outlierReason,
+      });
+    }
+  }
+  return rows;
+}
 
 /**
  * 批量导出取数与派生（v1 不改库 MVP）。
@@ -164,19 +259,74 @@ export class BatchExportService {
       stationCycles.push(cycle);
       cyclesByStation.set(stationId, stationCycles);
     }
+    const segmentWhere: any = {
+      tenant_id: user.tenantId,
+      station_id: In(poolIds),
+      is_active: 1,
+    };
+    if (task) segmentWhere.task_id = task.task_id;
+    const segmentRows = poolIds.length
+      ? await this.ds.getRepository(DecompositionSegment).find({ where: segmentWhere })
+      : [];
+    const segmentsByStation = new Map<string, DecompositionSegment[]>();
+    for (const segment of segmentRows) {
+      const station = pool.find((candidate) => String(candidate.station_id) === String(segment.station_id));
+      const expectedVersion = task
+        ? Number(linkByStation.get(String(segment.station_id))?.bol_version)
+        : Number(station?.version);
+      if (Number(segment.bol_version) !== expectedVersion) continue;
+      const list = segmentsByStation.get(String(segment.station_id)) ?? [];
+      list.push(segment);
+      segmentsByStation.set(String(segment.station_id), list);
+    }
     const totalElements = [...byStation.values()].reduce((acc, list) => acc + list.length, 0);
     if (totalElements > MAX_ELEMENTS) {
       throw new BadRequestException(`本次导出 ${totalElements} 条要素，超过 ${MAX_ELEMENTS} 条上限，请缩小范围分批导出`);
     }
     const allTemplateActions = await loadCycleTemplateActions(this.ds, cycleRows);
     const cycleDataByStation = new Map<string, {
-      metrics: CycleMetrics;
+      metrics: CycleMetrics | null;
       variations: CycleActionVariation[];
       unobservedTemplateActions: UnobservedCycleTemplateAction[];
     }>();
+    const workSegmentsByStation = new Map<string, SegmentExportRow[]>();
+    // 05 表原始观测必须在聚合（byStation 被替换）之前取数
+    const observationsByStation = new Map<string, CycleObservationRow[]>();
     for (const [stationId, stationElements] of byStation) {
       const stationCycles = cyclesByStation.get(stationId) ?? [];
-      if (stationCycles.length) {
+      const stationSegments = segmentsByStation.get(stationId) ?? [];
+      if (stationCycles.length && stationSegments.length) {
+        const segmented = aggregateStationSegments(
+          stationCycles, stationElements, allTemplateActions, stationSegments,
+        );
+        if (!segmented) throw new Error(`Unable to aggregate work segments for station ${stationId}`);
+        const metrics = segmented.segments.length === 1 ? segmented.segments[0].metrics : null;
+        cycleDataByStation.set(stationId, {
+          metrics,
+          variations: segmented.variations,
+          unobservedTemplateActions: segmented.unobserved_template_actions,
+        });
+        observationsByStation.set(stationId, buildCycleObservationRows(
+          stationId, stationCycles, stationElements,
+          new Set(segmented.statistical_outlier_element_ids), stationSegments,
+        ));
+        workSegmentsByStation.set(stationId, segmented.segments.map((segment) => ({
+          stationId,
+          segmentId: segment.segment_id,
+          segmentNo: segment.segment_no,
+          segmentName: segment.segment_name,
+          segmentKind: segment.segment_kind,
+          includeInCt: segment.include_in_ct,
+          actionCount: segment.actions.length,
+          sampleCount: segment.metrics.sample_count,
+          totalGoodQty: segment.metrics.total_good_qty,
+          averageBatchCt: segment.metrics.average_batch_ct,
+          observedCtAverage: segment.metrics.observed_ct_average,
+          standardCtAverage: segment.metrics.standard_ct_average,
+          cv: segment.metrics.cv,
+        })));
+        byStation.set(stationId, segmented.actions);
+      } else if (stationCycles.length) {
         const metrics = computeCycleMetrics(stationCycles, stationElements, allTemplateActions);
         const aggregation = aggregateCycleElements(stationElements, stationCycles, allTemplateActions);
         cycleDataByStation.set(stationId, {
@@ -184,9 +334,60 @@ export class BatchExportService {
           variations: aggregation.variations,
           unobservedTemplateActions: aggregation.unobserved_template_actions,
         });
+        observationsByStation.set(stationId, buildCycleObservationRows(
+          stationId, stationCycles, stationElements,
+          new Set(aggregation.statistical_outlier_element_ids), stationSegments,
+        ));
         byStation.set(stationId, aggregation.actions);
       } else {
-        byStation.set(stationId, elementsWithPeriodicUnitTime(stationElements, stationCycles));
+        const segmentById = new Map(stationSegments.map((segment) => [
+          String(segment.segment_id), segment,
+        ]));
+        const stationActions = elementsWithPeriodicUnitTime(stationElements, stationCycles).map((element) => {
+          const segment = element.segment_id
+            ? segmentById.get(String(element.segment_id))
+            : undefined;
+          if (!segment) return element;
+          const included = Number(segment.include_in_ct) === 1;
+          return {
+            ...element,
+            counts_toward_standard_ct: included && element.counts_toward_standard_ct !== false,
+            counts_toward_station_ct: included && element.counts_toward_standard_ct !== false,
+            segment_no: Number(segment.segment_no),
+            segment_name: String(segment.segment_name),
+          };
+        });
+        byStation.set(stationId, stationActions);
+        if (stationSegments.length) {
+          workSegmentsByStation.set(stationId, stationSegments
+            .sort((a, b) => Number(a.segment_no) - Number(b.segment_no))
+            .map((segment) => {
+              const elements = stationActions.filter((element) =>
+                String(element.segment_id ?? '') === String(segment.segment_id));
+              const actionsByKey = new Map<string, any>();
+              for (const element of elements) {
+                const key = String(element.cycle_action_key ?? element.seq);
+                if (!actionsByKey.has(key)) actionsByKey.set(key, element);
+              }
+              const standardCtAverage = [...actionsByKey.values()].reduce((sum, element) =>
+                sum + (Number(element.outlier_flag) === 0 ? num(element.std_time) : 0), 0);
+              return {
+                stationId,
+                segmentId: String(segment.segment_id),
+                segmentNo: Number(segment.segment_no),
+                segmentName: String(segment.segment_name),
+                segmentKind: String(segment.segment_kind),
+                includeInCt: Number(segment.include_in_ct) === 1,
+                actionCount: actionsByKey.size,
+                sampleCount: 0,
+                totalGoodQty: 0,
+                averageBatchCt: null,
+                observedCtAverage: null,
+                standardCtAverage: round2(standardCtAverage),
+                cv: null,
+              };
+            }));
+        }
       }
     }
 
@@ -245,6 +446,8 @@ export class BatchExportService {
         cycleMetrics: cycleDataByStation.get(String(station.station_id))?.metrics ?? null,
         cycleActionVariations: cycleDataByStation.get(String(station.station_id))?.variations ?? [],
         unobservedTemplateActions: cycleDataByStation.get(String(station.station_id))?.unobservedTemplateActions ?? [],
+        cycleObservations: observationsByStation.get(String(station.station_id)) ?? [],
+        workSegments: workSegmentsByStation.get(String(station.station_id)) ?? [],
         buckets,
         focusIds: new Set<string>(),
         isBottleneck: maxCt > 0 && Math.abs(ct - maxCt) < 1e-6,

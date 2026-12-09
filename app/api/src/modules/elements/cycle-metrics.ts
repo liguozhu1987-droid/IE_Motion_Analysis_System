@@ -3,6 +3,7 @@ import { round2, normalizeDesc } from '../../core/shared/util';
 export interface CycleSample {
   cycle_id: string;
   cycle_no?: number;
+  segment_id?: string | null;
   start_ms: number;
   end_ms: number;
   status?: string;
@@ -27,6 +28,7 @@ export interface CycleTemplateAction {
 }
 
 export interface CycleElementTime {
+  segment_id?: string | null;
   cycle_id?: string | null;
   activity_kind?: 'cycle' | 'periodic' | string;
   frequency_qty?: number;
@@ -75,6 +77,9 @@ export interface UnobservedCycleTemplateAction extends CycleTemplateAction, Cycl
   start_ms: number;
   dur_s: number;
   std_time: number;
+  segment_id?: string;
+  segment_no?: number;
+  segment_name?: string;
 }
 
 export interface CycleMetrics {
@@ -120,6 +125,9 @@ export interface CycleSamplePolicy {
 }
 
 export interface CycleActionVariation {
+  segment_id?: string;
+  segment_no?: number;
+  segment_name?: string;
   cycle_id: string;
   cycle_no: number;
   source?: string;
@@ -447,11 +455,12 @@ function cycleActionEntries<T extends CycleElementTime>(
   for (const entry of entries) {
     if (entry.key) continue;
     const matchingExplicit = explicitBySignature.get(entry.signature);
-    entry.key = entry.explicitKey
-      ? `slot:${entry.explicitKey}`
-      : matchingExplicit?.size === 1
-        ? `slot:${[...matchingExplicit][0]}`
-        : `legacy:${entry.signature}`;
+    // 仅当同一 signature 跨循环唯一映射到同一个 explicitKey 时，才视为可靠的共享槽位键
+    // （复制循环场景）；否则回落到描述级 legacy 键，让独立分解的循环也能按描述对齐，
+    // 避免随机 cycle_action_key 短路描述匹配。
+    entry.key = matchingExplicit?.size === 1
+      ? `slot:${[...matchingExplicit][0]}`
+      : `legacy:${entry.signature}`;
   }
   return entries;
 }

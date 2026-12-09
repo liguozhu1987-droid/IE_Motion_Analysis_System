@@ -13,6 +13,7 @@ import { TaskMember } from '../../entities/task-member.entity';
 import { User } from '../../entities/user.entity';
 import { Element } from '../../entities/element.entity';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
+import { DecompositionSegment } from '../../entities/decomposition-segment.entity';
 import { Improvement } from '../../entities/improvement.entity';
 import { ImprovementCase } from '../../entities/improvement-case.entity';
 import { Line } from '../../entities/line.entity';
@@ -30,6 +31,7 @@ import { hasFullAccess } from '../../rbac/full-access';
 import { taskElementId } from '../../core/shared/util';
 import { taskCompletionBlockers, taskTransition, TaskLifecycleAction } from './task-lifecycle';
 import { computeCycleMetrics, periodicUnitStandardTime } from '../elements/cycle-metrics';
+import { aggregateStationSegments } from '../elements/segment-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 
 class TaskRepository extends BaseRepository<DecompositionTask> {
@@ -429,15 +431,29 @@ export class TasksService {
         where: { tenant_id: user.tenantId, task_id: taskId, station_id: link.station_id } as any,
       });
       const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
+      const segments = await this.ds.getRepository(DecompositionSegment).find({
+        where: {
+          tenant_id: user.tenantId,
+          task_id: taskId,
+          station_id: link.station_id,
+          is_active: 1,
+        },
+      });
       revisionsByStation.set(link.station_id, [...byVersion.entries()].map(([bol_version, items]) => {
         const aiCount = items.filter((item) => item.source === 'ai_assisted').length;
         const element_source = aiCount === items.length
           ? 'ai_assisted'
           : aiCount === 0 ? 'manual' : 'mixed';
         const versionCycles = cycles.filter((cycle) => Number(cycle.bol_version) === bol_version);
-        const cycleCt = versionCycles.length
+        const segmented = aggregateStationSegments(
+          versionCycles,
+          items,
+          templateActions,
+          segments.filter((segment) => Number(segment.bol_version) === bol_version),
+        );
+        const cycleCt = segmented?.standard_ct_average ?? (versionCycles.length
           ? computeCycleMetrics(versionCycles, items, templateActions).standard_ct_average
-          : null;
+          : null);
         return {
           bol_version,
           element_source,
@@ -661,7 +677,18 @@ export class TasksService {
       },
     });
     const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
-    const cycleCt = cycles.length ? computeCycleMetrics(cycles, rows, templateActions).standard_ct_average : null;
+    const segments = await this.ds.getRepository(DecompositionSegment).find({
+      where: {
+        tenant_id: user.tenantId,
+        task_id: taskId,
+        station_id: stationId,
+        bol_version: dto.bol_version,
+        is_active: 1,
+      },
+    });
+    const segmented = aggregateStationSegments(cycles, rows, templateActions, segments);
+    const cycleCt = segmented?.standard_ct_average
+      ?? (cycles.length ? computeCycleMetrics(cycles, rows, templateActions).standard_ct_average : null);
     const ct = cycleCt === null
       ? rows.filter((row) => Number(row.outlier_flag) === 0)
         .reduce((sum, row) => sum + periodicUnitStandardTime(row, cycles), 0)

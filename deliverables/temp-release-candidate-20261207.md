@@ -128,7 +128,7 @@ deliverables/temp-release-candidate-20261207.md
 
 ## 发布阻塞与人工动作
 
-1. API 生产依赖审计仍为 1 High / 14 Moderate，Web 为 0；本清单不能作为安全门禁通过证明。已将 body-parser、file-type、lodash、multer、qs 固定到兼容修复版；剩余 High 为 `tar@7.5.24`，经 `typeorm -> sqlite3 -> node-gyp` 引入。该依赖链要求 `tar ^7`；尝试在 node-gyp 子树覆盖到 `tar 8.0.3` 后，源码构建在解析 Node headers 时失败（`TypeError: extract needs input or file`），已撤销覆盖。需等待上游兼容更新或评估其他升级路径；NestJS 主版本升级仍未获授权。
+1. 2026-12-08 复核依赖审计：API 完整依赖树为 6 High / 17 Moderate / 3 Low；`npm audit --omit=dev` 为 0 High / 13 Moderate / 0 Low。完整树中的 High 包括 `tar@7.5.24`（node-gyp 构建链）、`@nestjs/cli`、`glob`、`picomatch`、`tmp`。`tar@7.5.24` 仍是当前 `tar@7` 最新版；既往在 node-gyp 子树覆盖 `tar 8.0.3` 后源码构建报 `TypeError: extract needs input or file`，已撤销。此前将其归为“生产依赖 High”不准确：omit-dev 审计当前无 High；但完整依赖审计仍未通过，且用户明确拒绝 High 风险豁免，故发布仍 No-Go。未改依赖或放宽门禁；NestJS 主版本升级未获授权，需评估安全且兼容的完整树修复路径。
 2. 当前 `app/web/src/pages/AiSegmentPage.tsx` 的两个变更块都必须排除；应由人工审阅后的发布提交保持基线内容。不要通过重置整个工作树或覆盖用户更改来实现排除。
 3. 发布包无需代码签名；未签名本身不构成阻塞。
 4. 版本追溯门禁仍待 tag。按用户明确授权，当前变更已提交为 `e94c32b`；尚未打 tag，候选范围仍需人工审阅。

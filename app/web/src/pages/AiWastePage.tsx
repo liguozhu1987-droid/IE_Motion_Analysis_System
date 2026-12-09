@@ -10,6 +10,7 @@ import AiCallBanner from '../components/AiCallBanner';
 import AiWasteManualDialog from '../components/AiWasteManualDialog';
 import AiWasteAnalysisSetPanel from '../components/AiWasteAnalysisSetPanel';
 import AiWasteKbPanel from '../components/AiWasteKbPanel';
+import { defaultSourceLine } from '../sourceLine';
 import { getCurrentTaskId, taskRouteHref } from '../taskContext';
 
 const REVIEW_REASON_OPTIONS: { code: AiWasteReviewReasonCode; label: string }[] = [
@@ -224,13 +225,7 @@ export default function AiWastePage(
     api.elements(stationId, undefined, getCurrentTaskId() || undefined)
       .then((res) => {
         if (!alive) return;
-        const ai = res.elements.filter((e) => e.source === 'ai_assisted').length;
-        const manual = res.elements.length - ai;
-        let next: AiWasteElementSource;
-        if (ai === 0 && manual === 0) next = 'ai_assisted';
-        else if (ai > 0 && manual > 0) next = res.version_line === 'ai' ? 'ai_assisted' : 'manual';
-        else next = ai > 0 ? 'ai_assisted' : 'manual';
-        setSource(next);
+        setSource(defaultSourceLine(res.elements, res.version_line));
         setSourceReady(true);
       })
       .catch(() => {
@@ -839,7 +834,8 @@ export default function AiWastePage(
                               </button>
                               <button type="button" className="btn sm ghost"
                                 disabled={issueActionBusyId !== null}
-                                onClick={() => void reviewIssue(issue, 'rejected')}>
+                                onClick={() => void reviewIssue(issue, 'rejected')}
+                                title="判定该待复核问题识别不成立：必须选择原因并写入人工复核轨迹；状态会变为已忽略，不创建改善项。">
                                 不成立
                               </button>
                             </>
@@ -858,7 +854,7 @@ export default function AiWastePage(
                               </button>
                               <button type="button" className="btn sm ghost"
                                 disabled={issueActionBusyId !== null}
-                                title="忽略后不会创建改善项"
+                                title="不作成立/不成立判断，直接忽略；不记录复核原因，也不会创建改善项。"
                                 onClick={() => void ignoreIssue(issue)}>忽略问题</button>
                             </>
                           ) : <span className="muted">—</span>}

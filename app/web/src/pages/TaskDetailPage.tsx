@@ -47,6 +47,7 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
   const [showVaAnalysisExport, setShowVaAnalysisExport] = useState(false);
   const [showLcaAnalysisExport, setShowLcaAnalysisExport] = useState(false);
   const [showBolCurrentExport, setShowBolCurrentExport] = useState(false);
+  const [showStandardCycleExport, setShowStandardCycleExport] = useState(false);
   const [showCreateStation, setShowCreateStation] = useState(false);
   const [taskMembers, setTaskMembers] = useState<TaskMember[]>([]);
   const [memberCandidates, setMemberCandidates] = useState<TaskMemberCandidate[]>([]);
@@ -387,6 +388,7 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
         <div className="task-head-actions">
           <a className="btn ghost sm" href="#/tasks">返回任务列表</a>
           <button className="btn sm" onClick={() => setShowExport(true)}>系统多表分析导出</button>
+          <button className="btn sm" onClick={() => setShowStandardCycleExport(true)}>标准循环导出</button>
           {canReadImprovements && (
             <button className="btn sm" onClick={() => setShowVaAnalysisExport(true)}>VA/NVA分析导出</button>
           )}
@@ -486,13 +488,16 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
           {canEditMembers && (
             <div className="task-member-add">
               <SelectMenu ariaLabel="选择要纳入的工位" value={addSelected} onChange={setAddSelected}
-                options={[{ value: '', label: stationCandidatesLoading ? '加载工位…' : '选择本产线工位' }, ...stationOptions]}
+                options={[{ value: '', label: stationCandidatesLoading ? '加载工位…' : stationOptions.length === 0 ? '本产线暂无可纳入工位' : '选择本产线工位' }, ...stationOptions]}
                 disabled={stationCandidatesLoading || !!stationCandidatesError || stationOptions.length === 0 || busy} />
               <button className="btn sm" onClick={() => void addStation()} disabled={!addSelected || busy}>纳入任务</button>
               <button className="btn ghost sm" onClick={() => setShowCreateStation(true)}>新建工位</button>
             </div>
           )}
         </div>
+        {canEditMembers && !stationCandidatesLoading && !stationCandidatesError && stationOptions.length === 0 && (
+          <p className="muted">仅可纳入同租户、同产线且尚未关联到本任务的工位。请检查现有工位的产线归属。</p>
+        )}
         {stationCandidatesError && <div className="task-error-inline" role="alert">
           工位候选加载失败：{stationCandidatesError}。请刷新任务后重试。
         </div>}
@@ -624,6 +629,9 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
       <BatchExportDialog open={showExport} lineId={detail.line_id} stations={stations}
         lineAnalysis={lineAnalysis} lockedTaskId={taskId}
         onClose={() => setShowExport(false)} onDone={setMessage} />
+
+      <VaAnalysisExportDialog variant="standard" open={showStandardCycleExport} taskId={taskId} lineId={detail.line_id}
+        onClose={() => setShowStandardCycleExport(false)} onDone={setMessage} />
 
       <VaAnalysisExportDialog open={showVaAnalysisExport} taskId={taskId}
         onClose={() => setShowVaAnalysisExport(false)} onDone={setMessage} />

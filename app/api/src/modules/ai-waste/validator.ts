@@ -2,7 +2,7 @@
  * P3-9 浪费识别校验引擎（独立实现，不 import ai-suggest——边界铁律：
  * 两条 AI 线各自维护校验规则，避免一改全改的耦合）。
  *
- * WV9：沿用 WV8 的证据/结构契约，增加严格 JSON 输出格式约束。
+ * WV10：多循环只送单一标准循环（基准动作 + 周期作业，时长=样本平均），不再送各循环变体，减少重复输入 Token 与误合并。
  *
  * 输入：LLM 原始条目（数字字段已剥除——铁律②）。
  * 输出：浪费点 + 问题清单条目（数字全部服务端算）。
@@ -23,7 +23,7 @@ import {
   type WasteValidationDisposition,
 } from '../../core/rules/ai-waste-validation-policy';
 
-export const WASTE_PROMPT_VERSION = 'WV9';
+export const WASTE_PROMPT_VERSION = 'WV10';
 export const WASTE_NEEDS_CONFIRMATION = '待现场确认';
 
 /** 动态白名单入参 */

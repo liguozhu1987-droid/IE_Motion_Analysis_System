@@ -72,9 +72,12 @@ await build({
   // @xenova/transformers：浪费向量后端按需加载，缺失时由服务回退到关键词召回；
   // @nestjs 三个可选适配器：@nestjs/core 经 optionalRequire/loadPackage 惰性加载且 try/catch 兜底，
   // 本项目纯 HTTP 服务不启用 websockets/microservices，外置后运行期 require 失败即静默回落。
+  // @aws-sdk/client-s3：unzipper 0.12.x 的 s3_v3 惰性路径专用（函数内 require），ExcelJS 只走 Parse；
+  // 不安装该 SDK，外置后运行期不进入 S3 分支。
   external: [
     'ffmpeg-static',
     '@xenova/transformers',
+    '@aws-sdk/client-s3',
     '@nestjs/websockets/socket-module',
     '@nestjs/microservices/microservices-module',
     '@nestjs/microservices',

@@ -165,14 +165,14 @@ function parseHash(): Route {
   }
   /* v3.45：hash 不支持 query 的既定事实的修补——仅 ai-waste 分支拆 ?source=
      （工作台「前往浪费识别 →」链接带 source=manual 直达手工分解线页签）。
-     source 缺省/非法值回落 'ai_assisted'；其余路由分支行为逐字节不变。 */
+     仅显式合法 source 才覆盖页面按数据自动选择的默认线。 */
   if (page === 'ai-waste' && id) {
     const [sid, query] = id.split('?');
     const params = new URLSearchParams(query ?? '');
     const src = params.get('source');
     const taskId = params.get('task_id') || undefined;
-    const source: AiWasteElementSource = src === 'manual' ? 'manual' : 'ai_assisted';
-    return { page: 'ai-waste', id: decodeURIComponent(sid), source, ...(taskId ? { taskId } : {}) };
+    const source: AiWasteElementSource | undefined = src === 'manual' || src === 'ai_assisted' ? src : undefined;
+    return { page: 'ai-waste', id: decodeURIComponent(sid), ...(source ? { source } : {}), ...(taskId ? { taskId } : {}) };
   }
   return { page: 'stations' };
 }
@@ -314,7 +314,7 @@ function Shell() {
   const routeContextId = route.page === 'line-analysis' ? route.lineId
     : route.page === 'task-detail' ? route.id : routeStationId;
   const routeTaskId = route.page === 'task-detail' ? route.id : ('taskId' in route ? route.taskId ?? '' : '');
-  const taskNavigationId = route.page === 'task-detail' ? '' : routeTaskId;
+  const taskNavigationId = routeTaskId;
   useEffect(() => {
     if (!user || !taskNavigationId) {
       setTaskStationScopeState(null);
@@ -565,11 +565,7 @@ function Shell() {
             collapsed={treeCollapsed}
             onToggleCollapse={toggleCollapse}
             onSelectLine={(l) => { setSelectedLine(l); if (route.page !== 'stations') window.location.hash = '#/stations'; }}
-            onOpenStation={() => {
-              window.location.hash = routeTaskId
-                ? `#/tasks/${encodeURIComponent(routeTaskId)}`
-                : '#/my-workbench';
-            }}
+            onOpenStation={switchStation}
             canWrite={can('station:write')}
             onCreateStation={requestCreate}
           />
@@ -770,11 +766,7 @@ function Shell() {
             station={stationDetail}
             dash={route.page === 'dashboard' ? dashSummary : null}
             onOpenLine={openLine}
-            onOpenStation={() => {
-              window.location.hash = routeTaskId
-                ? `#/tasks/${encodeURIComponent(routeTaskId)}`
-                : '#/my-workbench';
-            }}
+            onOpenStation={switchStation}
             lineRow={taskNavigationId ? null : (linesSummary?.lines ?? []).find((l) => l.line_id === lineForPanel) ?? null}
             allowedStationIds={allowedTaskStationIds}
             company={linesSummary?.company}

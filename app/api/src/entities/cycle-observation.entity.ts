@@ -14,6 +14,8 @@ export class CycleObservation {
   @Column({ length: 16, default: 'normal' }) status: string;
   @Column({ type: 'int', default: 1 }) include_in_stats: number;
   @Column({ length: 256, nullable: true }) reason: string | null;
+  @Column({ length: 36, nullable: true }) segment_id: string | null;
+  @Column({ length: 36, nullable: true }) composite_sample_id: string | null;
   @Column({ length: 36, nullable: true }) cycle_template_id: string | null;
   @Column({ length: 32 }) created_by: string;
   @CreateDateColumn() created_at: Date;

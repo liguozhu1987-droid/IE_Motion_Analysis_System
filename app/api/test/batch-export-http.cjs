@@ -75,12 +75,12 @@ async function main() {
     console.log(`    服务端统计：${JSON.stringify(stats)} · 文件 ${buf.length} 字节 · 留档 ${recordId}`);
   });
 
-  await ok('读回 XLSX：恰好 6 张 sheet、Σ四桶=ΣST=CT、焦点表一致', async () => {
+  await ok('读回 XLSX：恰好 7 张 sheet、Σ四桶=ΣST=CT、焦点表一致', async () => {
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(buf);
-    assert.equal(wb.worksheets.length, 6);
+    assert.equal(wb.worksheets.length, 7);
     assert.deepEqual(wb.worksheets.map((w) => w.name),
-      ['00_封面', '01_工位汇总', '02_动作分解', '03_增值非增值分析', '04_动作分析', '99_说明']);
+      ['00_封面', '01_工位汇总', '02_动作分解', '03_增值非增值分析', '04_动作分析', '05_循环观测明细', '99_说明']);
     const s1 = wb.getWorksheet('01_工位汇总');
     const s3 = wb.getWorksheet('03_增值非增值分析');
     // 逐工位小计行：Σ四桶(E:H) = CT(I)
@@ -112,7 +112,7 @@ async function main() {
     assert.equal(res.status, 200);
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(Buffer.from(await res.arrayBuffer()));
-    assert.equal(wb.worksheets.length, 6);
+    assert.equal(wb.worksheets.length, 7);
   });
 
   /* ── v3.62 留档：列表 / 复下载 / 可见性 ─────────────────────────────── */
@@ -179,13 +179,14 @@ async function main() {
     assert.equal(res.status, 404);
   });
 
-  await ok('关闭 04 表 → 恰好 5 张 sheet（权限降级路径同构）', async () => {
+  await ok('关闭 04 表 → 恰好 6 张 sheet（权限降级路径同构）', async () => {
     const res = await fetch(`${BASE}/api/export/batch.xlsx?line_id=${encodeURIComponent(lineId)}&with_focus=0`, { headers: auth(token) });
     assert.equal(res.status, 200);
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(Buffer.from(await res.arrayBuffer()));
-    assert.equal(wb.worksheets.length, 5);
+    assert.equal(wb.worksheets.length, 6);
     assert.equal(wb.getWorksheet('04_动作分析'), undefined);
+    assert.ok(wb.getWorksheet('05_循环观测明细'), '05 表应保留');
   });
 
   await ok('单工位 CSV 导出回归：200 + UTF-8 BOM + 14 列表头', async () => {
@@ -211,7 +212,7 @@ async function main() {
     assert.equal(res.status, 200);
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(Buffer.from(await res.arrayBuffer()));
-    const expected = perms.includes('analysis:read') ? 6 : 5;
+    const expected = perms.includes('analysis:read') ? 7 : 6;
     assert.equal(wb.worksheets.length, expected);
     console.log(`    viewer1 analysis:read=${perms.includes('analysis:read')} → ${wb.worksheets.length} 张 sheet（期望 ${expected}）`);
   });
@@ -324,11 +325,11 @@ async function main() {
     taskWbBuf = Buffer.from(body);
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(taskWbBuf);
-    assert.equal(wb.worksheets.length, 6);
+    assert.equal(wb.worksheets.length, 7);
     const cover = wb.getWorksheet('00_封面');
     assert.ok(String(cover.getCell(7, 2).value).includes(taskB.task_no), '封面缺任务号');
     assert.ok(String(cover.getCell(8, 2).value).includes('2026-11-01') && String(cover.getCell(8, 2).value).includes('2026-11-05'), '封面缺时间段');
-    for (const name of ['01_工位汇总', '02_动作分解', '03_增值非增值分析', '04_动作分析']) {
+    for (const name of ['01_工位汇总', '02_动作分解', '03_增值非增值分析', '04_动作分析', '05_循环观测明细']) {
       assert.ok(String(wb.getWorksheet(name).getCell(2, 1).value).includes(taskB.task_no), `${name} 信息区缺任务号`);
     }
     const s = JSON.parse(res.headers.get('x-export-stats') || '{}');

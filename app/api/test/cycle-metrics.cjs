@@ -263,4 +263,21 @@ assert.equal(computeCycleMetrics(periodicCycles, [
   periodicCycle,
 ]).standard_ct_average, 4.61);
 
+// 回归：独立分解（各要素各自随机 cycle_action_key，描述一致）不应使标准 CT 坍缩
+const indepCycles = [
+  { cycle_id: 'i1', cycle_no: 1, start_ms: 0, end_ms: 10000, good_qty: 1, status: 'normal', include_in_stats: 1 },
+  { cycle_id: 'i2', cycle_no: 2, start_ms: 10000, end_ms: 20000, good_qty: 1, status: 'normal', include_in_stats: 1 },
+  { cycle_id: 'i3', cycle_no: 3, start_ms: 20000, end_ms: 30000, good_qty: 1, status: 'normal', include_in_stats: 1 },
+];
+const indepElements = indepCycles.flatMap((cycle, i) => [
+  { element_id: `${cycle.cycle_id}-1`, cycle_id: cycle.cycle_id, cycle_action_key: `ik-${i}-1`, seq: 1, start_ms: cycle.start_ms + 1000, dur_s: 5, std_time: 5, outlier_flag: 0, type: '拿取', hand: 'L', desc: '拿取零件', va_class: 'VA' },
+  { element_id: `${cycle.cycle_id}-2`, cycle_id: cycle.cycle_id, cycle_action_key: `ik-${i}-2`, seq: 2, start_ms: cycle.start_ms + 6000, dur_s: 8, std_time: 8, outlier_flag: 0, type: '放置', hand: 'L', desc: '放置零件', va_class: 'VA' },
+]);
+const indepAgg = aggregateCycleElements(indepElements, indepCycles);
+assert.equal(indepAgg.actions.length, 2, '独立分解应聚合为 2 个基准动作');
+assert.equal(indepAgg.actions.filter((action) => action.is_cycle_variation).length, 0);
+assert.equal(indepAgg.actions[0].std_time, 5);
+assert.equal(indepAgg.actions[1].std_time, 8);
+assert.equal(computeCycleMetrics(indepCycles, indepElements).standard_ct_average, 13);
+
 console.log('Cycle metrics: PASS');

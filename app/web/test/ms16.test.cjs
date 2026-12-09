@@ -4,7 +4,8 @@
  */
 const { buildAndRequire, makeReporter } = require('./ms-harness.cjs');
 const {
-  parseFormat, buildPreview, parseDescToFields, reachOptionsFor, EYE_REACH, BODY_REACH,
+  parseFormat, buildPreview, parseCustomActionDesc, parseDescToFields, reachOptionsFor, EYE_REACH, BODY_REACH,
+  CUSTOM_ACTION_FORMAT,
 } = buildAndRequire();
 const { ok, done } = makeReporter();
 
@@ -31,6 +32,14 @@ const chaiFields = parseFormat('拆 +对象 +包装方式', '拆');
 ok('拆 解析出 对象/包装方式', chaiFields.map(f=>f.name).join('/') === '对象/包装方式');
 const chaiBack = parseDescToFields('拆 +对象 +包装方式', '拆', '拆 密封袋 热封口撕开');
 ok('拆 反解析对象+包装方式', chaiBack.values.对象 === '密封袋' && chaiBack.values.包装方式 === '热封口撕开', JSON.stringify(chaiBack));
+
+// ---- 自定义动作：保留「其他」统计类型，描述按动作+对象+位置+距离组织 ----
+const customFields = parseFormat(CUSTOM_ACTION_FORMAT, '蘸');
+const customDesc = buildPreview('蘸', customFields, {对象:'夹子',位置:'胶杯',距离:'15mm'}, '');
+ok('自定义动作结构化预览', customDesc === '蘸 夹子 于 胶杯 15mm');
+const customBack = parseCustomActionDesc(customDesc);
+ok('自定义动作反解析', customBack?.action === '蘸' && customBack.values.对象 === '夹子' && customBack.values.位置 === '胶杯' && customBack.values.距离 === '15mm', JSON.stringify(customBack));
+ok('其他类型原描述不误判为自定义动词', parseCustomActionDesc('其他 手工补充说明') === null);
 
 // ---- 等待：设备动作+原因 ----
 const waitFields = parseFormat('等待 +设备动作 +原因', '等待');

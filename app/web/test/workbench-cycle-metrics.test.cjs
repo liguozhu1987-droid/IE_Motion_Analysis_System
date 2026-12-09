@@ -49,6 +49,18 @@ try {
   assert.equal(result.rnva, 1.15);
   assert.equal(result.nva, 2.88);
 
+  // 回归：独立分解（每个要素各自随机 cycle_action_key，描述一致）不应使标准 CT 坍缩
+  const indepCycles = [1, 2, 3].map((i) => ({
+    cycle_id: `indep-c${i}`, cycle_no: i, start_ms: (i - 1) * 40000,
+    good_qty: 1, status: 'normal', include_in_stats: true,
+  }));
+  const indepActions = indepCycles.flatMap((c, i) => [
+    { key: `${c.cycle_id}-1`, cycle_id: c.cycle_id, cycle_action_key: `key-${i}-1`, seq: 1, start_ms: c.start_ms + 1000, dur_s: 5, rating: 1, allowance: 0, hand: 'R', type: '拿取', desc: '拿取遮阳布', va_class: 'VA', outlier_flag: 0 },
+    { key: `${c.cycle_id}-2`, cycle_id: c.cycle_id, cycle_action_key: `key-${i}-2`, seq: 2, start_ms: c.start_ms + 6000, dur_s: 8, rating: 1, allowance: 0, hand: 'R', type: '放置', desc: '放置遮阳布', va_class: 'VA', outlier_flag: 0 },
+  ]);
+  const indepResult = calculateWorkbenchStandardBreakdown(indepCycles, indepActions, []);
+  assert.ok(Math.abs(indepResult.ct - 13) < 0.01, `独立分解 CT 应≈13，实际 ${indepResult.ct}`);
+
   const outlierCycles = [1, 2, 1, 2, 1, 2].map((goodQty, index) => ({
     cycle_id: `outlier-${index + 1}`,
     cycle_no: index + 1,

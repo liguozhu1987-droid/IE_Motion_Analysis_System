@@ -98,7 +98,7 @@ const reviewPolicy = {
   ),
 };
 
-assert.equal(WASTE_PROMPT_VERSION, 'WV9');
+assert.equal(WASTE_PROMPT_VERSION, 'WV10');
 assert.equal(FAIL_CLOSED_WASTE_VALIDATION_POLICY.thresholds.issuesTotalMax, 24);
 assert.equal(FAIL_CLOSED_WASTE_VALIDATION_POLICY.thresholds.issueElementsPerProblemRecommendedMax, 3);
 assert(FAIL_CLOSED_WASTE_VALIDATION_POLICY.issueGranularity.splitDimensions.includes('方向/角度'));
@@ -275,7 +275,7 @@ assert.match(missingElement.batchBlocked, /全要素分析覆盖不完整/);
 const missingDimension = issue([1, 2, 3], '动作浪费', 'S');
 delete missingDimension.five_w.improvement_dimensions.tools;
 const incomplete = checkWastePayload([], [missingDimension], ctx);
-assert.match(incomplete.batchBlocked, /WV9 缺少完整分析字段/);
+assert.match(incomplete.batchBlocked, /WV10 缺少完整分析字段/);
 
 const unanchored = issue([1], '持住', 'E', 'D');
 unanchored.five_w.evidence = '仅凭感觉认为动作可能存在浪费';
@@ -307,7 +307,7 @@ const vaElimination = checkWastePayload([], [
   issue([2], '搬运', 'E', 'D'),
   issue([3], '动作浪费', 'S'),
 ], ctx);
-assert.match(vaElimination.batchBlocked, /WV9/);
+assert.match(vaElimination.batchBlocked, /WV10/);
 assert.match(vaElimination.batchBlocked, /全要素分析覆盖不完整/);
 assert(vaElimination.trace.some((entry) => entry.rule === 'W2.1' && entry.hit));
 
@@ -425,7 +425,7 @@ assert.equal(ref(1, 'E', 'D'), 4);
 assert.equal(ref(3, 'S', 'A'), 0);
 assert.equal(ref(3, 'S', 'D'), 2);
 
-console.log('AI waste analysis WV9: PASS');
+console.log('AI waste analysis WV10: PASS');
 
 void (async () => {
   const { AiWasteService } = require('../dist/src/modules/ai-waste/ai-waste.service.js');

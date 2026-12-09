@@ -1,6 +1,51 @@
 import type { BucketResolver, TimeBucket } from './time-buckets';
 import type { CycleMetrics, CycleActionVariation, UnobservedCycleTemplateAction } from '../elements/cycle-metrics';
 
+/** 05_循环观测明细 一行：一次循环内的一条动作原始观测（不做统计聚合）。
+ *  异常/未纳入统计的循环照原样保留，仅从 02/03 的统计口径剔除。 */
+export interface CycleObservationRow {
+  /** 仅用于异常判定与追溯，不写入 Excel */
+  elementId: string;
+  stationId: string;
+  segmentNo: number | null;
+  segmentName: string | null;
+  cycleNo: number;
+  /** 循环起止与时长（秒），来源 t_cycle_observation.start_ms / end_ms */
+  cycleStartS: number;
+  cycleEndS: number;
+  cycleDurationS: number;
+  cycleStatus: string;
+  includedInStats: boolean;
+  goodQty: number;
+  cycleReason: string | null;
+  seq: number;
+  /** 动作起点（秒，start_ms÷1000）与观测时长（秒，未乘评比宽放）；无动作观测时为 null */
+  actionStartS: number | null;
+  actionDurS: number | null;
+  hand: string;
+  type: string;
+  desc: string;
+  /** 人工异常 / 统计异常 / 循环未纳入统计 / 无动作观测；空串表示正常 */
+  outlierLabel: string;
+  outlierReason: string | null;
+}
+
+export interface SegmentExportRow {
+  stationId: string;
+  segmentId: string;
+  segmentNo: number;
+  segmentName: string;
+  segmentKind: string;
+  includeInCt: boolean;
+  actionCount: number;
+  sampleCount: number;
+  totalGoodQty: number;
+  averageBatchCt: number | null;
+  observedCtAverage: number | null;
+  standardCtAverage: number;
+  cv: number | null;
+}
+
 /** 单个工位在导出中的全部派生数据（事实层 + 分类层，不落库） */
 export interface StationExportRow {
   stationId: string;
@@ -21,6 +66,10 @@ export interface StationExportRow {
   cycleMetrics?: CycleMetrics | null;
   cycleActionVariations?: CycleActionVariation[];
   unobservedTemplateActions?: UnobservedCycleTemplateAction[];
+  /** 05_循环观测明细：逐循环逐动作的原始读数（含异常/未纳入统计循环） */
+  cycleObservations?: CycleObservationRow[];
+  /** 多视频作业段的独立样本口径；段间样本不合并为单一 CV。 */
+  workSegments?: SegmentExportRow[];
   wastes: any[];
   /** 本工位四类时间合计（仅有效要素） */
   buckets: Record<TimeBucket, number>;

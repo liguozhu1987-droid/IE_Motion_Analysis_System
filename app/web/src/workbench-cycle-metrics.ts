@@ -255,11 +255,12 @@ export function calculateWorkbenchStandardBreakdown(
   for (const entry of entries) {
     if (entry.key) continue;
     const matches = explicitBySignature.get(entry.signature);
-    entry.key = entry.explicitKey
-      ? `slot:${entry.explicitKey}`
-      : matches?.size === 1
-        ? `slot:${[...matches][0]}`
-        : `legacy:${entry.signature}`;
+    // 仅当同一 signature（类型+手别+来源+描述+循环内次序）跨循环唯一映射到同一个
+    // explicitKey 时，才把它当作可靠的共享槽位键（复制循环场景）；否则回落到描述级
+    // legacy 键，让独立分解的循环也能按描述对齐，避免随机 cycle_action_key 短路描述匹配。
+    entry.key = matches?.size === 1
+      ? `slot:${[...matches][0]}`
+      : `legacy:${entry.signature}`;
   }
 
   outliers += markStatisticalOutliers(entries);

@@ -7,7 +7,7 @@ import { AuditService } from '../../audit/audit.service';
 import { BatchExportQueryDto } from './batch-export.dto';
 import { BatchExportService } from './batch-export.service';
 import { ExportArchiveService } from './export-archive.service';
-import { buildWorkbook } from './workbook';
+import { buildStandardCycleWorkbook, buildWorkbook } from './workbook';
 import { fileStamp } from './format';
 
 /**
@@ -83,7 +83,7 @@ export class BatchExportController {
       stations: model.meta.stationCount,
       elements: model.meta.activeElementCount,
       focus: model.meta.focusCount,
-      sheets: model.options.withFocus ? 6 : 5,
+      sheets: model.options.withFocus ? 7 : 6,
     }));
     if (record) res.setHeader('X-Export-Record-Id', record.record_id);
 
@@ -101,7 +101,64 @@ export class BatchExportController {
         {
           task_id: model.meta.taskId ?? null,
           task_no: model.meta.taskNo ?? null,
-          sheets: model.options.withFocus ? 6 : 5,
+          sheets: model.options.withFocus ? 7 : 6,
+          station_count: model.meta.stationCount,
+          element_count: model.meta.activeElementCount,
+          line_id: model.meta.lineId,
+        },
+        String((req as any)?.ip ?? ''),
+        model.meta.taskId ?? null,
+      );
+    } catch { /* 审计失败不阻断导出 */ }
+
+    return new StreamableFile(buffer);
+  }
+
+  /**
+   * 单一标准循环独立导出：复用 buildModel 取数与三级校验，只输出基准动作 + 周期作业一张 sheet。
+   * 与 batch.xlsx 同构（认证、element:read、逐工位可见性、Cache-Control: no-store），但不留档。
+   */
+  @Get('standard-cycle.xlsx')
+  @RequirePermission('element:read')
+  async exportStandardCycle(
+    @Query() q: BatchExportQueryDto,
+    @CurrentUser() user: AuthUser,
+    @Res({ passthrough: true }) res: Response,
+    @Req() req: AuthedRequest,
+  ): Promise<StreamableFile> {
+    const model = await this.service.buildModel(q, user);
+    const buffer = await buildStandardCycleWorkbook(model);
+
+    const safeLine = String(model.meta.lineId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32);
+    const safeTask = model.meta.taskNo
+      ? `${String(model.meta.taskNo).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32)}_${model.meta.periodStart.replace(/-/g, '')}`
+      : '';
+    const stem = [safeTask, safeLine].filter(Boolean).join('_');
+    const stamp = fileStamp(model.meta.exportedAt);
+    const asciiName = `Standard_Cycle_${stem}_${stamp}.xlsx`;
+    const cnName = `标准循环_${stem}_${stamp}.xlsx`;
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition',
+      `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(cnName)}`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Length', String(buffer.length));
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, X-Export-Stats');
+    res.setHeader('X-Export-Stats', JSON.stringify({
+      stations: model.meta.stationCount,
+      elements: model.meta.activeElementCount,
+    }));
+
+    try {
+      this.audit.record(
+        user,
+        'export_standard_cycle_xlsx',
+        't_batch_export_record',
+        null,
+        null,
+        {
+          task_id: model.meta.taskId ?? null,
+          task_no: model.meta.taskNo ?? null,
           station_count: model.meta.stationCount,
           element_count: model.meta.activeElementCount,
           line_id: model.meta.lineId,

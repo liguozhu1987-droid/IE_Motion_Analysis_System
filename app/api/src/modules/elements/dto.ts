@@ -22,6 +22,8 @@ export class ElementItemDto {
   /** 来源：manual（默认）/ ai_assisted（AI 切分接受）。逐条透传，统计采纳率 */
   @IsOptional() @IsString() source?: 'manual' | 'ai_assisted';
   @IsOptional() @IsString() @MaxLength(36) cycle_id?: string;
+  @IsOptional() @IsString() @MaxLength(36) segment_id?: string;
+  @IsOptional() @IsString() @MaxLength(64) video_id?: string | null;
   @IsOptional() @IsString() @MaxLength(36) cycle_action_key?: string;
   @IsOptional() @IsString() @MaxLength(36) template_element_id?: string;
   @IsOptional() @IsIn(['cycle', 'periodic']) activity_kind?: 'cycle' | 'periodic';
@@ -39,8 +41,27 @@ export class CycleObservationDto {
   @IsBoolean() include_in_stats!: boolean;
   @IsOptional() @IsString() @MaxLength(256) reason?: string;
   @IsOptional() @IsString() @MaxLength(36) cycle_template_id?: string;
+  @IsOptional() @IsString() @MaxLength(36) segment_id?: string;
   @IsOptional() @IsString() @MaxLength(128) template_name?: string;
   @IsOptional() @IsIn(['normal', 'variant']) template_kind?: string;
+}
+
+export class WorkSegmentDto {
+  @IsOptional() @IsString() @MaxLength(36) segment_id?: string;
+  @IsInt() @Min(1) segment_no!: number;
+  @IsString() @MaxLength(128) segment_name!: string;
+  @IsIn(['per_piece', 'per_batch']) segment_kind!: 'per_piece' | 'per_batch';
+  @IsOptional() @IsString() @MaxLength(64) video_id?: string | null;
+  @IsOptional() @IsBoolean() is_required?: boolean;
+  @IsOptional() @IsBoolean() include_in_ct?: boolean;
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => CycleObservationDto)
+  cycles!: CycleObservationDto[];
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ElementItemDto)
+  elements!: ElementItemDto[];
 }
 
 /** Phase 3 / D1：可选任务上下文。不传 → 服务端 resolveTaskId 自动继承 / legacy 回落 */
@@ -62,10 +83,16 @@ export class SubmitElementsDto extends TaskScopedDto {
   @ValidateNested({ each: true })
   @Type(() => CycleObservationDto)
   cycles?: CycleObservationDto[];
+  @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => ElementItemDto)
-  elements!: ElementItemDto[];
+  elements?: ElementItemDto[];
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => WorkSegmentDto)
+  segments?: WorkSegmentDto[];
 }
 
 export class ImportCsvDto extends TaskScopedDto {

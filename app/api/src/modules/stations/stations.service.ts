@@ -17,6 +17,8 @@ import { CycleTemplate } from '../../entities/cycle-template.entity';
 import { CycleTemplateElement } from '../../entities/cycle-template-element.entity';
 import { computeCycleMetrics, periodicUnitStandardTime } from '../elements/cycle-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
+import { DecompositionSegment } from '../../entities/decomposition-segment.entity';
+import { aggregateStationSegments } from '../elements/segment-metrics';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -679,10 +681,25 @@ export class StationsService {
       })
       : [];
     const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
+    const segments = taskId
+      ? await this.ds.getRepository(DecompositionSegment).find({
+        where: {
+          tenant_id: s.tenant_id,
+          task_id: taskId,
+          station_id: stationId,
+          bol_version: targetVersion,
+          is_active: 1,
+        },
+        order: { segment_no: 'ASC' },
+      })
+      : [];
+    const segmented = aggregateStationSegments(cycles, rows, templateActions, segments);
     const cycleCt = cycles.length ? computeCycleMetrics(cycles, rows, templateActions).standard_ct_average : null;
-    const ct = cycles.length
-      ? Number(cycleCt ?? 0)
-      : round2(rows.reduce((sum, row) => sum + periodicUnitStandardTime(row, cycles), 0));
+    const ct = segmented
+      ? segmented.standard_ct_average
+      : cycles.length
+        ? Number(cycleCt ?? 0)
+        : round2(rows.reduce((sum, row) => sum + periodicUnitStandardTime(row, cycles), 0));
     await this.repo.update({ station_id: stationId }, { ct, updated_by: operator, updated_at: new Date() });
     if (taskId) {
       await this.ds.getRepository('t_task_station').update(
@@ -736,11 +753,30 @@ export class StationsService {
             bol_version: In(cycleVersions),
           } as any,
         }) as any[];
+        const segmentRows = await this.ds.getRepository(DecompositionSegment).find({
+          where: {
+            tenant_id: s.tenant_id,
+            task_id: scopeTaskId,
+            station_id: stationId,
+            bol_version: In(cycleVersions),
+            is_active: 1,
+          },
+        });
         for (const version of cycleVersions) {
           const versionCycles = cycleRows.filter((cycle) => Number(cycle.bol_version) === version);
           const versionElements = elementRows.filter((element) => Number(element.bol_version) === version && Number(element.outlier_flag) === 0);
           const row = byVer.get(version);
-          if (row) row.ct = computeCycleMetrics(versionCycles, versionElements, templateActions).standard_ct_average ?? 0;
+          if (row) {
+            const segmented = aggregateStationSegments(
+              versionCycles,
+              versionElements,
+              templateActions,
+              segmentRows.filter((segment) => Number(segment.bol_version) === version),
+            );
+            row.ct = segmented?.standard_ct_average
+              ?? computeCycleMetrics(versionCycles, versionElements, templateActions).standard_ct_average
+              ?? 0;
+          }
         }
       }
     }

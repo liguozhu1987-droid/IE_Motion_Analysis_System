@@ -9,6 +9,7 @@ import { AiUsageEvent } from '../../entities/ai-usage-event.entity';
 import { AuditLog } from '../../entities/audit-log.entity';
 import { BatchExportRecord } from '../../entities/batch-export-record.entity';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
+import { DecompositionSegment } from '../../entities/decomposition-segment.entity';
 import { TaskStation } from '../../entities/task-station.entity';
 import { TaskMember } from '../../entities/task-member.entity';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
@@ -51,7 +52,7 @@ import { SystemFeedback } from '../../modules/system-feedback/system-feedback.en
  * 显式数组在 dev（node 直跑 dist）与 SEA 两种形态下行为完全一致。
  */
 export const ENTITIES = [
-  AiTask, AiUsageEvent, AuditLog, BatchExportRecord, DecompositionTask, TaskStation, TaskMember,
+  AiTask, AiUsageEvent, AuditLog, BatchExportRecord, DecompositionTask, DecompositionSegment, TaskStation, TaskMember,
   CycleObservation, CycleTemplate, CycleTemplateElement,
   StationCollaborator, LineShare, Element, Improvement, ImprovementCase, Line,
   PasswordReset, Project, Role, Permission, UserRole, RolePermission, RefreshToken,

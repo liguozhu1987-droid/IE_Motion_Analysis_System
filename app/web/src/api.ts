@@ -402,6 +402,7 @@ export interface Element {
   source?: 'manual' | 'ai_assisted';
   cycle_id?: string | null;
   cycle_action_key?: string | null;
+  segment_id?: string | null;
   template_element_id?: string | null;
   activity_kind?: 'cycle' | 'periodic';
   frequency_qty?: number;
@@ -412,6 +413,18 @@ export interface CycleObservation {
   bol_version: number; cycle_no: number; good_qty: number; start_ms: number; end_ms: number;
   status: 'normal' | 'abnormal' | 'incomplete' | 'variant';
   include_in_stats: number; reason: string | null; cycle_template_id: string | null;
+  segment_id?: string | null;
+}
+export interface WorkSegmentRecord {
+  segment_id: string;
+  segment_no: number;
+  segment_name: string;
+  segment_kind: 'per_piece' | 'per_batch';
+  video_id: string | null;
+  is_required: number | boolean;
+  include_in_ct: number | boolean;
+  cycles: CycleObservation[];
+  elements: Element[];
 }
 export interface CycleTemplateElement {
   template_element_id: string; cycle_template_id: string; step_no: number;
@@ -940,6 +953,7 @@ export const api = {
   elements: (id: string, version?: number, taskId?: string | null) => get<{
     station_id: string; version: number; current_version: number; elements: Element[];
     cycles?: CycleObservation[];
+    segments?: WorkSegmentRecord[];
     /** 当前版本的线（ai/manual）与线内编号（前端显示 M-01 / A-01） */
     version_line: 'manual' | 'ai'; line_version: number; versions: StationVersion[];
   }>(
@@ -1062,6 +1076,13 @@ export const api = {
     const qs = new URLSearchParams({ task_id: p.task_id });
     if (p.stations?.length) qs.set('stations', p.stations.join(','));
     return downloadFile(`/export/bol-current.xlsx?${qs.toString()}`, 'BOL汇总表.xlsx', signal, true);
+  },
+  /** 单一标准循环独立导出：基准动作 + 周期作业一张 sheet（多循环已聚合为单一代表循环） */
+  exportStandardCycleXlsx: (p: { line_id: string; task_id?: string | null; stations?: string[] }, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ line_id: p.line_id });
+    if (p.task_id) qs.set('task_id', p.task_id);
+    if (p.stations?.length) qs.set('stations', p.stations.join(','));
+    return downloadFile(`/export/standard-cycle.xlsx?${qs.toString()}`, '标准循环.xlsx', signal, true);
   },
   /** v3.62 留档：历史导出列表（本人 ∪ 全权角色可见；每行含统计与复下载状态） */
   listBatchExportRecords: (limit = 10) =>
@@ -1977,27 +1998,40 @@ export function parseValidationTrace(t: AiSuggestion['validation_trace']): unkno
   try { return JSON.parse(t); } catch { return t; }
 }
 
+export interface SubmitCyclePayload {
+  cycle_id: string; cycle_no: number; start_ms: number; end_ms: number;
+  good_qty: number;
+  status: 'normal' | 'abnormal' | 'incomplete' | 'variant';
+  include_in_stats: boolean; reason?: string; cycle_template_id?: string;
+  template_name?: string; template_kind?: 'normal' | 'variant';
+}
+export interface SubmitElementPayload {
+  seq: number; start_ms: number; dur_s: number; hand: string; type: string; desc: string;
+  va_class: string; outlier_flag: number; outlier_reason: string; rating: number; allowance: number;
+  source?: 'manual' | 'ai_assisted';
+  cycle_id?: string;
+  cycle_action_key?: string;
+  template_element_id?: string;
+}
+
 export interface SubmitPayload {
   /** Phase 3 / D1：可选任务上下文；不传由服务端自动继承 / legacy 回落 */
   task_id?: string;
   bol_version?: number; cycle_count: number; cv: number; video_id?: string | null;
   sample_override_reason?: string;
-  cycles?: {
-    cycle_id: string; cycle_no: number; start_ms: number; end_ms: number;
-    good_qty: number;
-    status: 'normal' | 'abnormal' | 'incomplete' | 'variant';
-    include_in_stats: boolean; reason?: string; cycle_template_id?: string;
-    template_name?: string; template_kind?: 'normal' | 'variant';
+  cycles?: SubmitCyclePayload[];
+  segments?: {
+    segment_id?: string;
+    segment_no: number;
+    segment_name: string;
+    segment_kind: 'per_piece' | 'per_batch';
+    video_id?: string | null;
+    is_required?: boolean;
+    include_in_ct?: boolean;
+    cycles: SubmitCyclePayload[];
+    elements: SubmitElementPayload[];
   }[];
-  elements: {
-    seq: number; start_ms: number; dur_s: number; hand: string; type: string; desc: string;
-    va_class: string; outlier_flag: number; outlier_reason: string; rating: number; allowance: number;
-    /** v3.33 来源溯源：'ai_assisted' = AI 候选接受而来；缺省视为 manual */
-    source?: 'manual' | 'ai_assisted';
-    cycle_id?: string;
-    cycle_action_key?: string;
-    template_element_id?: string;
-  }[];
+  elements: SubmitElementPayload[];
 }
 
 /* ───────────────── P3-9 浪费识别+改善问题清单（AI 自动分解线专用） ───────────────── */

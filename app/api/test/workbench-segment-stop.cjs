@@ -15,7 +15,9 @@ const WEB = process.env.WEB_URL || 'http://127.0.0.1:3102';
 const OUT = process.env.ISOLATED_ARTIFACT_DIR
   ? path.join(process.env.ISOLATED_ARTIFACT_DIR, 'WB-segment-stop-report.json')
   : path.resolve(__dirname, '../../../deliverables/WB-segment-stop-report.json');
-const VIDEO = path.resolve(__dirname, '../../web/test-fixtures/aiseg-8s.mp4');
+const VIDEO = process.env.WB_TEST_VIDEO
+  ? path.resolve(process.env.WB_TEST_VIDEO)
+  : path.resolve(__dirname, '../../web/test-fixtures/aiseg-8s.mp4');
 const CHROME = process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const START_MS = 1800; // PF-ST001 seq2：start=1.8s，dur_s=2.05s
 const END_MS = 3850;
@@ -33,6 +35,7 @@ function guard() {
 
 (async () => {
   guard();
+  if (!fs.existsSync(VIDEO)) throw new Error(`视频测试夹具不存在: ${VIDEO}（可通过 WB_TEST_VIDEO 指定）`);
   const loginResponse = await fetch(BASE + '/auth/login', {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ username: 'admin', password: '123456' }),
@@ -59,13 +62,26 @@ function guard() {
     }, login.refreshToken);
     await page.goto(`${WEB}/?segment-stop=${Date.now()}#/workbench/PF-ST001`, { waitUntil: 'networkidle0', timeout: 60000 });
     await page.waitForSelector('.tl-lane .block', { timeout: 60000 });
-    const input = await page.$('.wb-top-acts input[type="file"]');
-    if (!input) throw new Error('未找到视频文件输入框');
-    await input.uploadFile(VIDEO);
+    const playerLoad = await page.$('.wb-drop');
+    if (!playerLoad) throw new Error('未找到播放器内的载入视频入口');
+    const toolbarText = await page.$eval('.wb-topbar', (el) => el.textContent || '');
+    if (toolbarText.includes('复用动作要素') || toolbarText.includes('识别浪费（手工线）')) {
+      throw new Error('顶栏仍显示可从工具箱/工位页签调用的重复快捷按钮');
+    }
+    if (await page.$('.wb-top-acts input[type="file"]')) {
+      throw new Error('未载入视频时顶栏仍显示重复的文件选择入口');
+    }
+    const [fileChooser] = await Promise.all([
+      page.waitForFileChooser(),
+      playerLoad.click(),
+    ]);
+    await fileChooser.accept([VIDEO]);
     await page.waitForFunction(() => {
       const v = document.querySelector('.wb-screen video');
       return v && v.readyState >= 2 && v.duration >= 2;
     }, { timeout: 30000 });
+    const replaceVideo = await page.$('.wb-top-acts input[type="file"]');
+    if (!replaceVideo) throw new Error('视频载入后未显示“更换视频”入口');
 
     const secondHandle = await page.evaluateHandle(() => [...document.querySelectorAll('.tl-lane .block')]
       .find((b) => b.querySelector('.blk-seq')?.textContent?.trim() === '#2'));

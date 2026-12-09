@@ -312,8 +312,11 @@ export class AiWasteService {
         high_cv_min_cycles: Number(policyJson?.high_cv_min_cycles),
       });
     }
+    // 仅保留「标准循环」的基准动作与周期作业：多循环经 aggregateCycleElements 已聚合为
+    // 单一代表循环（时长=样本平均），is_cycle_variation 的动作是其它循环的偶发变体，
+    // 不再送给 LLM，避免重复内容被误合并、也省输入 Token。
     let elements = all.filter((el: any) =>
-      Number(el.outlier_flag) === 0 && el.source === source);
+      Number(el.outlier_flag) === 0 && el.source === source && el.is_cycle_variation !== true);
     let selectedOutliers = all.filter((el: any) => Number(el.outlier_flag) === 1);
     let cycleSelection: { cycle_no: number; available_cycles: number } | null = null;
     if (cycleRows.length > 0) {

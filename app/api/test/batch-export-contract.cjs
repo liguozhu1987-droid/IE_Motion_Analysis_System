@@ -12,7 +12,7 @@ const path = require('node:path');
 const ExcelJS = require('exceljs');
 
 const DIST = path.resolve(__dirname, '..', 'dist', 'src', 'modules', 'batch-export');
-const { buildWorkbook, SHEETS } = require(path.join(DIST, 'workbook.js'));
+const { buildWorkbook, buildStandardCycleWorkbook, SHEETS } = require(path.join(DIST, 'workbook.js'));
 const { bucketOf, bucketTable, makeBucketResolver } = require(path.join(DIST, 'time-buckets.js'));
 
 let passed = 0;
@@ -142,8 +142,8 @@ async function main() {
 
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(buf);
-  ok('恰好 6 张 sheet，名称固定、无非法字符、无 ~n 去重', () => {
-    assert.equal(wb.worksheets.length, 6);
+  ok('恰好 8 张 sheet，名称固定、无非法字符、无 ~n 去重', () => {
+    assert.equal(wb.worksheets.length, 8);
     assert.deepEqual(wb.worksheets.map((w) => w.name), [...SHEETS]);
     for (const w of wb.worksheets) {
       assert.ok(w.name.length <= 31);
@@ -381,10 +381,89 @@ async function main() {
   const bufNoFocus = await buildWorkbook(makeModel(false));
   const wb2 = new ExcelJS.Workbook();
   await wb2.xlsx.load(bufNoFocus);
-  ok('关闭 04 表时恰好 5 张 sheet 且仍保留其余 5 张', () => {
-    assert.equal(wb2.worksheets.length, 5);
+  ok('关闭 04 表时恰好 7 张 sheet 且保留 05 原始观测表', () => {
+    assert.equal(wb2.worksheets.length, 7);
     assert.deepEqual(wb2.worksheets.map((w) => w.name),
-      ['00_封面', '01_工位汇总', '02_动作分解', '03_增值非增值分析', '99_说明']);
+      ['00_封面', '01_工位汇总', '02_动作分解', '03_增值非增值分析', '05_循环观测明细', '06_作业段汇总', '99_说明']);
+  });
+
+  const observationModel = makeModel(false);
+  observationModel.stations[0].cycleObservations = [
+    { elementId: 'S1-E1', stationId: 'L01-ST01', segmentNo: 1, segmentName: '左侧焊接', cycleNo: 1, cycleStartS: 0, cycleEndS: 10,
+      cycleDurationS: 10, cycleStatus: '正常', includedInStats: true, goodQty: 1, cycleReason: null,
+      seq: 1, actionStartS: 0.5, actionDurS: 2.3, hand: 'R', type: '装配', desc: '装配外壳于工装',
+      outlierLabel: '', outlierReason: null },
+    { elementId: 'S1-E2', stationId: 'L01-ST01', segmentNo: 1, segmentName: '左侧焊接', cycleNo: 1, cycleStartS: 0, cycleEndS: 10,
+      cycleDurationS: 10, cycleStatus: '正常', includedInStats: true, goodQty: 1, cycleReason: null,
+      seq: 2, actionStartS: 3.1, actionDurS: 1.2, hand: 'R', type: '机器自动', desc: '设备自动压合',
+      outlierLabel: '人工异常', outlierReason: '读数异常' },
+    { elementId: 'S1-E3', stationId: 'L01-ST01', segmentNo: 2, segmentName: '右侧焊接', cycleNo: 2, cycleStartS: 10, cycleEndS: 25,
+      cycleDurationS: 15, cycleStatus: '异常(abnormal)', includedInStats: false, goodQty: 1,
+      cycleReason: '换料停顿', seq: 3, actionStartS: 12, actionDurS: 4, hand: 'R', type: '移物',
+      desc: '移物料架至工位', outlierLabel: '非标准循环(abnormal)', outlierReason: '换料停顿' },
+  ];
+  const observationBuffer = await buildWorkbook(observationModel);
+  const observationWb = new ExcelJS.Workbook();
+  await observationWb.xlsx.load(observationBuffer);
+  ok('05 表：逐循环起止/时长/异常标记，异常与未纳入统计循环照原样保留', () => {
+    const ws = observationWb.getWorksheet('05_循环观测明细');
+    assert.ok(ws, '缺少 05_循环观测明细');
+    assert.equal(ws.getRow(4).values.length - 1, 18);
+    assert.equal(ws.getCell(5, 1).value, 'L01-ST01');
+    assert.equal(Number(ws.getCell(5, 3).value), 0);
+    assert.equal(Number(ws.getCell(5, 4).value), 10);
+    assert.equal(Number(ws.getCell(5, 5).value), 10);
+    assert.equal(ws.getCell(5, 7).value, '是');
+    assert.equal(Number(ws.getCell(5, 11).value), 0.5);
+    assert.equal(ws.getCell(6, 15).value, '人工异常');
+    assert.equal(ws.getCell(6, 16).value, '读数异常');
+    // 第 7 行：循环 2 未纳入统计，原样保留并打标
+    assert.equal(Number(ws.getCell(7, 2).value), 2);
+    assert.equal(ws.getCell(7, 7).value, '否');
+    assert.equal(ws.getCell(7, 9).value, '换料停顿');
+    assert.equal(ws.getCell(7, 15).value, '非标准循环(abnormal)');
+    assert.equal(ws.getCell(5, 17).value, 1);
+    assert.equal(ws.getCell(5, 18).value, '左侧焊接');
+  });
+
+  const segmentModel = makeModel(false);
+  segmentModel.stations[0].workSegments = [
+    { stationId: 'L01-ST01', segmentId: 'seg-left', segmentNo: 1, segmentName: '左侧焊接',
+      segmentKind: 'per_batch', includeInCt: true, actionCount: 8, sampleCount: 10, totalGoodQty: 10,
+      averageBatchCt: 80, observedCtAverage: 8, standardCtAverage: 7.5, cv: 0.1 },
+    { stationId: 'L01-ST01', segmentId: 'seg-right', segmentNo: 2, segmentName: '右侧焊接',
+      segmentKind: 'per_batch', includeInCt: true, actionCount: 6, sampleCount: 10, totalGoodQty: 10,
+      averageBatchCt: 60, observedCtAverage: 6, standardCtAverage: 5.5, cv: 0.2 },
+  ];
+  const segmentBuffer = await buildWorkbook(segmentModel);
+  const segmentWb = new ExcelJS.Workbook();
+  await segmentWb.xlsx.load(segmentBuffer);
+  ok('06 表保留多段动作数和各段独立样本口径', () => {
+    const ws = segmentWb.getWorksheet('06_作业段汇总');
+    assert.equal(ws.getCell(5, 4).value, '左侧焊接');
+    assert.equal(ws.getCell(5, 7).value, 8);
+    assert.equal(ws.getCell(5, 8).value, 10);
+    assert.equal(ws.getCell(6, 4).value, '右侧焊接');
+    assert.equal(ws.getCell(6, 7).value, 6);
+    assert.equal(ws.getCell(6, 8).value, 10);
+    assert.equal(ws.getCell(6, 12).value, 5.5);
+  });
+
+  const stdCycleBuf = await buildStandardCycleWorkbook(makeModel(false));
+  const stdCycleWb = new ExcelJS.Workbook();
+  await stdCycleWb.xlsx.load(stdCycleBuf);
+  ok('标准循环导出：单 sheet、仅基准动作（排除异常与循环变体）', () => {
+    assert.equal(stdCycleWb.worksheets.length, 1);
+    assert.equal(stdCycleWb.worksheets[0].name, '标准循环');
+    const ws = stdCycleWb.getWorksheet('标准循环');
+    assert.equal(ws.getRow(4).values.length - 1, 17);
+    assert.equal(ws.getCell(5, 7).value, '装配外壳于工装');
+    let hasOutlier = false;
+    ws.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+      if (rowNumber < 5) return;
+      if (row.getCell(7).value === '异常读数') hasOutlier = true;
+    });
+    assert.equal(hasOutlier, false, '异常要素不应出现在单一标准循环导出中');
   });
 
   console.log(`\n通过 ${passed} 项`);

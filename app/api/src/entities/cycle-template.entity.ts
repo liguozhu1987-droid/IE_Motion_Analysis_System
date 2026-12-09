@@ -7,6 +7,7 @@ export class CycleTemplate {
   @Column({ length: 32 }) task_id: string;
   @Column({ length: 32 }) station_id: string;
   @Column({ type: 'int' }) source_bol_version: number;
+  @Column({ length: 36, nullable: true }) segment_id: string | null;
   @Column({ length: 128 }) template_name: string;
   @Column({ length: 16, default: 'normal' }) template_kind: string;
   @Column({ type: 'int', default: 1 }) revision: number;

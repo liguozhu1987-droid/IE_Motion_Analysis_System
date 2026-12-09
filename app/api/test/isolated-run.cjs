@@ -69,6 +69,12 @@ const SUITES = {
     env: { AI_SUGGEST_ENABLED: 'true' },
   },
   'analysis-task-snapshot': { script: 'test/analysis-task-snapshot.cjs', mode: 'api' },
+  'workbench-segments': {
+    script: 'test/workbench-segments.cjs',
+    mode: 'api',
+    // 种子账号首次登录强制改密；仅在本次临时 SQLite 中关闭，供真实浏览器工作台验收。
+    extraSql: ["UPDATE t_user SET must_change_pwd = 0 WHERE username = 'admin'"],
+  },
   'task-lifecycle': {
     script: 'test/task-lifecycle-contract.cjs',
     mode: 'api',

@@ -53,6 +53,9 @@ export interface MotionStandard {
   byType: Record<string, MotionEntry>;
 }
 
+/** 自定义动作仍以「其他」作为统计类型；动词作为描述首段保存，不扩展固定动作词表。 */
+export const CUSTOM_ACTION_FORMAT = '自定义动作 +对象于 +位置 +距离';
+
 /** 描述格式的一个字段：对象/位置/距离/属性…；prep=该字段前固定的介词（于/至）；hint=括号说明（如 数量）
  *  kind=字段语义（决定渲染成文本输入还是分段选择）；options=分段选择项（kind 为 angle/steps/depth 时） */
 export type FieldKind = 'text' | 'distance' | 'angle' | 'steps' | 'depth';
@@ -261,6 +264,15 @@ export function parseDescToFields(format: string | null, type: string, desc: str
     values[f.name] = toks[0]; toks = toks.slice(1);
   }
   return { values, reach };
+}
+
+/** 解析「其他」类型的自定义动作描述；动作词保存在描述首段，其余字段沿用标准格式。 */
+export function parseCustomActionDesc(desc: string): { action: string; values: Record<string, string>; reach: string } | null {
+  const text = String(desc ?? '').replace(/\s*\[VA(?:改判|确认)[^\]]*\]\s*$/g, '').trim();
+  const match = /^(\S+)(?:\s+[\s\S]*)?$/.exec(text);
+  if (!match || match[1] === '其他') return null;
+  const parsed = parseDescToFields(CUSTOM_ACTION_FORMAT, match[1], text);
+  return { action: match[1], values: parsed.values, reach: parsed.reach };
 }
 
 /** 校验并解析标准 JSON（配置页发布内容 / 内置兜底）；结构非法返回 null（调用方回退默认） */

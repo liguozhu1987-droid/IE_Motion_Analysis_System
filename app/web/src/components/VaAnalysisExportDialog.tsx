@@ -4,15 +4,17 @@ import { api, ApiError, type TaskDetail } from '../api';
 interface Props {
   open: boolean;
   taskId: string;
+  lineId?: string;
   onClose: () => void;
   onDone: (message: string) => void;
-  /** va=公司增值/非增值分析表；lca=动作分析表；bol=公司 BOL 汇总表 */
-  variant?: 'va' | 'lca' | 'bol';
+  /** va=公司增值/非增值分析表；lca=动作分析表；bol=公司 BOL 汇总表；standard=单一标准循环 */
+  variant?: 'va' | 'lca' | 'bol' | 'standard';
 }
 
-export default function VaAnalysisExportDialog({ open, taskId, onClose, onDone, variant = 'va' }: Props) {
+export default function VaAnalysisExportDialog({ open, taskId, lineId, onClose, onDone, variant = 'va' }: Props) {
   const isLca = variant === 'lca';
   const isBol = variant === 'bol';
+  const isStandard = variant === 'standard';
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
@@ -70,26 +72,32 @@ export default function VaAnalysisExportDialog({ open, taskId, onClose, onDone, 
       const stationIds = selected.size === stations.length
         ? undefined
         : stations.filter((station) => selected.has(station.station_id)).map((station) => station.station_id);
-      const stats = isLca
-        ? await api.exportLcaAnalysisXlsx({ task_id: taskId, stations: stationIds })
-        : isBol
-          ? await api.exportBolCurrentXlsx({ task_id: taskId, stations: stationIds })
-          : await api.exportVaAnalysisXlsx({ task_id: taskId, stations: stationIds });
-      let summary = isLca
-        ? `动作分析表(LCA)已导出：${selected.size} 个工位、${selected.size} 个工作表`
-        : isBol
-          ? `BOL汇总表已导出：${selected.size} 个工位`
-          : `VA/NVA分析导出已完成：${selected.size} 个工位、2 个工作表`;
+      const stats = isStandard
+        ? await api.exportStandardCycleXlsx({ line_id: lineId ?? '', task_id: taskId, stations: stationIds })
+        : isLca
+          ? await api.exportLcaAnalysisXlsx({ task_id: taskId, stations: stationIds })
+          : isBol
+            ? await api.exportBolCurrentXlsx({ task_id: taskId, stations: stationIds })
+            : await api.exportVaAnalysisXlsx({ task_id: taskId, stations: stationIds });
+      let summary = isStandard
+        ? `标准循环已导出：${selected.size} 个工位`
+        : isLca
+          ? `动作分析表(LCA)已导出：${selected.size} 个工位、${selected.size} 个工作表`
+          : isBol
+            ? `BOL汇总表已导出：${selected.size} 个工位`
+            : `VA/NVA分析导出已完成：${selected.size} 个工位、2 个工作表`;
       if (stats) {
         try {
           const parsed = JSON.parse(stats) as {
-            actions?: number; unlinkedMeasures?: number; projectInfoFound?: boolean;
+            actions?: number; elements?: number; unlinkedMeasures?: number; projectInfoFound?: boolean;
           };
-          summary += `、${Number(parsed.actions ?? 0)} 个动作要素`;
+          summary += isStandard
+            ? `、${Number(parsed.elements ?? 0)} 个基准动作`
+            : `、${Number(parsed.actions ?? 0)} 个动作要素`;
           if (isBol && parsed.projectInfoFound === false) {
             summary += '；CMC 未匹配项目资料，Overview 项目信息留空';
           }
-          if (Number(parsed.unlinkedMeasures ?? 0) > 0) {
+          if (!isStandard && Number(parsed.unlinkedMeasures ?? 0) > 0) {
             summary += `；另有 ${Number(parsed.unlinkedMeasures)} 条已采纳措施因未绑定当前任务未写入模板，请核对任务归属`;
           }
         } catch {
@@ -110,12 +118,19 @@ export default function VaAnalysisExportDialog({ open, taskId, onClose, onDone, 
       <div className="modal vae-modal" role="dialog" aria-modal="true" aria-labelledby="vae-title"
         onClick={(event) => event.stopPropagation()}>
         <h3 id="vae-title">
-          {isLca ? '导出动作分析表（每个工位一个工作表）'
-            : isBol ? '导出 BOL 汇总表'
-              : '导出 VA/NVA 分析表（2个工作表）'}
+          {isStandard ? '导出单一标准循环'
+            : isLca ? '导出动作分析表（每个工位一个工作表）'
+              : isBol ? '导出 BOL 汇总表'
+                : '导出 VA/NVA 分析表（2个工作表）'}
         </h3>
         <p className="muted">
-          {isLca ? (
+          {isStandard ? (
+            <>
+              默认导出当前任务全部工位；取消勾选可指定工位。每个工位输出一张「标准作业循环」工作表：
+              多循环已聚合为单一代表循环，仅含基准动作与周期作业（作业内容取代表循环、时长取有效样本平均），
+              不含其它循环变体与异常要素；标准工时含评比系数与宽放率。
+            </>
+          ) : isLca ? (
             <>
               默认导出当前任务全部工位；取消勾选可指定工位。每个选中工位生成一张动作分析表工作表，
               左侧为任务锁定版本中的手工动作分解，中间填已采纳 AI 建议措施及已确认浪费问题措施的

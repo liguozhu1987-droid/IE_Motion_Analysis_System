@@ -136,7 +136,7 @@ export default function TypeSelect({ value, groups, classicOptions, byType, onCh
       if (manualRow) {
         pushNav({
           kind: 'm',
-          label: `录入“${query.trim()}”→ ${manualRow.recognized ? `识别为“${manualRow.verb}”` : '归入“其他”（描述手写）'}${manualRow.rest ? `，残留“${manualRow.rest}”回填` : ''}`,
+          label: `录入“${query.trim()}”→ ${manualRow.recognized ? `识别为“${manualRow.verb}”${manualRow.rest ? `，残留“${manualRow.rest}”回填` : ''}` : '自定义动作（归入“其他”类型）'}`,
           manual: manualRow,
         });
       }
@@ -369,7 +369,7 @@ export default function TypeSelect({ value, groups, classicOptions, byType, onCh
                   onMouseEnter={() => setActive(r.navIdx ?? 0)}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={commitManual}
-                  title="手动录入：句首动词自动归类，其余文本回填描述字段"
+                  title="手动录入：识别到的动作归入对应类型；未识别动词作为自定义动作，统计类型为“其他”"
                 >
                   <i className="wb-tsel-manual-k">↵</i>
                   <span>{r.label}</span>

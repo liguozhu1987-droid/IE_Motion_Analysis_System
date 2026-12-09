@@ -540,6 +540,25 @@ const DDL: string[] = [
     CONSTRAINT PK_t_task_member PRIMARY KEY (task_id, user_id),
     CONSTRAINT FK_t_task_member_task FOREIGN KEY (task_id) REFERENCES t_decomposition_task(task_id),
     CONSTRAINT FK_t_task_member_user FOREIGN KEY (user_id) REFERENCES t_user(user_id))`,
+  // v3.69：同一工位版本下的独立视频作业段；旧数据保持 NULL 段关联并由应用按默认单段兼容。
+  `IF OBJECT_ID('t_decomposition_segment','U') IS NULL CREATE TABLE t_decomposition_segment (
+    segment_id NVARCHAR(36) NOT NULL PRIMARY KEY,
+    tenant_id NVARCHAR(32) NOT NULL DEFAULT 'DEFAULT',
+    task_id NVARCHAR(32) NOT NULL,
+    station_id NVARCHAR(32) NOT NULL,
+    bol_version INT NOT NULL,
+    segment_no INT NOT NULL,
+    segment_name NVARCHAR(128) NOT NULL,
+    segment_kind NVARCHAR(16) NOT NULL DEFAULT 'per_piece',
+    video_id NVARCHAR(64) NULL,
+    is_required INT NOT NULL DEFAULT 1,
+    include_in_ct INT NOT NULL DEFAULT 1,
+    is_active INT NOT NULL DEFAULT 1,
+    created_by NVARCHAR(32) NOT NULL,
+    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT FK_decomposition_segment_task FOREIGN KEY (task_id) REFERENCES t_decomposition_task(task_id),
+    CONSTRAINT FK_decomposition_segment_station FOREIGN KEY (station_id) REFERENCES t_station(station_id))`,
   // v3.68：循环观察与可复用动作模板；分析结果仍以 t_element 的逐次实测为底稿。
   `IF OBJECT_ID('t_cycle_template','U') IS NULL CREATE TABLE t_cycle_template (
     cycle_template_id NVARCHAR(36) NOT NULL PRIMARY KEY,
@@ -757,10 +776,21 @@ const MIGRATIONS: string[] = [
   `IF COL_LENGTH('t_element','frequency_unit') IS NULL ALTER TABLE t_element ADD frequency_unit NVARCHAR(8) NOT NULL CONSTRAINT DF_t_element_frequency_unit DEFAULT 'piece' WITH VALUES`,
   `IF COL_LENGTH('t_cycle_template_element','cycle_action_key') IS NULL ALTER TABLE t_cycle_template_element ADD cycle_action_key NVARCHAR(36) NULL`,
   `IF COL_LENGTH('t_cycle_observation','good_qty') IS NULL ALTER TABLE t_cycle_observation ADD good_qty INT NOT NULL CONSTRAINT DF_t_cycle_observation_good_qty DEFAULT 1 WITH VALUES`,
+  `IF COL_LENGTH('t_element','segment_id') IS NULL ALTER TABLE t_element ADD segment_id NVARCHAR(36) NULL`,
+  `IF COL_LENGTH('t_cycle_observation','segment_id') IS NULL ALTER TABLE t_cycle_observation ADD segment_id NVARCHAR(36) NULL`,
+  `IF COL_LENGTH('t_cycle_observation','composite_sample_id') IS NULL ALTER TABLE t_cycle_observation ADD composite_sample_id NVARCHAR(36) NULL`,
+  `IF COL_LENGTH('t_cycle_template','segment_id') IS NULL ALTER TABLE t_cycle_template ADD segment_id NVARCHAR(36) NULL`,
+  `IF COL_LENGTH('t_decomposition_segment','is_active') IS NULL ALTER TABLE t_decomposition_segment ADD is_active INT NOT NULL CONSTRAINT DF_t_decomposition_segment_is_active DEFAULT 1 WITH VALUES`,
   `IF COL_LENGTH('t_cycle_template_element','offset_ms') IS NULL ALTER TABLE t_cycle_template_element ADD offset_ms INT NOT NULL CONSTRAINT DF_cycle_template_element_offset DEFAULT 0`,
   `IF COL_LENGTH('t_cycle_template_element','dur_s') IS NULL ALTER TABLE t_cycle_template_element ADD dur_s DECIMAL(10,2) NOT NULL CONSTRAINT DF_cycle_template_element_dur DEFAULT 1`,
   `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_t_element_cycle') ALTER TABLE t_element ADD CONSTRAINT FK_t_element_cycle FOREIGN KEY (cycle_id) REFERENCES t_cycle_observation(cycle_id)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_t_element_template_element') ALTER TABLE t_element ADD CONSTRAINT FK_t_element_template_element FOREIGN KEY (template_element_id) REFERENCES t_cycle_template_element(template_element_id)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_t_element_segment') ALTER TABLE t_element ADD CONSTRAINT FK_t_element_segment FOREIGN KEY (segment_id) REFERENCES t_decomposition_segment(segment_id)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_t_cycle_observation_segment') ALTER TABLE t_cycle_observation ADD CONSTRAINT FK_t_cycle_observation_segment FOREIGN KEY (segment_id) REFERENCES t_decomposition_segment(segment_id)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_t_cycle_template_segment') ALTER TABLE t_cycle_template ADD CONSTRAINT FK_t_cycle_template_segment FOREIGN KEY (segment_id) REFERENCES t_decomposition_segment(segment_id)`,
+  // v3.69：这些索引依赖上方补齐的 segment_id；INDEXES 在 main() 中先于 MIGRATIONS 执行。
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_cycle_observation_segment') CREATE INDEX idx_cycle_observation_segment ON t_cycle_observation (segment_id, cycle_no)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_element_segment_version') CREATE INDEX idx_element_segment_version ON t_element (tenant_id, task_id, station_id, bol_version, segment_id, seq)`,
   // v3.42：工位归属与协作（方案 A）——owner_user_id 归属人；存量一律归 created_by（用户决策 #4，无例外）
   `IF COL_LENGTH('t_station','owner_user_id') IS NULL ALTER TABLE t_station ADD owner_user_id NVARCHAR(32) NULL`,
   `IF OBJECT_ID('t_station','U') IS NOT NULL AND COL_LENGTH('t_station','owner_user_id') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = OBJECT_ID('t_station') AND c.name = 'owner_user_id' AND c.is_nullable = 0)
@@ -887,10 +917,9 @@ const MIGRATIONS: string[] = [
   `IF COL_LENGTH('t_batch_export_record','task_id') IS NULL ALTER TABLE t_batch_export_record ADD task_id NVARCHAR(32) NULL`,
   `IF COL_LENGTH('t_batch_export_record','task_no') IS NULL ALTER TABLE t_batch_export_record ADD task_no NVARCHAR(64) NULL`,
   // ④ 方案 A 的产线化修正：§3.1「任务属于单产线」是硬约束，故按 (tenant_id, line_id) 各建一条
-  //    legacy 归档任务。**task_id 是全局主键**——只有全局首个 (租户, 产线) 保留 task_no='DT-LEGACY'，
-  //    其余必须带租户前缀（`DT-LG-<租户>-<产线>`，≤32 字符），否则多租户各自最小产线会撞同一主键
-  //    （2026-11-20 生产实测：DEFAULT/L01 与 OTHER/L02 同时映射 DT-LEGACY → PK 冲突）。
-  //    首次执行只建一条；后续发现存量跨产线时补建，不覆盖已有任务。
+  //    legacy 归档任务。**task_id 是全局主键**——仅当 DT-LEGACY 尚未被占用时，全局首个 (租户, 产线)
+  //    使用该 ID；其余使用带租户/产线前缀（`DT-LG-<租户>-<产线>`，≤32 字符）。
+  //    保留既有 DT-LEGACY 所属关系；新发现的产线即使排序更靠前，也不得复用该全局主键。
   `IF OBJECT_ID('t_decomposition_task','U') IS NOT NULL
    INSERT INTO t_decomposition_task
      (task_id, tenant_id, task_no, line_id, project_id, project_no_snapshot, name, round_type, round_no,
@@ -901,6 +930,8 @@ const MIGRATIONS: string[] = [
    CROSS APPLY (SELECT
       CASE WHEN s.tenant_id = (SELECT MIN(s4.tenant_id) FROM t_station s4)
            AND s.line_id = (SELECT MIN(s2.line_id) FROM t_station s2 WHERE s2.tenant_id = s.tenant_id)
+           AND NOT EXISTS (SELECT 1 FROM t_decomposition_task existing_legacy
+                           WHERE existing_legacy.task_id = 'DT-LEGACY')
            THEN 'DT-LEGACY'
            ELSE 'DT-LG-' + LEFT(s.tenant_id, 8) + '-' + LEFT(s.line_id, 12) END AS task_id,
       s.tenant_id, s.line_id) x
@@ -1054,6 +1085,10 @@ const INDEXES: string[] = [
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_task_member_tenant_user_status') CREATE INDEX idx_task_member_tenant_user_status ON t_task_member (tenant_id, user_id, status)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_cycle_template_scope') CREATE INDEX idx_cycle_template_scope ON t_cycle_template (tenant_id, task_id, station_id, is_active)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_cycle_observation_version') CREATE INDEX idx_cycle_observation_version ON t_cycle_observation (tenant_id, task_id, station_id, bol_version, include_in_stats)`,
+  `IF EXISTS (SELECT 1 FROM sys.key_constraints WHERE name = 'UQ_decomposition_segment_scope') ALTER TABLE t_decomposition_segment DROP CONSTRAINT UQ_decomposition_segment_scope`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UQ_decomposition_segment_scope') CREATE UNIQUE INDEX UQ_decomposition_segment_scope ON t_decomposition_segment (tenant_id, task_id, station_id, bol_version, segment_no) WHERE is_active = 1`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_decomposition_segment_scope') CREATE INDEX idx_decomposition_segment_scope ON t_decomposition_segment (tenant_id, task_id, station_id, bol_version, segment_no)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_decomposition_segment_version') CREATE INDEX idx_decomposition_segment_version ON t_decomposition_segment (tenant_id, task_id, station_id, bol_version)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_cycle_template_element_template') CREATE INDEX idx_cycle_template_element_template ON t_cycle_template_element (cycle_template_id, step_no)`,
   // v3.67：改善闭环 Case 查询索引（工位待审 / 任务 / 来源线+版本）
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_case_station_status') CREATE INDEX idx_case_station_status ON t_improvement_case (tenant_id, station_id, status, created_at)`,

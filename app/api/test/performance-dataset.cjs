@@ -51,9 +51,9 @@ function close(db) {
       ['DEFAULT', 'LPERF', 'W2 固定容量线', '装配', '容量测试产品', 'P-PERF-200']);
 
     const stationSql = `INSERT INTO t_station (
-      station_id,tenant_id,line_id,name,ct,tt,version,updated_by,updated_at,created_by,created_at,
+      station_id,station_code,tenant_id,line_id,name,ct,tt,version,updated_by,updated_at,created_by,created_at,
       owner_user_id,program_number,cmc_line_id,roi,roi_zones,sop_steps
-    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
+    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
     const elementSql = `INSERT INTO t_element (
       element_id,tenant_id,station_id,seq,start_ms,dur_s,hand,type,desc,va_class,outlier_flag,
       outlier_reason,video_id,source,rating,allowance,std_time,bol_version,created_at
@@ -67,7 +67,7 @@ function close(db) {
       const ct = durations.reduce((sum, duration) => sum + Math.round(duration * 1.15 * 100) / 100, 0);
       // 先父行后要素，保持 SQLite 外键约束开启，避免用关约束换取造数成功。
       await run(db, stationSql, [
-        sid, 'DEFAULT', 'LPERF', `容量工位 ${String(s).padStart(3, '0')}`, Math.round(ct * 100) / 100,
+        sid, sid, 'DEFAULT', 'LPERF', `容量工位 ${String(s).padStart(3, '0')}`, Math.round(ct * 100) / 100,
         60, 1, 'perf-gate', now, 'perf-gate', now, 'u_admin', 'P-PERF-200', null, null, null, null,
       ]);
       let start = 0;

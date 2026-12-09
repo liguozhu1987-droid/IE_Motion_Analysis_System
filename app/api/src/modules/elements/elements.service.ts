@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
-import { DataSource, In } from 'typeorm';
+import { DataSource, In, IsNull } from 'typeorm';
 import { randomUUID } from 'node:crypto';
 import { Element } from '../../entities/element.entity';
 import { Station } from '../../entities/station.entity';
@@ -8,12 +8,13 @@ import { CycleObservation } from '../../entities/cycle-observation.entity';
 import { CycleTemplate } from '../../entities/cycle-template.entity';
 import { CycleTemplateElement } from '../../entities/cycle-template-element.entity';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
+import { DecompositionSegment } from '../../entities/decomposition-segment.entity';
 import { AuditService } from '../../audit/audit.service';
 import { RulesService } from '../../core/rules/rules.service';
 import { StationsService } from '../stations/stations.service';
 import { ElementRepository } from './element.repository';
 import { computeStd, validateSubmission, ValidateInput } from './validation';
-import { CycleObservationDto, ElementItemDto, SubmitElementsDto } from './dto';
+import { CycleObservationDto, ElementItemDto, SubmitElementsDto, WorkSegmentDto } from './dto';
 import { ELEMENT_TYPES, HANDS, VA_CLASSES, elementId, taskElementId, round2, round3, stripVaMarker, today } from '../../core/shared/util';
 import { parseCsv, toCsv } from '../../core/shared/csv';
 import { currentTenantId } from '../../tenant/tenant-context';
@@ -29,6 +30,7 @@ import {
   type CycleSamplePolicy,
 } from './cycle-metrics';
 import { loadCycleTemplateActions } from './cycle-template-actions';
+import { aggregateWorkSegments, type WorkSegmentAggregation } from './segment-metrics';
 
 /**
  * 要素分解服务（MVP elements/service.js 1:1 平移）。
@@ -95,6 +97,18 @@ export class ElementsService {
         order: { cycle_no: 'ASC' },
       })
       : [];
+    const segments = scope.task_id
+      ? await this.ds.getRepository(DecompositionSegment).find({
+        where: {
+          tenant_id: currentTenantId() ?? 'DEFAULT',
+          task_id: scope.task_id,
+          station_id: stationId,
+          bol_version: target,
+          is_active: 1,
+        },
+        order: { segment_no: 'ASC' },
+      })
+      : [];
     /* 版本线（2026-11-22）：当前版本属于 AI 线还是人工线，以及线内编号。
        前端据此显示 M-01 / A-01，并在 AI 版本上禁用「提交」（防人工内容写进 AI 版本）。 */
     const versions = await this.stations.versions(stationId, scope.task_id ?? undefined);
@@ -104,8 +118,112 @@ export class ElementsService {
       version_line: cur?.line ?? 'manual',
       line_version: cur?.line_no ?? 1,
       cycles,
+      segments: segments.map((segment) => ({
+        ...segment,
+        cycles: cycles.filter((cycle) => cycle.segment_id === segment.segment_id),
+        elements: elements.filter((element) => element.segment_id === segment.segment_id),
+      })),
       versions,
       task_scope: scopeMarker(scope),
+    };
+  }
+
+  private normalizeSegments(payload: SubmitElementsDto): WorkSegmentDto[] | null {
+    if (!payload.segments?.length) return null;
+    if ((payload.elements?.length ?? 0) > 0 || (payload.cycles?.length ?? 0) > 0) {
+      throw new BadRequestException('多作业段提交请将 cycles/elements 放在各段内，不要同时提交根级 cycles/elements');
+    }
+    const ids = new Set<string>();
+    const numbers = new Set<number>();
+    const cycleIds = new Set<string>();
+    return payload.segments.map((segment, index) => {
+      const segmentId = String(segment.segment_id ?? randomUUID());
+      const segmentNo = Number(segment.segment_no);
+      if (ids.has(segmentId) || !Number.isInteger(segmentNo) || segmentNo < 1 || numbers.has(segmentNo)) {
+        throw new BadRequestException(`作业段 ${index + 1} 的 ID 和序号必须唯一，序号须为正整数`);
+      }
+      if (!String(segment.segment_name ?? '').trim()) {
+        throw new BadRequestException(`作业段 ${segmentNo} 名称不能为空`);
+      }
+      ids.add(segmentId);
+      numbers.add(segmentNo);
+      for (const cycle of segment.cycles ?? []) {
+        if (cycleIds.has(cycle.cycle_id)) {
+          throw new BadRequestException(`循环 ID ${cycle.cycle_id} 在多个作业段中重复`);
+        }
+        cycleIds.add(cycle.cycle_id);
+      }
+      return {
+        ...segment,
+        segment_id: segmentId,
+        segment_no: segmentNo,
+        segment_name: segment.segment_name.trim(),
+        is_required: segment.is_required ?? true,
+        include_in_ct: segment.include_in_ct ?? true,
+        cycles: segment.cycles ?? [],
+        elements: segment.elements ?? [],
+      };
+    });
+  }
+
+  private async validateSegments(
+    payload: SubmitElementsDto,
+    segments: WorkSegmentDto[],
+    taskId: string | null | undefined,
+    user?: AuthUser,
+    stationId?: string,
+  ): Promise<{
+    errors: { code: string; message: string; element_seq?: number | null }[];
+    warnings: { code: string; message: string }[];
+    metrics: null;
+    segment_metrics: WorkSegmentAggregation;
+  }> {
+    const errors: { code: string; message: string; element_seq?: number | null }[] = [];
+    const warnings: { code: string; message: string }[] = [];
+    const inputs = [];
+    const policy = this.samplePolicy();
+    for (const segment of segments) {
+      if (!segment.is_required && segment.elements.length === 0 && segment.cycles.length === 0) continue;
+      const segmentPayload = {
+        ...payload,
+        elements: segment.elements,
+        cycles: segment.cycles,
+      } as SubmitElementsDto;
+      const base = validateSubmission({
+        elements: segment.elements as any[],
+        cycle_count: segment.cycles.length ? policy.min_cycles : payload.cycle_count,
+        cv: segment.cycles.length ? 0 : payload.cv,
+        ...policy,
+      }, this.defaultVaMap(), this.typeFormats());
+      const cycle = await this.validateCyclePayload(segmentPayload, taskId, user, stationId);
+      errors.push(...base.errors.map((error) => ({ ...error, message: `作业段「${segment.segment_name}」：${error.message}` })));
+      errors.push(...cycle.errors.map((error) => ({ ...error, message: `作业段「${segment.segment_name}」：${error.message}` })));
+      warnings.push(...base.warnings.map((warning) => ({ ...warning, message: `作业段「${segment.segment_name}」：${warning.message}` })));
+      warnings.push(...cycle.warnings.map((warning) => ({ ...warning, message: `作业段「${segment.segment_name}」：${warning.message}` })));
+      const templateActions = await loadCycleTemplateActions(this.ds, segment.cycles as any[]);
+      inputs.push({
+        segment_id: segment.segment_id!,
+        segment_no: segment.segment_no,
+        segment_name: segment.segment_name,
+        segment_kind: segment.segment_kind,
+        include_in_ct: segment.include_in_ct !== false,
+        cycles: segment.cycles,
+        elements: segment.elements.map((element) => ({
+          ...element,
+          std_time: computeStd(
+            Number(element.dur_s),
+            Number(element.rating ?? 1),
+            Number(element.allowance ?? 0.15),
+          ),
+        })) as any[],
+        template_actions: templateActions,
+      });
+    }
+    return {
+      errors,
+      warnings,
+      metrics: null,
+      segment_metrics: aggregateWorkSegments(inputs),
     };
   }
 
@@ -135,9 +253,10 @@ export class ElementsService {
     stationId?: string,
   ): Promise<{ errors: { code: string; message: string; element_seq?: number | null }[]; warnings: { code: string; message: string }[]; metrics: CycleMetrics | null }> {
     const cycles = payload.cycles ?? [];
+    const elements = payload.elements ?? [];
     const errors: { code: string; message: string; element_seq?: number | null }[] = [];
     const warnings: { code: string; message: string }[] = [];
-    for (const element of payload.elements) {
+    for (const element of elements) {
       if (element.activity_kind !== 'periodic') continue;
       const frequencyQty = Number(element.frequency_qty ?? 1);
       const frequencyUnit = element.frequency_unit ?? 'piece';
@@ -188,13 +307,13 @@ export class ElementsService {
         const statusLabel = cycle.status === 'variant' ? '变体' : cycle.status === 'abnormal' ? '异常' : '未完成';
         errors.push({ code: 'CYCLE', message: `循环 ${cycle.cycle_no} 标记为${statusLabel}时必须填写原因` });
       }
-      if (cycle.template_name && !payload.elements.some((el) => el.cycle_id === cycle.cycle_id)) {
+      if (cycle.template_name && !elements.some((el) => el.cycle_id === cycle.cycle_id)) {
         errors.push({ code: 'CYCLE', message: `循环 ${cycle.cycle_no} 没有要素，不能保存为空模板` });
       }
     }
 
     const byId = new Map(cycles.map((cycle) => [cycle.cycle_id, cycle]));
-    for (const element of payload.elements) {
+    for (const element of elements) {
       if (element.activity_kind === 'periodic') continue;
       const cycle = element.cycle_id ? byId.get(element.cycle_id) : undefined;
       if (!cycle) {
@@ -237,7 +356,7 @@ export class ElementsService {
     if (cycles.some((cycle) => cycle.template_name && cycle.cycle_template_id)) {
       errors.push({ code: 'CYCLE', message: '保存新模板与选择已有模板不能同时用于同一循环' });
     }
-    const metricElements = payload.elements.map((element) => ({
+    const metricElements = elements.map((element) => ({
       ...element,
       std_time: computeStd(
         Number(element.dur_s),
@@ -284,7 +403,7 @@ export class ElementsService {
         || Number(a.start_ms) - Number(b.start_ms))[0];
     if (!representative) {
       errors.push({ code: 'CYCLE', message: '至少需要一个纳入统计、合格产量大于 0 的正常循环作为动作描述基准' });
-    } else if (!payload.elements.some((element) => element.cycle_id === representative.cycle_id)
+    } else if (!elements.some((element) => element.cycle_id === representative.cycle_id)
       && !templateActions.some((action) => action.cycle_template_id === representative.cycle_template_id)) {
       errors.push({ code: 'CYCLE', message: `正常循环 ${representative.cycle_no} 没有动作要素，无法作为动作描述基准` });
     }
@@ -353,9 +472,21 @@ export class ElementsService {
   async validate(stationId: string, payload: SubmitElementsDto, user?: AuthUser) {
     await this.stations.get(stationId); // 工位不存在 → 404
     const taskScope = await this.scope.resolveCurrent(stationId, payload.task_id);
+    const segments = this.normalizeSegments(payload);
+    if (segments) {
+      if (!taskScope.task_id) throw new BadRequestException('多作业段分解必须归属到分解任务');
+      const result = await this.validateSegments(payload, segments, taskScope.task_id, user, stationId);
+      return {
+        ok: result.errors.length === 0,
+        errors: result.errors,
+        warnings: result.warnings,
+        cycle_metrics: null,
+        segment_metrics: result.segment_metrics,
+      };
+    }
     const policy = this.samplePolicy();
     const input: ValidateInput = {
-      elements: payload.elements as any[],
+      elements: (payload.elements ?? []) as any[],
       cycle_count: payload.cycles?.length ? policy.min_cycles : payload.cycle_count,
       cv: payload.cycles?.length ? 0 : payload.cv,
       min_cycles: policy.min_cycles,
@@ -417,8 +548,10 @@ export class ElementsService {
     actor?: AuthUser,
   ) {
     const station = await this.stations.get(stationId);
+    const segments = this.normalizeSegments(payload);
     // Phase 3 / D1：显式任务优先（body.task_id / 参数），否则自动继承 / legacy 回落
     const scope = await this.scope.assertWritable(stationId, taskId ?? payload.task_id, actor);
+    if (segments && !scope.task_id) throw new BadRequestException('多作业段分解必须归属到分解任务');
     let version = station.version;
     if (scope.task_id) {
       const member = await this.ds.getRepository('t_task_station').findOne({
@@ -442,26 +575,64 @@ export class ElementsService {
     } else if (payload.bol_version !== undefined && Number(payload.bol_version) !== version) {
       throw new ConflictException(`只能提交当前版本 v${version}（封存版本只读）`);
     }
+    if (segments?.length) {
+      const submittedIds = segments.map((segment) => segment.segment_id!);
+      const persistedSegments = await this.ds.getRepository(DecompositionSegment).find({
+        where: { segment_id: In(submittedIds) },
+      });
+      if (persistedSegments.some((segment) => segment.tenant_id !== (currentTenantId() ?? 'DEFAULT')
+        || segment.task_id !== scope.task_id
+        || segment.station_id !== stationId
+        || Number(segment.bol_version) !== version)) {
+        throw new ConflictException('作业段 ID 已属于其他任务、工位或版本，请刷新后重试');
+      }
+    }
 
-    const { errors: baseErrors, warnings: baseWarnings } = validateSubmission(
-      {
-        elements: payload.elements as any[],
-        cycle_count: payload.cycles?.length ? this.samplePolicy().min_cycles : payload.cycle_count,
-        cv: payload.cycles?.length ? 0 : payload.cv,
-        ...this.samplePolicy(),
-      },
-      this.defaultVaMap(),
-      this.typeFormats(),
-    );
-    const cycleResult = await this.validateCyclePayload(payload, scope.task_id, actor, stationId);
-    const errors = [...baseErrors, ...cycleResult.errors];
-    const warnings = [...baseWarnings, ...cycleResult.warnings];
+    const segmentElementRows = segments?.flatMap((segment) => segment.elements.map((element) => ({
+      ...element,
+      segment_id: segment.segment_id,
+      video_id: segment.video_id,
+    })));
+    const submittedElements = segmentElementRows ?? payload.elements ?? [];
+    const submittedCycles = segments?.flatMap((segment) => segment.cycles.map((cycle) => ({
+      ...cycle,
+      segment_id: segment.segment_id,
+    }))) ?? payload.cycles ?? [];
+    let segmentMetrics: WorkSegmentAggregation | undefined;
+    const cycleResult = segments
+      ? await this.validateSegments(payload, segments, scope.task_id, actor, stationId)
+      : await this.validateCyclePayload(
+        { ...payload, elements: submittedElements, cycles: submittedCycles },
+        scope.task_id,
+        actor,
+        stationId,
+      );
+    if (segments) {
+      segmentMetrics = (cycleResult as Awaited<ReturnType<ElementsService['validateSegments']>>).segment_metrics;
+    }
+    const baseResult = segments
+      ? { errors: [], warnings: [] }
+      : validateSubmission(
+        {
+          elements: submittedElements as any[],
+          cycle_count: submittedCycles.length ? this.samplePolicy().min_cycles : payload.cycle_count,
+          cv: submittedCycles.length ? 0 : payload.cv,
+          ...this.samplePolicy(),
+        },
+        this.defaultVaMap(),
+        this.typeFormats(),
+      );
+    const errors = [...baseResult.errors, ...cycleResult.errors];
+    const warnings = [...baseResult.warnings, ...cycleResult.warnings];
     if (errors.length) {
       // 业务校验失败：携带 V 编码错误清单（前端逐条定位），与 MVP 契约一致
       throw new BadRequestException({ message: '提交被拦截：请修正以下问题后重新提交', errors, warnings });
     }
 
-    const sorted = [...(payload.elements as ElementItemDto[])].sort((a, b) => Number(a.start_ms) - Number(b.start_ms));
+    const segmentOrder = new Map((segments ?? []).map((segment) => [segment.segment_id!, segment.segment_no]));
+    const sorted = [...(submittedElements as ElementItemDto[])].sort((a, b) =>
+      (segmentOrder.get(a.segment_id ?? '') ?? 0) - (segmentOrder.get(b.segment_id ?? '') ?? 0)
+      || Number(a.start_ms) - Number(b.start_ms));
     const defaults = this.defaultVaMap();
     const tenantId = currentTenantId() ?? 'DEFAULT';
 
@@ -493,13 +664,33 @@ export class ElementsService {
         await mgr.delete(CycleObservation, {
           tenant_id: tenantId, task_id: scope.task_id, station_id: stationId, bol_version: version,
         });
+        await mgr.update(DecompositionSegment, {
+          tenant_id: tenantId, task_id: scope.task_id, station_id: stationId, bol_version: version,
+        }, { is_active: 0 });
+        for (const segment of segments ?? []) {
+          await mgr.save(mgr.create(DecompositionSegment, {
+            segment_id: segment.segment_id,
+            tenant_id: tenantId,
+            task_id: scope.task_id,
+            station_id: stationId,
+            bol_version: version,
+            segment_no: segment.segment_no,
+            segment_name: segment.segment_name,
+            segment_kind: segment.segment_kind,
+            video_id: segment.video_id ?? null,
+            is_required: segment.is_required === false ? 0 : 1,
+            include_in_ct: segment.include_in_ct === false ? 0 : 1,
+            is_active: 1,
+            created_by: actor?.userId ?? user,
+          }));
+        }
       }
 
       const templateIdByCycle = new Map<string, string>();
       const templateElementIdByItem = new Map<ElementItemDto, string>();
       const cycleActionKeyByItem = new Map<ElementItemDto, string>();
-      if (payload.cycles?.length && scope.task_id) {
-        for (const cycle of payload.cycles) {
+      if (submittedCycles.length && scope.task_id) {
+        for (const cycle of submittedCycles) {
           let templateId = cycle.cycle_template_id ?? null;
           if (cycle.template_name?.trim()) {
             const existing = await mgr.find(CycleTemplate, {
@@ -507,6 +698,7 @@ export class ElementsService {
                 tenant_id: tenantId,
                 task_id: scope.task_id,
                 station_id: stationId,
+                segment_id: cycle.segment_id ?? IsNull(),
                 template_name: cycle.template_name.trim(),
               },
             } as any);
@@ -521,6 +713,7 @@ export class ElementsService {
               task_id: scope.task_id,
               station_id: stationId,
               source_bol_version: version,
+              segment_id: cycle.segment_id ?? null,
               template_name: cycle.template_name.trim(),
               template_kind: cycle.template_kind ?? 'normal',
               revision,
@@ -553,13 +746,14 @@ export class ElementsService {
           if (templateId) templateIdByCycle.set(cycle.cycle_id, templateId);
         }
 
-        for (const cycle of payload.cycles) {
+        for (const cycle of submittedCycles) {
           await mgr.save(mgr.create(CycleObservation, {
             cycle_id: cycle.cycle_id,
             tenant_id: tenantId,
             task_id: scope.task_id,
             station_id: stationId,
             bol_version: version,
+            segment_id: cycle.segment_id ?? null,
             cycle_no: cycle.cycle_no,
             good_qty: cycle.good_qty ?? 1,
             start_ms: Math.round(cycle.start_ms),
@@ -597,7 +791,10 @@ export class ElementsService {
           va_class: el.va_class ?? defaults[el.type] ?? 'RNVA',
           outlier_flag: Number(el.outlier_flag) === 1 ? 1 : 0,
           outlier_reason: Number(el.outlier_flag) === 1 ? String(el.outlier_reason ?? '').slice(0, 100) : null,
-          video_id: payload.video_id !== undefined ? payload.video_id : 'manual',
+          video_id: el.video_id !== undefined
+            ? el.video_id
+            : payload.video_id !== undefined ? payload.video_id : 'manual',
+          segment_id: el.segment_id ?? null,
           source: (el.source === 'ai_assisted' ? 'ai_assisted' : 'manual'),
           rating,
           allowance,
@@ -612,13 +809,13 @@ export class ElementsService {
         });
         await mgr.save(row);
       }
-      const legacyAgg = payload.cycles?.length ? null : await mgr.createQueryBuilder(Element, 'e')
+      const legacyAgg = submittedCycles.length ? null : await mgr.createQueryBuilder(Element, 'e')
         .select("COALESCE(SUM(CASE WHEN e.activity_kind = 'periodic' AND e.frequency_unit = 'piece' THEN e.std_time / NULLIF(e.frequency_qty, 0) WHEN e.activity_kind = 'periodic' THEN 0 ELSE e.std_time END), 0)", 'ct')
         .where('e.station_id = :sid AND e.bol_version = :ver AND e.outlier_flag = 0 AND e.tenant_id = :tid',
           { sid: stationId, ver: version, tid: tenantId })
         .getRawOne();
-      const ct = payload.cycles?.length
-        ? Number(cycleResult.metrics?.standard_ct_average ?? 0)
+      const ct = submittedCycles.length
+        ? Number(segmentMetrics?.standard_ct_average ?? cycleResult.metrics?.standard_ct_average ?? 0)
         : round2(Number(legacyAgg?.ct ?? 0));
       await mgr.update(Station, { station_id: stationId, tenant_id: tenantId }, { ct, updated_by: user, updated_at: new Date() });
       if (scope.task_id) {
@@ -626,10 +823,15 @@ export class ElementsService {
           { tenant_id: tenantId, task_id: scope.task_id, station_id: stationId } as any,
           { ct_snapshot: ct } as any);
       }
-      return { ct, count: sorted.length, cycle_metrics: cycleResult.metrics };
+      return {
+        ct,
+        count: sorted.length,
+        cycle_metrics: cycleResult.metrics,
+        segment_metrics: segmentMetrics,
+      };
     });
 
-    if (payload.sample_override_reason?.trim() && cycleResult.metrics
+    if (!segments && payload.sample_override_reason?.trim() && cycleResult.metrics
       && cycleResult.metrics.sample_count < requiredCycleSamples(cycleResult.metrics, this.samplePolicy())
       && actor) {
       this.audit.record(
@@ -648,10 +850,32 @@ export class ElementsService {
         scope.task_id,
       );
     }
+    if (segments && payload.sample_override_reason?.trim() && segmentMetrics && actor) {
+      for (const segment of segmentMetrics.segments) {
+        const required = requiredCycleSamples(segment.metrics, this.samplePolicy());
+        if (segment.metrics.sample_count >= required) continue;
+        this.audit.record(
+          actor,
+          'cycle.sample_override',
+          'cycle_analysis',
+          `${stationId}:v${version}:segment:${segment.segment_id}`,
+          null,
+          {
+            reason: payload.sample_override_reason.trim(),
+            sample_count: segment.metrics.sample_count,
+            required_count: required,
+            cv: segment.metrics.cv,
+          },
+          '-',
+          scope.task_id,
+        );
+      }
+    }
 
     return {
       station_id: stationId, version, ct: result.ct, element_count: result.count,
       cycle_metrics: result.cycle_metrics,
+      ...(result.segment_metrics ? { segment_metrics: result.segment_metrics } : {}),
       warnings: warnings ?? [], task_scope: scopeMarker(scope),
     };
   }

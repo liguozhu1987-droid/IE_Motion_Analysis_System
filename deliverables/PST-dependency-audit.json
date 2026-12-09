@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-07T23:13:32.040Z",
+  "generated_at": "2026-12-08T00:01:21.988Z",
   "command": "npm audit --omit=dev --json（app/api 与 app/web 分别执行）",
-  "passed": false,
+  "passed": true,
   "results": [
     {
       "name": "api",
@@ -9,12 +9,12 @@
       "counts": {
         "info": 0,
         "low": 0,
-        "moderate": 14,
-        "high": 1,
+        "moderate": 13,
+        "high": 0,
         "critical": 0,
-        "total": 15
+        "total": 13
       },
-      "pass": false,
+      "pass": true,
       "policy": "生产依赖 high/critical=0 才通过；moderate/low 记录但不阻断"
     },
     {

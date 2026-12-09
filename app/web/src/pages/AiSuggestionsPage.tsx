@@ -7,6 +7,7 @@ import { useAuth } from '../auth';
 import { METHOD_LABEL, today } from '../constants';
 import AiCallBanner from '../components/AiCallBanner';
 import SelectMenu from '../components/SelectMenu';
+import { defaultSourceLine } from '../sourceLine';
 import { getCurrentTaskId, taskRouteHref } from '../taskContext';
 /** 批次状态徽标与文案 */
 const BATCH_META: Record<AiBatch['status'], { label: string; cls: string }> = {
@@ -81,14 +82,14 @@ function traceRows(trace: unknown): TraceRow[] {
  * AI 建议列表（#/ai-suggestions/:stationId · 工位工作区第四页签）。
  * AI 建议送入改善闭环后形成待审 Case；Case 审核通过后才创建执行任务。
  * 批次状态条：pending/running 5s 轮询；done 显示生成时间+条数；done_empty 提示已计费；failed 可重试。
- * v3.46 双来源线：全量线（mixed=AI+手工全部 active 要素，legacy 默认口径）/ AI 分解线（ai_assisted）/
+ * v3.46 双来源线：全量线（mixed=AI+手工全部 active 要素）/ AI 分解线（ai_assisted）/
  * 手工分解线（manual）——三线的批次/幂等/建议相互隔离（后端按 element_source 分流）。
  */
 export default function AiSuggestionsPage({ stationId, initialSource }: { stationId: string; initialSource?: AiSuggestElementSource }) {
   const { can, user } = useAuth();
   const canGenerate = can('suggestion:generate');
 
-  /** v3.46 当前来源线页签（缺省按当前版本自动选择；mixed=legacy 全量只读） */
+  /** 当前来源线页签（缺省按当前版本自动选择；mixed=全量只读视图） */
   const [source, setSource] = useState<AiSuggestElementSource>(initialSource ?? 'mixed');
   /** 来源线判定完成前不请求，避免先按 mixed 拉一次再切线的双请求 */
   const [sourceReady, setSourceReady] = useState(Boolean(initialSource));
@@ -131,16 +132,14 @@ export default function AiSuggestionsPage({ stationId, initialSource }: { statio
     }
   }, [stationId, canGenerate, source, sourceReady]);
 
-  /* v3.67：默认按当前版本的实际来源线选择；只有 legacy 混合版本才落到 mixed（只读总览） */
+  /* v3.67：默认选择当前版本对应的来源线；mixed 保留为可手动切换的全量视图 */
   useEffect(() => {
     if (initialSource) { setSourceReady(true); return; }
     let alive = true;
     api.elements(stationId, undefined, getCurrentTaskId() || undefined)
       .then((res) => {
         if (!alive) return;
-        const hasAi = res.elements.some((e) => e.source === 'ai_assisted');
-        const hasManual = res.elements.some((e) => e.source !== 'ai_assisted');
-        setSource(hasAi && hasManual ? 'mixed' : hasAi ? 'ai_assisted' : 'manual');
+        setSource(defaultSourceLine(res.elements, res.version_line));
         setSourceReady(true);
       })
       .catch(() => {

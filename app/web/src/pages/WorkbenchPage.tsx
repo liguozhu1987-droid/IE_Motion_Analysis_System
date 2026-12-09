@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { api, ApiError, videoFileUrl, videoFileReadable, ensureMediaToken, mediaTokenLeftSec, AUTH_REFRESHED_EVENT, refreshTokens, type CycleMetrics, type CycleObservation, type CycleTemplate, type Element, type Station, type StationVersion, type ValidationIssue } from '../api';
+import { api, ApiError, videoFileUrl, videoFileReadable, ensureMediaToken, mediaTokenLeftSec, AUTH_REFRESHED_EVENT, refreshTokens, type CycleMetrics, type CycleObservation, type CycleTemplate, type Element, type Station, type StationVersion, type ValidationIssue, type WorkSegmentRecord, type SubmitPayload } from '../api';
 import { videoDerivatives, type DerivativeMeta } from '../video/derivatives';
 import { uploadVideo } from '../video/chunkedUpload';
 import { useVideoEngine } from '../video/useVideoEngine';
 import { useAuth } from '../auth';
 import { HAND_LABEL, PX_PER_SEC, THERBLIG_GROUPS, TYPE_DEFAULTS, VA_CLASS_LABEL, stdTime, today } from '../constants';
-import { buildPreview, parseDescToFields, parseFormat, reachOptionsFor, useMotionStandard, type MotionEntry } from '../motionStandard';
+import {
+  buildPreview, CUSTOM_ACTION_FORMAT, parseCustomActionDesc, parseDescToFields, parseFormat,
+  reachOptionsFor, useMotionStandard, type MotionEntry,
+} from '../motionStandard';
 import { carryLevel, extractObject, isNewCycleBreak, objectFieldName } from '../actionCarryover';
 import { buildWorkbenchDraftCsv } from '../workbench-csv';
 import { orderStationReuse } from '../workbench-reuse-order';
 import { calculateWorkbenchStandardBreakdown } from '../workbench-cycle-metrics';
+import { rollTimelineEnd, rippleDelete, rippleInsert, type RippleShift } from '../workbench-timeline-edit';
+import { attachWorkbenchKeyboardHandlers, type WorkbenchKeyboardHandlers } from '../workbench-keyboard';
 import SelectMenu from '../components/SelectMenu';
 import TypeSelect from '../components/TypeSelect';
 import AutoBanner from '../components/AutoBanner';
@@ -44,7 +49,7 @@ interface Draft {
   frequency_unit?: 'piece' | 'cycle';
   /**
    * 评定来源（工时专家会审 P0-1：根治"全默认到底"的虚假精确 ST）。
-   * undefined=未评定（用默认 1.00/0.15 计算，界面显"未评定"）；'batch'=批量评定覆盖；'hand'=逐要素手工评定。
+   * undefined=未评定（用默认 1.00/0.02 计算，界面显"未评定"）；'batch'=批量评定覆盖；'hand'=逐要素手工评定。
    * 库中已提交要素视为 'hand'（入库值即显式评定值）；新建/复用（不复制评比）要素为 undefined。
    */
   rated?: 'batch' | 'hand';
@@ -55,6 +60,7 @@ interface Loaded {
   elements: Element[];
   cycles: CycleDraft[];
   versions: StationVersion[];
+  segments: WorkSegmentRecord[];
   /** 当前版本的线：ai=AI 自动分解，manual=人工分解（2026-11-22） */
   line: 'manual' | 'ai';
   /** 线内编号（M-01 / A-01 的 01） */
@@ -72,6 +78,72 @@ interface CycleDraft {
   cycle_template_id?: string;
   template_name?: string;
   template_kind?: 'normal' | 'variant';
+  segment_id?: string;
+}
+
+interface SegmentWorkspaceSnapshot {
+  draft: Draft[];
+  cycles: number;
+  cv: number;
+  cycleObservations: CycleDraft[];
+  sampleOverrideReason: string;
+  videoUrl: string | null;
+  videoName: string | null;
+  serverName: string | null;
+  objectUrl: string | null;
+}
+
+interface StoredSegmentMetadata {
+  segment_id: string;
+  segment_no: number;
+  segment_name: string;
+  segment_kind: 'per_piece' | 'per_batch';
+  video_id: string | null;
+  is_required: number | boolean;
+  include_in_ct: number | boolean;
+}
+
+function draftFromElement(el: Element): Draft {
+  return {
+    key: el.element_id,
+    seq: el.seq,
+    start_ms: el.start_ms,
+    dur_s: el.dur_s,
+    hand: el.hand as Draft['hand'],
+    type: el.type,
+    desc: el.desc,
+    va_class: el.va_class,
+    va_reason: '',
+    outlier_flag: el.outlier_flag,
+    outlier_reason: el.outlier_reason ?? '',
+    rating: el.rating,
+    allowance: el.allowance,
+    source: el.source,
+    cycle_id: el.cycle_id ?? undefined,
+    cycle_action_key: el.cycle_action_key ?? undefined,
+    template_element_id: el.template_element_id ?? undefined,
+    activity_kind: el.activity_kind ?? 'cycle',
+    frequency_qty: Number(el.frequency_qty ?? 1),
+    frequency_unit: el.frequency_unit ?? 'piece',
+    rated: 'hand',
+  };
+}
+
+function cycleDraftFromObservation(cycle: CycleObservation): CycleDraft {
+  return {
+    cycle_id: cycle.cycle_id,
+    cycle_no: cycle.cycle_no,
+    good_qty: Number(cycle.good_qty ?? 1),
+    start_ms: cycle.start_ms,
+    end_ms: cycle.end_ms,
+    status: cycle.status,
+    include_in_stats: Number(cycle.include_in_stats) === 1
+      && cycle.status !== 'abnormal'
+      && cycle.status !== 'incomplete',
+    reason: cycle.reason ?? '',
+    cycle_template_id: cycle.cycle_template_id ?? undefined,
+    segment_id: cycle.segment_id ?? undefined,
+  };
 }
 
 /**
@@ -101,21 +173,40 @@ function reindexByStart<T extends { start_ms: number; seq: number }>(list: T[]):
  * 提交成功或回到干净态即清除。AI 自动分解结果存在服务端、按版本隔离，两者互不影响。
  */
 const DRAFT_PREFIX = 'ie-wb-draft:';
+const SEGMENT_PREFIX = 'ie-wb-segments:';
 interface StoredDraft {
   v: 1; stationVersion: number; savedAt: string; elements: Draft[]; cycles: number; cv: number;
   cycle_observations?: CycleDraft[]; sample_override_reason?: string;
 }
 
-function draftKeyOf(stationId: string, taskId: string): string {
-  return `${DRAFT_PREFIX}${encodeURIComponent(taskId)}:${stationId}`;
+function draftKeyOf(stationId: string, taskId: string, segmentId?: string): string {
+  return `${DRAFT_PREFIX}${encodeURIComponent(taskId)}:${stationId}${segmentId ? `:segment:${segmentId}` : ''}`;
+}
+
+function segmentManifestKey(stationId: string, taskId: string): string {
+  return `${SEGMENT_PREFIX}${encodeURIComponent(taskId)}:${stationId}`;
+}
+
+function readStoredSegments(stationId: string, taskId?: string): StoredSegmentMetadata[] {
+  if (!taskId) return [];
+  try {
+    const raw = localStorage.getItem(segmentManifestKey(stationId, taskId));
+    const segments = raw ? JSON.parse(raw) as StoredSegmentMetadata[] : [];
+    return Array.isArray(segments) ? segments.filter((segment) => segment?.segment_id) : [];
+  } catch { return []; }
+}
+
+function writeStoredSegments(stationId: string, taskId: string | undefined, segments: StoredSegmentMetadata[]): void {
+  if (!taskId) return;
+  try { localStorage.setItem(segmentManifestKey(stationId, taskId), JSON.stringify(segments)); } catch { /* ignore */ }
 }
 
 type DraftWriteResult = 'saved' | 'no-task' | 'too-large' | 'unavailable';
 
-function readStoredDraft(stationId: string, taskId?: string): StoredDraft | null {
+function readStoredDraft(stationId: string, taskId?: string, segmentId?: string): StoredDraft | null {
   if (!taskId) return null;
   try {
-    const raw = localStorage.getItem(draftKeyOf(stationId, taskId));
+    const raw = localStorage.getItem(draftKeyOf(stationId, taskId, segmentId));
     if (!raw) return null;
     const d = JSON.parse(raw) as StoredDraft;
     if (d?.v !== 1 || !Array.isArray(d.elements)) return null;
@@ -132,6 +223,7 @@ function writeStoredDraft(
   cv: number,
   cycleObservations: CycleDraft[] = [],
   sampleOverrideReason = '',
+  segmentId?: string,
 ): DraftWriteResult {
   if (!taskId) return 'no-task';
   try {
@@ -141,14 +233,14 @@ function writeStoredDraft(
     };
     const s = JSON.stringify(payload);
     if (s.length > 900_000) return 'too-large'; // 防配额爆炸；正常工位远低于此
-    localStorage.setItem(draftKeyOf(stationId, taskId), s);
+    localStorage.setItem(draftKeyOf(stationId, taskId, segmentId), s);
     return 'saved';
   } catch { return 'unavailable'; }
 }
 
-function clearStoredDraft(stationId: string, taskId?: string): void {
+function clearStoredDraft(stationId: string, taskId?: string, segmentId?: string): void {
   if (!taskId) return;
-  try { localStorage.removeItem(draftKeyOf(stationId, taskId)); } catch { /* ignore */ }
+  try { localStorage.removeItem(draftKeyOf(stationId, taskId, segmentId)); } catch { /* ignore */ }
 }
 
 function newCycleId(): string {
@@ -178,11 +270,13 @@ const WB_VIDEO_SAVED_EVENT = 'ie:wb-video-saved';
 const SERVER_VIDEO_RE = /^[0-9a-f-]{36}\.mp4$/;
 interface StoredVideo { v: 1; name: string; label: string; savedAt: number }
 
-function videoKeyOf(stationId: string): string { return `${VIDEO_PREFIX}${stationId}`; }
+function videoKeyOf(stationId: string, segmentId?: string): string {
+  return `${VIDEO_PREFIX}${stationId}${segmentId ? `:segment:${segmentId}` : ''}`;
+}
 
-function readStoredVideo(stationId: string): StoredVideo | null {
+function readStoredVideo(stationId: string, segmentId?: string): StoredVideo | null {
   try {
-    const raw = localStorage.getItem(videoKeyOf(stationId));
+    const raw = localStorage.getItem(videoKeyOf(stationId, segmentId));
     if (!raw) return null;
     const s = JSON.parse(raw) as Partial<StoredVideo>;
     if (s?.v !== 1 || typeof s.name !== 'string' || !SERVER_VIDEO_RE.test(s.name)) return null;
@@ -190,10 +284,10 @@ function readStoredVideo(stationId: string): StoredVideo | null {
   } catch { return null; }
 }
 
-function writeStoredVideo(stationId: string, name: string, label: string): void {
+function writeStoredVideo(stationId: string, name: string, label: string, segmentId?: string): void {
   try {
     const payload: StoredVideo = { v: 1, name, label, savedAt: Date.now() };
-    localStorage.setItem(videoKeyOf(stationId), JSON.stringify(payload));
+    localStorage.setItem(videoKeyOf(stationId, segmentId), JSON.stringify(payload));
     // 延到下一拍广播：让当前实例先提交 videoUrl state，避免它自己再走一次恢复（多余请求）
     window.setTimeout(() => {
       try { window.dispatchEvent(new CustomEvent(WB_VIDEO_SAVED_EVENT, { detail: { stationId } })); } catch { /* ignore */ }
@@ -201,8 +295,8 @@ function writeStoredVideo(stationId: string, name: string, label: string): void 
   } catch { /* 隐私模式/配额满：降级为仅当前会话 */ }
 }
 
-function clearStoredVideo(stationId: string): void {
-  try { localStorage.removeItem(videoKeyOf(stationId)); } catch { /* ignore */ }
+function clearStoredVideo(stationId: string, segmentId?: string): void {
+  try { localStorage.removeItem(videoKeyOf(stationId, segmentId)); } catch { /* ignore */ }
 }
 
 /** 本版本要素里真实关联过的服务端视频名（t_element.video_id；过滤 'manual'/'ai-segment' 等哨兵值） */
@@ -375,6 +469,14 @@ function TimecodeField({ label, value, onCommit, disabled }: {
 export default function WorkbenchPage({ stationId, taskId }: { stationId: string; taskId?: string }) {
   const { can } = useAuth();
   const [loaded, setLoaded] = useState<Loaded | null>(null);
+  const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null);
+  const loadedRef = useRef<Loaded | null>(null);
+  const activeSegmentIdRef = useRef<string | null>(null);
+  const segmentWorkspaceRef = useRef(new Map<string, SegmentWorkspaceSnapshot>());
+  useLayoutEffect(() => {
+    loadedRef.current = loaded;
+    activeSegmentIdRef.current = activeSegmentId;
+  }, [activeSegmentId, loaded]);
   const [draft, setDraft] = useState<Draft[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [lastReusedCandidateId, setLastReusedCandidateId] = useState<string | null>(null);
@@ -410,6 +512,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   /** 结构化描述草稿（跨要素保留：流水线重复动作只改差异字段）。
    *  字段集合由所选类型的「描述格式」动态决定（动作标准 MS：拿取=对象/于/位置/距离；目检=对象/属性…） */
   const [sdValues, setSdValues] = useState<Record<string, string>>({});
+  /** 其他类型的自定义动作词保存在描述首段；持久化时仍归类为「其他」。 */
+  const [sdCustomVerb, setSdCustomVerb] = useState('');
   /** 动作行程（部位档：手指/手腕/前臂/大臂/肩/躯干/眼/头/腿/脚——视频场景的主力行程标识；
    *  手臂档对应 MTM 动作等级 1~5，目视类走眼/头/躯干，脚操作走腿/脚） */
   const [sdReach, setSdReach] = useState('');
@@ -436,7 +540,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   /** 快捷工具箱（v3.20，Ctrl+K）：命令面板式可调用工具箱，业务逻辑全部复用既有 handler */
   const [toolboxOpen, setToolboxOpen] = useState(false);
   /** 删除撤销（单级）：保留被删要素与原始位置 8 秒 */
-  const [lastDeleted, setLastDeleted] = useState<{ item: Draft; index: number } | null>(null);
+  const [lastDeleted, setLastDeleted] = useState<{
+    item: Draft;
+    index: number;
+    shifted: RippleShift<Draft>[];
+  } | null>(null);
   const [showReuse, setShowReuse] = useState(false);
   const [showStationReuse, setShowStationReuse] = useState(false);
   const [stationReuseSearch, setStationReuseSearch] = useState('');
@@ -451,13 +559,13 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   /* ---- 批量评定（工时专家会审 P0-1：按"操作者×循环"集中评定，根治逐要素全默认到底）---- */
   const [showBatch, setShowBatch] = useState(false);
   const [batchRating, setBatchRating] = useState(1.0);
-  const [batchAllowance, setBatchAllowance] = useState(0.15);
+  const [batchAllowance, setBatchAllowance] = useState(0.02);
   /** 自定义档的输入文本：用文本态承接逐字输入，避免中间态被受控 number 覆盖。 */
   const [batchRatingText, setBatchRatingText] = useState('1.00');
-  const [batchAllowanceText, setBatchAllowanceText] = useState('15');
+  const [batchAllowanceText, setBatchAllowanceText] = useState('2');
   /** 应用范围：unrated=只填没动过的（默认，零风险）；all=全部要素 */
   const [batchScope, setBatchScope] = useState<'unrated' | 'all'>('unrated');
-  /** 西屋法四因子简化五档（代数和+1.0）；宽放四档（生理+疲劳+事务合并） */
+  /** 西屋法四因子简化五档（代数和+1.0）；宽放率含 2% 默认值及常用档位 */
   const RATING_TIERS: { v: number; label: string; hint: string }[] = [
     { v: 0.85, label: '明显偏慢', hint: '动作迟疑、找料、来回确认，节奏明显拖' },
     { v: 0.90, label: '略慢', hint: '比正常慢一点，动作连续不发慌' },
@@ -466,6 +574,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     { v: 1.10, label: '显著快', hint: '老手级；再快要查是不是方法/治具不同——那是改善点，不是系数' },
   ];
   const ALLOWANCE_TIERS: { v: number; label: string; hint: string }[] = [
+    { v: 0.02, label: '默认', hint: '工作台新要素与批量评定的默认宽放率' },
     { v: 0.10, label: '轻', hint: '坐姿轻手工、负荷小、环境正常' },
     { v: 0.15, label: '中', hint: '常规装配、少量搬运，多数工位在这档' },
     { v: 0.20, label: '重', hint: '常搬 5~15kg，或站姿为主、间歇用力' },
@@ -529,6 +638,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const [sampleParamsDraftKey, setSampleParamsDraftKey] = useState<string | null>(null);
   const [cycleObservations, setCycleObservations] = useState<CycleDraft[]>([]);
   const [cyclePanelOpen, setCyclePanelOpen] = useState(false);
+  /** 每个循环行的「模板/复用」折叠区是否展开（默认收起，避免模板字段常驻撑高行高） */
+  const [cycleMoreOpen, setCycleMoreOpen] = useState<Record<string, boolean>>({});
   const [showPeriodicModal, setShowPeriodicModal] = useState(false);
   const [sampleOverrideReason, setSampleOverrideReason] = useState('');
   const [cycleTemplates, setCycleTemplates] = useState<CycleTemplate[]>([]);
@@ -608,7 +719,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const pendingFileRef = useRef<File | null>(null);
   const objectUrlRef = useRef<string | null>(null);
   useEffect(() => () => {
-    if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+    const urls = new Set([
+      objectUrlRef.current,
+      ...[...segmentWorkspaceRef.current.values()].map((snapshot) => snapshot.objectUrl),
+    ].filter((url): url is string => Boolean(url)));
+    urls.forEach((url) => URL.revokeObjectURL(url));
   }, []);
   const serverTriedRef = useRef(false);
   /** 网络错误只自动刷新鉴权一次（服务端视频 ?token= 有效 15min，长时间分解会过期） */
@@ -622,7 +737,9 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const canWrite = can('element:write') && Boolean(taskId);
   const canRetest = can('station:retest') && Boolean(taskId);
   const taskQuery = taskId ? `?task_id=${encodeURIComponent(taskId)}` : '';
-  const currentDraftKey = taskId ? draftKeyOf(stationId, taskId) : null;
+  const currentDraftKey = taskId && activeSegmentId
+    ? draftKeyOf(stationId, taskId, activeSegmentId)
+    : null;
   const manualWasteQuery = `?source=manual${taskId ? `&task_id=${encodeURIComponent(taskId)}` : ''}`;
 
   const load = useCallback(async (opts?: { discardLocal?: boolean }) => {
@@ -632,56 +749,81 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       api.stationVersions(stationId, taskId),
       api.cycleTemplates(stationId, taskId),
     ]);
-    const serverCycles: CycleDraft[] = (elementRes.cycles ?? []).map((cycle: CycleObservation) => ({
-      cycle_id: cycle.cycle_id,
-      cycle_no: cycle.cycle_no,
-      good_qty: Number(cycle.good_qty ?? 1),
-      start_ms: cycle.start_ms,
-      end_ms: cycle.end_ms,
-      status: cycle.status,
-      include_in_stats: Number(cycle.include_in_stats) === 1
-        && cycle.status !== 'abnormal'
-        && cycle.status !== 'incomplete',
-      reason: cycle.reason ?? '',
-      cycle_template_id: cycle.cycle_template_id ?? undefined,
-    }));
-    setLoaded({
+    const storedSegments = opts?.discardLocal ? [] : readStoredSegments(stationId, taskId);
+    const serverSegments = elementRes.segments ?? [];
+    const segments: WorkSegmentRecord[] = serverSegments.length
+      ? serverSegments.map((segment) => {
+        const stored = storedSegments.find((item) => item.segment_id === segment.segment_id);
+        return {
+          ...segment,
+          segment_name: stored?.segment_name ?? segment.segment_name,
+          segment_kind: stored?.segment_kind ?? segment.segment_kind,
+          video_id: stored?.video_id ?? segment.video_id,
+          include_in_ct: stored?.include_in_ct ?? segment.include_in_ct,
+        };
+      })
+      : storedSegments.length
+        ? storedSegments.map((segment, index) => ({
+          ...segment,
+          cycles: index === 0 ? elementRes.cycles ?? [] : [],
+          elements: index === 0 ? elementRes.elements : [],
+        }))
+        : [{
+          segment_id: newCycleId(),
+          segment_no: 1,
+          segment_name: '作业段 1',
+          segment_kind: 'per_piece' as const,
+          video_id: null,
+          is_required: 1,
+          include_in_ct: 1,
+          cycles: elementRes.cycles ?? [],
+          elements: elementRes.elements,
+        }];
+    const knownSegmentIds = new Set(segments.map((segment) => segment.segment_id));
+    for (const stored of storedSegments) {
+      if (knownSegmentIds.has(stored.segment_id)) continue;
+      segments.push({ ...stored, cycles: [], elements: [] });
+    }
+    segments.sort((a, b) => Number(a.segment_no) - Number(b.segment_no));
+    writeStoredSegments(stationId, taskId, segments.map((segment) => ({
+      segment_id: segment.segment_id,
+      segment_no: segment.segment_no,
+      segment_name: segment.segment_name,
+      segment_kind: segment.segment_kind,
+      video_id: segment.video_id,
+      is_required: segment.is_required,
+      include_in_ct: segment.include_in_ct,
+    })));
+    const activeSegment = segments[0];
+    const legacyFallback = serverSegments.length === 0 && storedSegments.length === 0;
+    const stageElements = activeSegment.elements.length
+      ? activeSegment.elements
+      : legacyFallback ? elementRes.elements : [];
+    const serverCycles = (activeSegment.cycles.length
+      ? activeSegment.cycles
+      : legacyFallback ? elementRes.cycles ?? [] : []).map(cycleDraftFromObservation);
+    const nextLoaded: Loaded = {
       station: { ...station, version: elementRes.version },
-      elements: elementRes.elements,
+      elements: stageElements,
       cycles: serverCycles,
       versions,
+      segments,
       line: elementRes.version_line ?? 'manual',
       lineNo: elementRes.line_version ?? 1,
-    });
+    };
+    loadedRef.current = nextLoaded;
+    setLoaded(nextLoaded);
+    activeSegmentIdRef.current = activeSegment.segment_id;
+    setActiveSegmentId(activeSegment.segment_id);
+    segmentWorkspaceRef.current.clear();
     setCycleTemplates(templates);
-    const serverDraft: Draft[] = elementRes.elements.map((el) => ({
-      key: el.element_id,
-      seq: el.seq,
-      start_ms: el.start_ms,
-      dur_s: el.dur_s,
-      hand: el.hand as Draft['hand'],
-      type: el.type,
-      desc: el.desc,
-      va_class: el.va_class,
-      va_reason: '',
-      outlier_flag: el.outlier_flag,
-      outlier_reason: el.outlier_reason ?? '',
-      rating: el.rating,
-      allowance: el.allowance,
-      // v3.47：来源原样回灌——AI 要素保持 ai_assisted，避免回写时被后端兜底翻成 manual
-      source: el.source,
-      cycle_id: el.cycle_id ?? undefined,
-      cycle_action_key: el.cycle_action_key ?? undefined,
-      template_element_id: el.template_element_id ?? undefined,
-      activity_kind: el.activity_kind ?? 'cycle',
-      frequency_qty: Number(el.frequency_qty ?? 1),
-      frequency_unit: el.frequency_unit ?? 'piece',
-      // 库中已提交要素：入库值即显式评定值（工时专家会审 P0-1）
-      rated: 'hand' as const,
-    }));
+    const serverDraft: Draft[] = stageElements.map(draftFromElement);
     /* 本地草稿恢复：版本一致即可恢复，空要素草稿也可能包含循环或样本参数修改。
        提交成功后调用方传 discardLocal:true（此时草稿已清除，双保险）。 */
-    const local = opts?.discardLocal ? null : readStoredDraft(stationId, taskId);
+    const local = opts?.discardLocal
+      ? null
+      : readStoredDraft(stationId, taskId, activeSegment.segment_id)
+        ?? (legacyFallback ? readStoredDraft(stationId, taskId) : null);
     const restore = !!local && local.stationVersion === station.version;
     if (restore) {
       /* 草稿只存人工编辑内容；服务端已有的 AI 要素必须并回来（AI 成果不可丢），
@@ -694,7 +836,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       setDraft(merged);
       setCycles(local!.cycles);
       setCv(local!.cv);
-      setSampleParamsDraftKey(currentDraftKey);
+      setSampleParamsDraftKey(draftKeyOf(stationId, taskId ?? '', activeSegment.segment_id));
       setCycleObservations((local!.cycle_observations ?? serverCycles)
         .map((cycle) => ({
           ...cycle,
@@ -715,13 +857,155 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       setSampleParamsDraftKey(null);
     }
     /* v3.49 自动跟随基线：存量灌入只记右缘不滚动（否则打开工作台时间线跳到最右端） */
-    tlEdgeRef.current = elementRes.elements
+    tlEdgeRef.current = stageElements
       .filter((element) => element.activity_kind !== 'periodic')
       .reduce((m, el) => Math.max(m, elEndMs(el)), 0);
     setSelected(null);
-  }, [currentDraftKey, stationId, taskId]);
+  }, [stationId, taskId]);
 
   useEffect(() => { load().catch((err) => setError(err.message)); }, [load]);
+
+  const activeSegment = loaded?.segments.find((segment) => segment.segment_id === activeSegmentId) ?? null;
+  const storeSegmentManifest = (segments: WorkSegmentRecord[]) => writeStoredSegments(
+    stationId, taskId, segments.map((segment) => ({
+      segment_id: segment.segment_id,
+      segment_no: segment.segment_no,
+      segment_name: segment.segment_name,
+      segment_kind: segment.segment_kind,
+      video_id: segment.video_id,
+      is_required: segment.is_required,
+      include_in_ct: segment.include_in_ct,
+    })),
+  );
+  const rememberActiveSegment = () => {
+    if (!activeSegmentId || !loaded) return;
+    segmentWorkspaceRef.current.set(activeSegmentId, {
+      draft, cycles, cv, cycleObservations, sampleOverrideReason,
+      videoUrl, videoName, serverName,
+      objectUrl: serverName ? null : objectUrlRef.current,
+    });
+    writeStoredDraft(stationId, taskId, loaded.station.version, draft, cycles, cv,
+      cycleObservations, sampleOverrideReason, activeSegmentId);
+  };
+  const activateSegment = (segmentId: string, segments = loaded?.segments ?? []) => {
+    if (!loaded || segmentId === activeSegmentId) return;
+    rememberActiveSegment();
+    const target = segments.find((segment) => segment.segment_id === segmentId);
+    if (!target) return;
+    const cached = segmentWorkspaceRef.current.get(segmentId);
+    const stored = cached ? null : readStoredDraft(stationId, taskId, segmentId);
+    const restoreLocal = Boolean(stored && stored.stationVersion === loaded.station.version);
+    const nextDraft = cached?.draft
+      ?? (restoreLocal ? stored!.elements : target.elements.map(draftFromElement));
+    const nextCycles = cached?.cycleObservations
+      ?? (restoreLocal ? stored!.cycle_observations ?? target.cycles.map(cycleDraftFromObservation)
+        : target.cycles.map(cycleDraftFromObservation));
+    const nextVideo = cached?.videoUrl ?? null;
+    const nextServerName = cached?.serverName ?? null;
+    objectUrlRef.current = cached?.objectUrl ?? null;
+    videoUrlRef.current = nextVideo;
+    activeSegmentIdRef.current = segmentId;
+    setActiveSegmentId(segmentId);
+    const nextLoaded: Loaded = {
+      ...loaded,
+      segments,
+      elements: target.elements,
+      cycles: target.cycles.map(cycleDraftFromObservation),
+    };
+    loadedRef.current = nextLoaded;
+    setLoaded(nextLoaded);
+    setDraft(nextDraft);
+    setCycles(cached?.cycles ?? (restoreLocal ? stored!.cycles : 3));
+    setCv(cached?.cv ?? (restoreLocal ? stored!.cv : 0.1));
+    setCycleObservations(nextCycles);
+    setSampleOverrideReason(cached?.sampleOverrideReason
+      ?? (restoreLocal ? stored!.sample_override_reason ?? '' : ''));
+    setSampleParamsDraftKey(restoreLocal ? draftKeyOf(stationId, taskId ?? '', segmentId) : null);
+    setDraftSavedAt(restoreLocal ? stored!.savedAt : null);
+    setDraftSaveState(restoreLocal ? 'saved' : 'clean');
+    setVideoUrl(nextVideo);
+    setVideoName(cached?.videoName ?? null);
+    setServerName(nextServerName);
+    setProxyActive(false);
+    setUploadPct(0);
+    serverFpsRef.current = null;
+    keyframesRef.current = [];
+    setKeyframesSec([]);
+    fpsSampled.current = false;
+    netRetriedRef.current = false;
+    setPlayhead(0);
+    setPlaying(false);
+    setSelected(null);
+    setSubmitted(false);
+    setCycleMetrics(null);
+    tlEdgeRef.current = target.elements
+      .filter((element) => element.activity_kind !== 'periodic')
+      .reduce((max, element) => Math.max(max, elEndMs(element)), 0);
+  };
+  const updateSegmentMetadata = (segmentId: string, patch: Partial<StoredSegmentMetadata>) => {
+    const current = loadedRef.current;
+    if (!current) return;
+    const segments = current.segments.map((segment) => segment.segment_id === segmentId
+      ? { ...segment, ...patch }
+      : segment);
+    const nextLoaded = { ...current, segments };
+    loadedRef.current = nextLoaded;
+    setLoaded(nextLoaded);
+    storeSegmentManifest(segments);
+    setSubmitted(false);
+  };
+  const addWorkSegment = () => {
+    if (!loaded) return;
+    rememberActiveSegment();
+    const nextNo = loaded.segments.reduce((max, segment) => Math.max(max, segment.segment_no), 0) + 1;
+    const segment: WorkSegmentRecord = {
+      segment_id: newCycleId(),
+      segment_no: nextNo,
+      segment_name: `作业段 ${nextNo}`,
+      segment_kind: 'per_piece',
+      video_id: null,
+      is_required: 1,
+      include_in_ct: 1,
+      cycles: [],
+      elements: [],
+    };
+    const segments = [...loaded.segments, segment];
+    const nextLoaded = { ...loaded, segments };
+    loadedRef.current = nextLoaded;
+    setLoaded(nextLoaded);
+    storeSegmentManifest(segments);
+    activateSegment(segment.segment_id, segments);
+  };
+  const removeActiveWorkSegment = () => {
+    if (!loaded || !activeSegment || loaded.segments.length < 2) return;
+    const hasWork = activeSegment.elements.length > 0
+      || (segmentWorkspaceRef.current.get(activeSegment.segment_id)?.draft.length ?? 0) > 0
+      || (segmentWorkspaceRef.current.get(activeSegment.segment_id)?.cycleObservations.length ?? 0) > 0
+      || (activeSegmentId === activeSegment.segment_id && (draft.length > 0 || cycleObservations.length > 0));
+    if (hasWork && !window.confirm(`删除作业段「${activeSegment.segment_name}」及其未提交内容？`)) return;
+    const removedObjectUrl = objectUrlRef.current
+      ?? segmentWorkspaceRef.current.get(activeSegment.segment_id)?.objectUrl;
+    const remaining = loaded.segments
+      .filter((segment) => segment.segment_id !== activeSegment.segment_id)
+      .map((segment, index) => ({ ...segment, segment_no: index + 1 }));
+    const next = remaining[0];
+    activateSegment(next.segment_id, remaining);
+    segmentWorkspaceRef.current.delete(activeSegment.segment_id);
+    clearStoredDraft(stationId, taskId, activeSegment.segment_id);
+    clearStoredVideo(stationId, activeSegment.segment_id);
+    if (taskId) {
+      writeStoredSegments(stationId, taskId, remaining.map((segment) => ({
+        segment_id: segment.segment_id,
+        segment_no: segment.segment_no,
+        segment_name: segment.segment_name,
+        segment_kind: segment.segment_kind,
+        video_id: segment.video_id,
+        is_required: segment.is_required,
+        include_in_ct: segment.include_in_ct,
+      })));
+    }
+    if (removedObjectUrl) URL.revokeObjectURL(removedObjectUrl);
+  };
 
   useEffect(() => { videoUrlRef.current = videoUrl; }, [videoUrl]);
 
@@ -753,12 +1037,13 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
    */
   const restoreStoredVideo = useCallback(async () => {
     if (!loaded) return;
-    const stored = readStoredVideo(stationId);
-    const name = stored?.name ?? elementVideoOf(loaded.elements);
+    const activeSegment = loaded.segments.find((segment) => segment.segment_id === activeSegmentId);
+    const stored = readStoredVideo(stationId, activeSegmentId ?? undefined);
+    const name = stored?.name ?? activeSegment?.video_id ?? elementVideoOf(loaded.elements);
     if (!name) return;
     await ensureMediaToken(name); // 恢复后同样不随 access token 15min 到期而重载
     if (!(await videoFileReadable(name))) {
-      clearStoredVideo(stationId);
+      clearStoredVideo(stationId, activeSegmentId ?? undefined);
       setError('上次载入的视频已不可用（可能已被删除或超出保留期），请重新载入视频。');
       return;
     }
@@ -767,7 +1052,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     setVideoName(stored?.label ?? `${name}（本版本要素关联的视频）`);
     setPlayhead(0);
     setPlaying(false);
-  }, [loaded, stationId]);
+  }, [activeSegmentId, loaded, stationId]);
 
   useEffect(() => {
     if (!loaded || videoUrl) return;
@@ -887,16 +1172,17 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   ? '本机存储不可用，未保存'
                   : '有未保存草稿';
   /** 可跑浪费识别的前提：当前版本有已提交要素（后端按 station.version 分析已提交数据） */
-  const hasCommitted = (loaded?.elements.length ?? 0) > 0;
+  const committedElements = loaded?.segments.flatMap((segment) => segment.elements) ?? [];
+  const hasCommitted = committedElements.length > 0;
   /** 当前版本里的 AI 自动分解要素数：用于提示「人工分解请先复测开新版本」 */
-  const aiCount = loaded?.elements.filter((e) => e.source === 'ai_assisted').length ?? 0;
+  const aiCount = committedElements.filter((element) => element.source === 'ai_assisted').length;
 
   /* 本地草稿自动保存：脏则 800ms 防抖写入本机，回到干净态即清除。
      提交成功后由 submit 显式 clearStoredDraft + reload，双保险。 */
   useEffect(() => {
     if (!loaded) return;
     if (!hasUnsavedLocalDraft) {
-      clearStoredDraft(stationId, taskId);
+      clearStoredDraft(stationId, taskId, activeSegmentId ?? undefined);
       setDraftSaveState('clean');
       setDraftSavedAt(null);
       return;
@@ -907,19 +1193,21 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     }
     setDraftSaveState('saving');
     const t = window.setTimeout(() => {
-      const result = writeStoredDraft(stationId, taskId, loaded.station.version, draft, cycles, cv, cycleObservations, sampleOverrideReason);
+      const result = writeStoredDraft(stationId, taskId, loaded.station.version, draft, cycles, cv,
+        cycleObservations, sampleOverrideReason, activeSegmentId ?? undefined);
       setDraftSaveState(result);
       setDraftSavedAt(result === 'saved' ? new Date().toISOString() : null);
     }, 800);
     return () => window.clearTimeout(t);
   }, [canWrite, currentDraftKey, draft, hasUnsavedLocalDraft, loaded, sampleParamsDraftKey,
-    stationId, taskId, cycles, cv, cycleObservations, sampleOverrideReason]);
+    stationId, taskId, activeSegmentId, cycles, cv, cycleObservations, sampleOverrideReason]);
 
   const saveDraftNow = () => {
     if (!loaded || !hasUnsavedLocalDraft || !canWrite) return;
     setError(null);
     setMsg(null);
-    const result = writeStoredDraft(stationId, taskId, loaded.station.version, draft, cycles, cv, cycleObservations, sampleOverrideReason);
+    const result = writeStoredDraft(stationId, taskId, loaded.station.version, draft, cycles, cv,
+      cycleObservations, sampleOverrideReason, activeSegmentId ?? undefined);
     setDraftSaveState(result);
     setDraftSavedAt(result === 'saved' ? new Date().toISOString() : null);
     if (result === 'saved') setMsg('草稿已保存到本机，尚未提交到服务器。');
@@ -932,7 +1220,10 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
      类型下拉按一级分组、二级直选；结构化描述字段由所选类型的描述格式动态生成 */
   const motionStd = useMotionStandard();
   const sdEntry: MotionEntry | null = selectedElement ? (motionStd.byType[selectedElement.type] ?? null) : null;
-  const sdFields = sdEntry?.format ? parseFormat(sdEntry.format, selectedElement?.type ?? '') : [];
+  const customActionSelected = selectedElement?.type === '其他';
+  const sdFields = customActionSelected
+    ? parseFormat(CUSTOM_ACTION_FORMAT, sdCustomVerb || '自定义动作')
+    : sdEntry?.format ? parseFormat(sdEntry.format, selectedElement?.type ?? '') : [];
   /** 动作行程（部位档）：手伸向对象执行的动作显示手臂/上身档；目检/点检/检测显示眼/头/躯干档；
    *  转身/弯腰/走动/等待 等各有自己的行程单位（角度/程度/步数），返回 null 不显示本行。 */
   const reachOpts = selectedElement ? reachOptionsFor(selectedElement.type) : null;
@@ -979,7 +1270,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
 
   /** 结构化描述预览：动词=当前类型；字段按描述格式语序（拿取 后横梁 于 料箱 150 / 目检 后横梁 划伤）；行程括号缀尾 */
   const sdPreview = selectedElement
-    ? buildPreview(selectedElement.type, sdFields, sdValues, sdReach)
+    ? buildPreview(customActionSelected ? (sdCustomVerb.trim() || '其他') : selectedElement.type, sdFields, sdValues, sdReach)
     : '';
 
   /** 剥离描述尾部的 [VA改判|…] 标记（类型变更后旧标记已失效，避免与 V1 校验冲突） */
@@ -995,7 +1286,29 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   useEffect(() => {
     if (!selectedElement) return;
     const d = selectedElement.desc;
-    if (d === '新要素') { setCarryHint(null); return; }
+    if (d === '新要素') {
+      if (selectedElement.type === '其他') {
+        setSdCustomVerb('');
+        setSdValues({});
+        setSdReach('');
+      }
+      setCarryHint(null);
+      return;
+    }
+    if (selectedElement.type === '其他') {
+      const parsed = parseCustomActionDesc(d);
+      const action = parsed?.action ?? '';
+      const values = parsed?.values ?? {};
+      const reach = parsed?.reach ?? '';
+      const fields = parseFormat(CUSTOM_ACTION_FORMAT, action || '自定义动作');
+      setSdCustomVerb(action);
+      setSdValues(values);
+      setSdReach(reach);
+      setCarryHint(null);
+      lastAutoDescRef.current = buildPreview(action || '其他', fields, values, reach);
+      return;
+    }
+    setSdCustomVerb('');
     const { values, reach } = parseDescToFields(sdEntry?.format ?? null, selectedElement.type, d);
     setSdValues(values);
     setSdReach(reach);
@@ -1015,7 +1328,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     }
     if (writable) lastAutoDescRef.current = sdPreview;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sdValues, sdReach, selectedElement?.type, selectedElement?.key]);
+  }, [sdValues, sdReach, sdCustomVerb, selectedElement?.type, selectedElement?.key]);
 
   const cycleForRange = (startMs: number, durS: number, available = cycleObservations) => {
     const endMs = startMs + Math.round(durToGrid(durS) * 1000);
@@ -1332,7 +1645,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     .filter((element) => element.activity_kind !== 'periodic')
     .reduce((m, d) => Math.max(m, elEndMs(d)), 0), [draft]);
 
-  useEffect(() => { draftRef.current = draft; }, [draft]);
+  useLayoutEffect(() => { draftRef.current = draft; }, [draft]);
 
   /**
    * v3.49 时间线横向自动跟随（用户需求：片段增多后新增片段被右缘遮挡）：
@@ -1359,7 +1672,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   useEffect(() => {
     const prev = tlEdgeRef.current;
     tlEdgeRef.current = draftEndMs;
-    if (draftEndMs <= prev) return;
+    // 左边界拖拽的 10ms 时长网格舍入可能让右缘漂移几毫秒，不应因此改变用户视口。
+    if (draftEndMs - prev < 10) return;
     // 容器未挂载（时间线收起/在「清单」页签）时记下待跟随，切回时间线再补一次
     if (tlWrapRef.current) followRightEdge();
     else tlPendingRef.current = true;
@@ -1812,11 +2126,10 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       手别默认"双手"并跨要素延续（用户反馈：选过 L/R 后续要素沿用，省去逐要素点选）。
       v3.26 连续生成（用户反馈）：时间起点=前一动作要素的止点（首条例外：落播放头）——各片段拼接为连续时间轴，不留空缺；
       默认时长取交付参数区「新要素默认时长」设定（同上新增沿用来源要素时长）。
-      v3.65（用户反馈）：选中中间要素后点「新增」，新要素插到**该要素之后**，不再永远追加到视频末尾；
-      未选中 /「同上新增」仍追加到全部要素最大止点之后（保持原语义）。
-      插入时若后面紧跟要素，时长取「默认时长」与「到下一要素起点的间隙」较小值，避免重叠；
-      插入后按时间轴重排 seq——显示编号与时间顺序一致（提交时本就按时间重排）。 */
-  const addElement = (dupFrom?: Draft): Draft => {
+      v3.65（用户反馈）：选中中间要素后点「新增」，新要素插到**该要素之后**。
+      T143：在当前循环插入不超过 1 秒的新片段，并将本循环所有后续手别动作等长后移；
+      插入不改变其它循环/周期作业及循环止点，空间不足时阻止并提示。 */
+  const addElement = (dupFrom?: Draft): Draft | null => {
     const key = `new-${Date.now()}`;
     setSubmitted(false); // v3.45 草稿脏检查（P1-1）：新增要素复位 submitted（addSameAsLast/commitAndNext 同走此函数）
     /* 追加起点=全部要素的最大止点（止点按 elEndMs=后端 V2 同公式计算，链接起点与落库止点逐毫秒一致；
@@ -1830,18 +2143,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     const startMs = anchor
       ? Math.round(elEndMs(anchor))
       : (timedDraft.length > 0 ? Math.round(prevEnd) : Math.max(0, Math.round(playhead)));
-    let durS = durToGrid(dupFrom ? dupFrom.dur_s : newDurS);
-    let gapWarn = false;
+    let durS = durToGrid(dupFrom ? dupFrom.dur_s : anchor ? Math.min(newDurS, 1) : newDurS);
     let next: Draft | null = null;
     if (anchor) {
       next = sorted[anchorIdx + 1] ?? null;
-      if (next) {
-        // 间隙不足一帧（10ms 网格量化后可能归零）按 1 帧生成并提示，避免静默重叠
-        const gapS = durToGrid((Math.round(next.start_ms) - startMs) / 1000);
-        const minS = durToGrid(frameMs / 1000);
-        if (gapS < minS) { durS = minS; gapWarn = true; }
-        else if (gapS < durS) durS = gapS;
-      }
+      durS = Math.max(durToGrid(frameMs / 1000), durS);
     }
     const base: Draft = {
       key,
@@ -1857,8 +2163,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       outlier_flag: 0,
       outlier_reason: '',
       rating: 1,
-      allowance: 0.15,
-      cycle_id: cycleForRange(startMs, durS)?.cycle_id,
+      allowance: 0.02,
+      cycle_id: anchor ? anchor.cycle_id : cycleForRange(startMs, durS)?.cycle_id,
       cycle_action_key: newCycleActionKey(),
       // 新建要素未评定：界面显"未评定"，督促提交前集中评定（会审 P0-1）
       rated: undefined,
@@ -1872,26 +2178,27 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       });
     }
     setHandMemo(base.hand);
-    setDraft((prev) => {
-      // 普通新增且命中锚点：按时间序插到锚点之后；其余情况追加到末尾。
-      // 两种路径都按时间轴重排 seq，保证「#编号」= 时间顺序（删除留出的空号随之收敛）。
-      const ordered = [...prev].sort((a, b) => a.start_ms - b.start_ms);
-      if (anchor) {
-        const ai = ordered.findIndex((d) => d.key === anchor.key);
-        ordered.splice(ai >= 0 ? ai + 1 : ordered.length, 0, base);
-      } else {
-        ordered.push(base);
+    let shiftedCount = 0;
+    if (anchor) {
+      const cycleEndMs = cycleObservations.find((cycle) => cycle.cycle_id === anchor.cycle_id)?.end_ms;
+      const plan = rippleInsert(draft, anchor.key, base, cycleEndMs);
+      if (!plan) {
+        setError(`无法在循环 ${cycleObservations.find((cycle) => cycle.cycle_id === anchor.cycle_id)?.cycle_no ?? ''} 插入 ${durS.toFixed(2)} 秒片段：后续动作将超出已标记循环止点。请先调整循环止点或缩短新要素默认时长。`);
+        return null;
       }
-      return reindexByStart(ordered);
-    });
+      shiftedCount = plan.shiftedCount;
+      const ordered = reindexByStart(plan.elements);
+      draftRef.current = ordered;
+      setDraft(ordered);
+    } else {
+      setDraft((prev) => reindexByStart([...prev, base]));
+    }
     setSelected(key);
     // 只在「插到中间」时提示；追加到末尾（含 完成·下一个 的连续新建）不抢「已记录 #N」的提示
     const insertedMid = Boolean(anchor && next);
     if (insertedMid && anchor) {
-      setFlash(gapWarn
-        ? `#${anchor.seq} 后面没有可用间隙，已生成 1 帧片段，请调整边界`
-        : `已在 #${anchor.seq} 后插入新要素`);
-      setTimeout(() => setFlash(null), gapWarn ? 3000 : 2000);
+      setFlash(`已在 #${anchor.seq} 后插入 ${durS.toFixed(2)} 秒片段，后续动作已后移 ${shiftedCount} 项`);
+      setTimeout(() => setFlash(null), 2500);
     }
     /* v3.26 对象继承预填：不整体复制上一要素——结构化字段草稿按「上一动作→拿取（默认型）」判定重建
        （yes/conditional 才带对象值进来，其余字段一律空，由用户按新动作填）；真正的预填发生在
@@ -1900,6 +2207,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       ? timedDraft.reduce((best, d) => (elEndMs(d) > elEndMs(best) ? d : best))
       : null);
     const { vals, hint } = carrySdFor(prevEl, base.type);
+    setSdCustomVerb('');
     setSdValues(vals);
     setSdReach('');
     setCarryHint(hint ? { key, msg: hint } : null);
@@ -1937,7 +2245,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       seek(next.start_ms);
     } else {
       const created = addElement();
-      seek(created.start_ms);
+      if (created) seek(created.start_ms);
     }
     // 主动失焦：按钮/输入框都不留焦点——L/J/K/I/O/空格等全局快捷键即时生效，
     // 也避免焦点留在「完成·下一个」按钮上时空格/回车重复触发提交。
@@ -1962,14 +2270,29 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     setTimeout(() => setFlash(null), 2000);
   };
 
+  const applyEndTrim = (key: string, requestedEndMs: number) => {
+    const result = rollTimelineEnd(draftRef.current, key, requestedEndMs, durToGrid(frameMs / 1000) * 1000);
+    if (!result) return null;
+    draftRef.current = result.elements;
+    setDraft(result.elements);
+    setCycleMetrics(null);
+    setSubmitted(false);
+    return result;
+  };
+
   const setEndAtPlayhead = () => {
     if (!selected) { setFlash('先在时间线上选中一个要素，再设止点'); setTimeout(() => setFlash(null), 2000); return; }
-    const el = draft.find((d) => d.key === selected);
+    const el = draftRef.current.find((d) => d.key === selected);
     if (!el) return;
     const end = Math.max(0, Math.round(playhead));
-    if (end <= el.start_ms) update(selected, { dur_s: durToGrid(frameMs / 1000) });
-    else update(selected, { dur_s: durToGrid((end - el.start_ms) / 1000) });
-    setFlash(`#${el.seq} 止点 → ${fmtTime(end)}`);
+    const result = applyEndTrim(selected, end);
+    if (!result) return;
+    const next = result.rolledKey ? result.elements.find((item) => item.key === result.rolledKey) : null;
+    setFlash(result.clamped
+      ? `止点已限制在 ${fmtTime(result.actualEndMs)}，需为相邻动作保留至少一帧`
+      : next
+        ? `#${el.seq} 止点与 #${next.seq} 起点同步 → ${fmtTime(result.actualEndMs)}`
+        : `#${el.seq} 止点 → ${fmtTime(result.actualEndMs)}`);
     setTimeout(() => setFlash(null), 2000);
   };
 
@@ -1992,9 +2315,10 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       update(selected, { start_ms: s, dur_s: durToGrid((end - s) / 1000) });
       setFlash(`#${el.seq} 起点 ${dir < 0 ? '−' : '+'}${frames} 帧 → ${fmtTime(s)}`);
     } else {
-      const e = Math.round(Math.max(el.start_ms + frameMs, end + dir * step));
-      update(selected, { dur_s: durToGrid((e - el.start_ms) / 1000) });
-      setFlash(`#${el.seq} 止点 ${dir < 0 ? '−' : '+'}${frames} 帧 → ${fmtTime(e)}`);
+      const requestedEnd = Math.round(Math.max(el.start_ms + frameMs, end + dir * step));
+      const result = applyEndTrim(selected, requestedEnd);
+      if (!result) return;
+      setFlash(`#${el.seq} 止点 ${dir < 0 ? '−' : '+'}${frames} 帧 → ${fmtTime(result.actualEndMs)}${result.rolledKey ? ' · 下一动作起点同步' : ''}${result.clamped ? '（已限制，保留下一动作最小时长）' : ''}`);
     }
     setTimeout(() => setFlash(null), 2000);
   };
@@ -2005,9 +2329,13 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     if (index === -1) return;
     const item = draft[index];
     setSubmitted(false); // v3.45 草稿脏检查（P1-1）：删除复位 submitted
-    setDraft((prev) => prev.filter((d) => d.key !== key));
+    const plan = rippleDelete(draft, key);
+    if (!plan) return;
+    const ordered = reindexByStart(plan.elements);
+    draftRef.current = ordered;
+    setDraft(ordered);
     if (selected === key) setSelected(null);
-    setLastDeleted({ item, index });
+    setLastDeleted({ item, index, shifted: plan.shifted });
     setTimeout(() => setLastDeleted((cur) => (cur?.item.key === key ? null : cur)), 30000);
   };
 
@@ -2041,9 +2369,17 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
 
   const undoDelete = () => {
     if (!lastDeleted) return;
-    const { item } = lastDeleted;
+    const { item, shifted } = lastDeleted;
     setSubmitted(false); // v3.45 草稿脏检查（P1-1）：撤销删除同样是草稿变更
-    setDraft((prev) => reindexByStart([...prev, item]));
+    setDraft((prev) => {
+      const restored = prev.map((element) => {
+        const move = shifted.find((entry) => entry.before.key === element.key);
+        return move && element.start_ms === move.afterStartMs
+          ? { ...element, start_ms: move.before.start_ms }
+          : element;
+      });
+      return reindexByStart([...restored, item]);
+    });
     setSelected(item.key);
     setLastDeleted(null);
     setFlash(`已恢复「${item.desc}」`);
@@ -2084,7 +2420,12 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const typeMenuOpenRef = useRef(false);
   /** 类型按钮聚焦中（v3.20 typeahead）：单键快捷键让位给类型检索（Esc 例外，仍可取消选中） */
   const typeBtnFocusRef = useRef(false);
-  useEffect(() => {
+  const keyboardHandlersRef = useRef<WorkbenchKeyboardHandlers>({
+    keydown: () => undefined,
+    keyup: () => undefined,
+  });
+  useEffect(() => attachWorkbenchKeyboardHandlers(window, keyboardHandlersRef), []);
+  useLayoutEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (typeMenuOpenRef.current) return;
       const target = e.target as HTMLElement | null;
@@ -2180,17 +2521,12 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         return;
       }
     };
-    window.addEventListener('keydown', onKeyDown);
     /* L/J 松开即停：L 帧对齐，J 清倒放定时器。 */
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'l' || e.key === 'L') shuttleHoldEnd();
       else if (e.key === 'j' || e.key === 'J') jShuttleEnd();
     };
-    window.addEventListener('keyup', onKeyUp);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-    };
+    keyboardHandlersRef.current = { keydown: onKeyDown, keyup: onKeyUp };
   });
 
   /**
@@ -2206,6 +2542,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     event.stopPropagation();
     event.preventDefault();
     draggingRef.current = true; // v3.49 自动跟随抑制：拖拽中不滚动（见 followRightEdge）
+    const originDraftEndMs = draftRef.current.reduce((latest, item) =>
+      item.activity_kind === 'periodic' ? latest : Math.max(latest, elEndMs(item)), 0);
     const startX = event.clientX;
     const originStart = element.start_ms;
     /* v3.29：止点按 elEndMs（后端 V2 同公式）取——拖拽中时长量化后止点不漂移 */
@@ -2251,11 +2589,15 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         nextEnd = Math.round(Math.max(originStart + frameMs, edgeMs));
       }
       /* v3.29：时长按 10ms 网格量化——止点恒等于 nextStart + round(dur*1000) */
-      const dur = durToGrid((nextEnd - nextStart) / 1000);
-      update(element.key, {
-        start_ms: nextStart,
-        dur_s: dur,
-      });
+      let dur = durToGrid((nextEnd - nextStart) / 1000);
+      if (side === 'r') {
+        const result = applyEndTrim(element.key, nextEnd);
+        if (!result) return;
+        nextEnd = result.actualEndMs;
+        dur = durToGrid((nextEnd - nextStart) / 1000);
+      } else {
+        update(element.key, { start_ms: nextStart, dur_s: dur });
+      }
       setDragInfo({
         snapMs: snap,
         x: ev.clientX,
@@ -2269,10 +2611,13 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       setDragInfo(null);
-      /* v3.49：拖拽结束补一次自动跟随——拖拽中被抑制的增长（如右缘拖出视图）在此结算；
-       * rAF 等最后一帧 setDraft 落幕、draftRef 刷新后再算右缘 */
+      /* v3.49：只有拖动止点并确实扩展了时间线右缘时才跟随；起点拖拽保持用户当前视口。 */
       draggingRef.current = false;
-      requestAnimationFrame(followRightEdge);
+      if (side === 'r') requestAnimationFrame(() => {
+        const currentDraftEndMs = draftRef.current.reduce((latest, item) =>
+          item.activity_kind === 'periodic' ? latest : Math.max(latest, elEndMs(item)), 0);
+        if (currentDraftEndMs - originDraftEndMs >= 10) followRightEdge();
+      });
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -2295,9 +2640,10 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     seek(Math.max(0, Math.round(px / PX_PER_SEC * 1000)));
   };
 
-  const buildPayload = () => {
-    const ordered = [...draft].sort((a, b) => a.start_ms - b.start_ms).map((d, index) => ({ ...d, seq: index + 1 }));
-    const elements = ordered.map((d) => {
+  const buildPayload = (): SubmitPayload => {
+    const serializeDrafts = (items: Draft[]) => [...items]
+      .sort((a, b) => a.start_ms - b.start_ms)
+      .map((d, index) => {
       const def = typeDefaultOf(d.type);
       let desc = d.desc.trim();
       if (d.va_class !== def && !desc.includes('[VA改判') && d.va_reason.trim()) {
@@ -2305,7 +2651,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       }
       // 无理由的改判不追加标记 → 后端 V1 校验拦截（va_class 与类型默认不一致须带改判标记），强制补理由
       return {
-        seq: d.seq,
+        seq: index + 1,
         start_ms: Math.round(d.start_ms),
         /* v3.29：传输前量化到 10ms 网格——线上前端任何入口（含手输）都不会把
            非网格时长送上接口，校验/落库/自动链三方口径恒等 */
@@ -2329,28 +2675,71 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         frequency_unit: d.frequency_unit ?? 'piece',
       };
     });
+    const serializeCycles = (items: CycleDraft[]) => items.map((cycle) => ({
+      cycle_id: cycle.cycle_id,
+      cycle_no: cycle.cycle_no,
+      good_qty: cycle.good_qty,
+      start_ms: Math.round(cycle.start_ms),
+      end_ms: Math.round(cycle.end_ms),
+      status: cycle.status,
+      include_in_stats: cycle.include_in_stats,
+      reason: cycle.reason,
+      ...(cycle.cycle_template_id ? { cycle_template_id: cycle.cycle_template_id } : {}),
+      ...(cycle.template_name?.trim()
+        ? { template_name: cycle.template_name.trim(), template_kind: cycle.template_kind ?? 'normal' as const }
+        : {}),
+    }));
+    const segments = (loaded?.segments ?? []).map((segment) => {
+      const current = segment.segment_id === activeSegmentId;
+      const cached = current ? null : segmentWorkspaceRef.current.get(segment.segment_id);
+      const serverElements = segment.elements.map((element) => ({
+        seq: element.seq,
+        start_ms: element.start_ms,
+        dur_s: element.dur_s,
+        hand: element.hand,
+        type: element.type,
+        desc: element.desc,
+        va_class: element.va_class,
+        outlier_flag: element.outlier_flag,
+        outlier_reason: element.outlier_reason ?? '',
+        rating: Number(element.rating ?? 1),
+        allowance: Number(element.allowance ?? 0.15),
+        source: element.source ?? 'manual' as const,
+        cycle_id: element.cycle_id ?? undefined,
+        cycle_action_key: element.cycle_action_key ?? undefined,
+        template_element_id: element.template_element_id ?? undefined,
+        activity_kind: element.activity_kind ?? 'cycle' as const,
+        frequency_qty: Number(element.frequency_qty ?? 1),
+        frequency_unit: element.frequency_unit ?? 'piece' as const,
+      }));
+      return {
+        segment_id: segment.segment_id,
+        segment_no: segment.segment_no,
+        segment_name: segment.segment_name,
+        segment_kind: segment.segment_kind,
+        video_id: (current ? serverName : cached?.serverName) ?? segment.video_id,
+        is_required: segment.is_required === true || Number(segment.is_required) === 1,
+        include_in_ct: segment.include_in_ct === true || Number(segment.include_in_ct) === 1,
+        cycles: current
+          ? serializeCycles(cycleObservations)
+          : cached
+            ? serializeCycles(cached.cycleObservations)
+            : serializeCycles(segment.cycles.map(cycleDraftFromObservation)),
+        elements: current
+          ? serializeDrafts(draft)
+          : cached
+            ? serializeDrafts(cached.draft)
+            : serverElements,
+      };
+    });
     return {
       bol_version: loaded?.station.version,
       cycle_count: localCycleMetrics?.sample_count ?? cycles,
       cv: localCycleMetrics?.cv ?? cv,
       sample_override_reason: sampleOverrideReason,
-      cycles: cycleObservations.map((cycle) => ({
-        cycle_id: cycle.cycle_id,
-        cycle_no: cycle.cycle_no,
-        good_qty: cycle.good_qty,
-        start_ms: Math.round(cycle.start_ms),
-        end_ms: Math.round(cycle.end_ms),
-        status: cycle.status,
-        include_in_stats: cycle.include_in_stats,
-        reason: cycle.reason,
-        ...(cycle.cycle_template_id ? { cycle_template_id: cycle.cycle_template_id } : {}),
-        ...(cycle.template_name?.trim() ? { template_name: cycle.template_name.trim(), template_kind: cycle.template_kind ?? 'normal' } : {}),
-      })),
-      elements,
-      /* v3.63：把当前服务端视频绑到本次提交的要素上（t_element.video_id）。此前不传，服务端兜底
-         为 'manual'，视频与工位没有关联：同线可见的人看不了该视频，换台机器也无从恢复。
-         本地可直播文件（未上传）没有服务端文件名 → 保持原有 'manual' 兜底。 */
-      ...(serverName ? { video_id: serverName } : {}),
+      cycles: [],
+      elements: [],
+      segments,
     };
   };
 
@@ -2429,7 +2818,14 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       setMsg(`提交成功：${res.element_count} 个要素，CT=${res.ct}s（v${res.version}）`);
       setWarnings(res.warnings ?? []);
       setSubmitted(true);
-      clearStoredDraft(stationId, taskId); // 已入库：本地草稿使命结束
+      for (const segment of loaded?.segments ?? []) {
+        clearStoredDraft(stationId, taskId, segment.segment_id);
+      }
+      clearStoredDraft(stationId, taskId);
+      if (taskId) {
+        try { localStorage.removeItem(segmentManifestKey(stationId, taskId)); } catch { /* ignore */ }
+      }
+      segmentWorkspaceRef.current.clear();
       setSampleParamsDraftKey(null);
       setDraftSaveState('clean');
       setDraftSavedAt(null);
@@ -2453,20 +2849,21 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const startRetest = async () => {
     // v3.19：空版本护栏的客户端预检（服务端同样校验，双保险）——当前版本无要素时复测无意义，
     // 且旧实现缺此护栏，"开始复测"被误点/测试点击会无限堆积空壳版本（L01-ST01 曾积到 v45）
-    if ((loaded?.elements.length ?? 0) === 0) {
+    if (committedElements.length === 0) {
       setError(`当前版本 v${loaded?.station.version} 还没有任何要素，无需复测——直接在本版本继续分解即可`);
       return;
     }
-    if (!window.confirm(`开始复测会把当前版本 v${loaded?.station.version}（${loaded?.elements.length} 条要素）封存为只读，并新建下一版本空白分解。继续？`)) return;
+    if (!window.confirm(`开始复测会把当前版本 v${loaded?.station.version}（${committedElements.length} 条要素）封存为只读，并新建下一版本空白分解。继续？`)) return;
     setBusy(true); setError(null);
     try {
       const res = await api.startRetest(stationId, taskId);
       /* 未提交的本地草稿跟到新版本：复测封存的是服务端版本，不应连带丢掉用户正在做的人工分解 */
-      const carried = readStoredDraft(stationId, taskId);
+      const carried = readStoredDraft(stationId, taskId, activeSegmentId ?? undefined);
       if (carried && carried.elements.length > 0) {
         writeStoredDraft(
           stationId, taskId, res.version, carried.elements, carried.cycles, carried.cv,
           carried.cycle_observations ?? cycleObservations, carried.sample_override_reason ?? sampleOverrideReason,
+          activeSegmentId ?? undefined,
         );
       }
       setMsg(`已封存 v${loaded?.station.version}，当前版本 v${res.version}${carried && carried.elements.length > 0 ? '（本地草稿已带到新版本）' : ''}`);
@@ -2523,6 +2920,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
 
   const pickVideo = (file: File | null | undefined) => {
     if (!file) return;
+    if (activeSegmentId) updateSegmentMetadata(activeSegmentId, { video_id: null });
     // v3.28：留文件引用与 object URL——浏览器不能直播的格式（AVI/MKV/FLV/HEVC…）
     // 由 video onError 触发后端 ffmpeg 转码回退（每文件只试一次，防循环）
     pendingFileRef.current = file;
@@ -2552,24 +2950,44 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
    * 失败走 error 横幅（v3.28 起三态有底色），明确告知原因与替代方案，不黑屏静默。
    */
   const convertOnServer = async (file: File) => {
+    const segmentIdAtStart = activeSegmentIdRef.current;
+    const sourceObjectUrl = objectUrlRef.current;
     setVideoConverting(file.name);
     setUploadPct(0);
     setError(null);
     try {
       // SPEC-VID-P0 §7.1：≤8MB 单文件直传、>8MB 自动分片（规避 IIS 28.6MB 413 拦截）
       const res = await uploadVideo(file, { onProgress: setUploadPct });
-      if (objectUrlRef.current) { URL.revokeObjectURL(objectUrlRef.current); objectUrlRef.current = null; }
-      pendingFileRef.current = null; // 已是服务端文件，后续播放错误不再回退
+      if (sourceObjectUrl) {
+        URL.revokeObjectURL(sourceObjectUrl);
+        if (objectUrlRef.current === sourceObjectUrl) objectUrlRef.current = null;
+      }
+      if (pendingFileRef.current === file) pendingFileRef.current = null;
       netRetriedRef.current = false; // 新服务端 URL：鉴权自动重试额度重置
       // v3.63：先申领长时效媒体令牌。access token 从登录时刻起算 15min，若转码/上传耗时较长，
       // 直接用它拼 src 会让视频几分钟后就到期重载——这正是"放着不动视频自己刷新"的根因。
       await ensureMediaToken(res.name);
-      setVideoUrl(videoFileUrl(res.name));
-      setServerName(res.name); // 触发派生懒生成 + 5s 轮询（下方 effect）
       const label = res.transcoded ? `${file.name} → MP4（已转换）` : `${file.name}（格式可直接播放）`;
-      setVideoName(label);
-      // v3.63：按工位记住这条服务端视频，切页/刷新/休眠恢复后自动载入，不必重新导入再等转码
-      writeStoredVideo(stationId, res.name, label);
+      const sourceUrl = videoFileUrl(res.name);
+      if (segmentIdAtStart) {
+        updateSegmentMetadata(segmentIdAtStart, { video_id: res.name });
+        writeStoredVideo(stationId, res.name, label, segmentIdAtStart);
+      } else {
+        writeStoredVideo(stationId, res.name, label);
+      }
+      if (activeSegmentIdRef.current === segmentIdAtStart) {
+        setVideoUrl(sourceUrl);
+        setServerName(res.name);
+        setVideoName(label);
+      } else if (segmentIdAtStart) {
+        const previous = segmentWorkspaceRef.current.get(segmentIdAtStart) ?? {
+          draft: [], cycles: 3, cv: 0.1, cycleObservations: [], sampleOverrideReason: '',
+          videoUrl: null, videoName: null, serverName: null, objectUrl: null,
+        };
+        segmentWorkspaceRef.current.set(segmentIdAtStart, {
+          ...previous, videoUrl: sourceUrl, videoName: label, serverName: res.name, objectUrl: null,
+        });
+      }
       setVideoConverting(null);
       setMsg(`视频已就绪：${res.transcoded ? '服务器已转换为 MP4（H.264）' : '该格式浏览器可直接播放'}`);
     } catch (err) {
@@ -2789,7 +3207,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         outlier_reason: el.outlier_reason ?? '',
         // 评比/宽放默认不随结构复制：跨工位沿用会造成 ST 虚假一致（工时专家会审 P1-2）
         rating: reuseCopyRating ? Number(el.rating) || 1 : 1,
-        allowance: reuseCopyRating ? Number(el.allowance) || 0.15 : 0.15,
+        allowance: reuseCopyRating ? Number(el.allowance ?? 0.02) : 0.02,
         activity_kind: el.activity_kind ?? 'cycle',
         frequency_qty: Number(el.frequency_qty ?? 1),
         frequency_unit: el.frequency_unit ?? 'piece',
@@ -2835,7 +3253,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     { id: 'commit', group: '录入加速', label: '完成·下一个', hint: '记录本条并跳到下一要素', kbd: 'Ctrl+↵', run: commitAndNext, disabled: !canWrite },
     { id: 'add', group: '录入加速', label: '新增要素', hint: '选中要素后插入到其后；未选中追加到末尾（初始时长按「新要素默认时长」设定）', kbd: 'N', run: () => addElement(), disabled: !canWrite },
     { id: 'add-same', group: '录入加速', label: '同上新增', hint: '沿用末条属性（重复动作免重设），片段仍拼接连续', kbd: 'D', run: addSameAsLast, disabled: !canWrite },
-    { id: 'sd-clear', group: '录入加速', label: '清空结构化字段草稿', hint: '清掉跨要素延续的描述/行程草稿', run: () => { setSdValues({}); setSdReach(''); } },
+    { id: 'sd-clear', group: '录入加速', label: '清空结构化字段草稿', hint: '清掉跨要素延续的描述/行程草稿', run: () => { setSdCustomVerb(''); setSdValues({}); setSdReach(''); } },
     { id: 'hand-l', group: '录入加速', label: '手别：左手', hint: '选定后新要素沿用', kbd: '1', run: () => setHandOfSelected('L'), disabled: !selected || !canWrite },
     { id: 'hand-r', group: '录入加速', label: '手别：右手', kbd: '2', run: () => setHandOfSelected('R'), disabled: !selected || !canWrite },
     { id: 'hand-b', group: '录入加速', label: '手别：双手', hint: '左右手同时完成的合并口径', kbd: '3', run: () => setHandOfSelected('B'), disabled: !selected || !canWrite },
@@ -2862,7 +3280,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     { id: 'batch', group: '评定与交付', label: '批量评定', hint: '按循环整体表现统一选档', run: () => setShowBatch(true), disabled: !canWrite },
     { id: 'reuse', group: '评定与交付', label: '复用要素', hint: '从历史版本/同线工位套用结构', run: () => setShowReuse(true), disabled: !canWrite },
     { id: 'submit', group: '评定与交付', label: '提交分解', hint: '本地草稿 → 正式 ST（可返工）', run: () => void submit(), disabled: busy || loaded?.line === 'ai' },
-    { id: 'waste', group: '评定与交付', label: 'AI 识别浪费', hint: '基于已提交的手工分解要素生成待审问题清单（与顶栏按钮同函数，禁用态一致）', run: () => void runWasteAnalysis(), disabled: !can('suggestion:generate') || draftDirty || !hasCommitted || busy || wasteBusy },
+    { id: 'waste', group: '评定与交付', label: 'AI 识别浪费', hint: '基于已提交的手工分解要素生成待审问题清单', run: () => void runWasteAnalysis(), disabled: !can('suggestion:generate') || draftDirty || !hasCommitted || busy || wasteBusy },
     { id: 'retest', group: '评定与交付', label: '开始复测', hint: '封存当前版本并开新版', run: () => void startRetest(), disabled: busy },
     { id: 'help', group: '评定与交付', label: '作业指导与快捷键', kbd: '?', run: () => setShowHelp(true) },
   ];
@@ -2895,8 +3313,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       className={`wb${isFull ? ' wb-full' : ''}${tlOpen ? '' : ' tl-closed'}`}>
       {/* v3.61：AI 调用全局横幅（统一反馈件；portal 挂 body）。结果 toast 走既有 msg/error 通道 */}
       <AiCallBanner active={wasteBusy} label="正在执行 AI 浪费识别" phase="LLM 生成中，通常需要数十秒" />
-      {/* 顶栏（单行紧凑菜单栏 ≈40px）：身份 + 本地即时指标 + 全部配置/切换动作。
-          桌面应用式顶栏——菜单内容都在这一行，不额外占竖向高度；快捷键入口仅 ? 浮层 */}
+      {/* 顶栏（单行紧凑菜单栏 ≈40px）：身份 + 作业段 + 本地即时指标 + 全部配置/切换动作。 */}
       <header className="wb-topbar no-print">
         <div className="wb-id">
           <h1>{loaded.station.name}</h1>
@@ -2916,9 +3333,81 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
             <i>·</i> {loaded.station.line_id}
           </div>
         </div>
+        {activeSegment && (
+          <div className="wb-segment-inline" aria-label="独立作业段工作区">
+            <select
+              aria-label="选择作业段"
+              value={activeSegment.segment_id}
+              disabled={busy}
+              onChange={(event) => activateSegment(event.target.value)}
+            >
+              {loaded.segments.map((segment) => (
+                <option key={segment.segment_id} value={segment.segment_id}>
+                  {segment.segment_no}. {segment.segment_name}
+                </option>
+              ))}
+            </select>
+            <span className="wb-segment-count" title={`${draft.length} 个动作 · ${cycleObservations.length} 个循环样本`}>
+              {loaded.segments.length} 段 · {draft.length} 动作 · {cycleObservations.length} 样本
+            </span>
+            <details className="wb-segment-settings">
+              <summary className="wb-top-btn" aria-label="作业段设置">段设置</summary>
+              <div className="wb-segment-popover">
+                <label className="wb-segment-field">
+                  <span>段名</span>
+                  <input
+                    value={activeSegment.segment_name}
+                    maxLength={128}
+                    disabled={!canWrite || busy}
+                    onChange={(event) => updateSegmentMetadata(activeSegment.segment_id, {
+                      segment_name: event.target.value,
+                    })}
+                  />
+                </label>
+                <label className="wb-segment-field">
+                  <span>作业方式</span>
+                  <select
+                    value={activeSegment.segment_kind}
+                    disabled={!canWrite || busy}
+                    onChange={(event) => updateSegmentMetadata(activeSegment.segment_id, {
+                      segment_kind: event.target.value as WorkSegmentRecord['segment_kind'],
+                    })}
+                  >
+                    <option value="per_piece">单件作业</option>
+                    <option value="per_batch">批量作业</option>
+                  </select>
+                </label>
+                <label className="wb-segment-include">
+                  <input
+                    type="checkbox"
+                    checked={activeSegment.include_in_ct === true || Number(activeSegment.include_in_ct) === 1}
+                    disabled={!canWrite || busy}
+                    onChange={(event) => updateSegmentMetadata(activeSegment.segment_id, {
+                      include_in_ct: event.target.checked,
+                    })}
+                  />
+                  <span>计入工位 CT</span>
+                </label>
+                {canWrite && (
+                  <div className="wb-segment-actions">
+                    <button type="button" className="wb-top-btn" disabled={busy} onClick={addWorkSegment}>
+                      + 增加作业段
+                    </button>
+                    {loaded.segments.length > 1 && (
+                      <button type="button" className="wb-top-btn" disabled={busy} onClick={removeActiveWorkSegment}
+                        title="删除当前作业段；已有动作或循环时会先确认">
+                        删除当前段
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </details>
+          </div>
+        )}
         <div className="wb-stats">
           <div className="ws"><b>{draft.length}</b><span>要素</span></div>
-          <div className={`ws${overTt ? ' bad' : ''}`} title={unratedCount > 0 ? '含未评定要素，按默认 1.00/0.15 预估' : undefined}>
+          <div className={`ws${overTt ? ' bad' : ''}`} title={unratedCount > 0 ? '含未评定要素，按默认 1.00/0.02 预估' : undefined}>
             <b>{stats.ct.toFixed(2)}{unratedCount > 0 ? <i className="ct-star">*</i> : ''}<i>s</i></b><span>预览 CT{unratedCount > 0 ? ' · 含未评定' : ''}</span>
           </div>
           <div className="ws"><b>{tt ?? '—'}<i>{tt != null ? 's' : ''}</i></b><span>TT</span></div>
@@ -2927,29 +3416,12 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         </div>
         <div className="wb-top-acts">
           <span className="wb-vfile mono" title={videoName ?? undefined}>{videoName ?? '未载入视频'}</span>
-          {canWrite && (
-            <button className="wb-top-btn" onClick={() => setShowReuse(true)}
-              title="复用上一版本或同线其他工位的整组结构；复用当前本工位单条动作，请先选中要素并点右侧「复用此项」">
-              复用动作要素
-            </button>
+          {videoUrl && (
+            <label className="wb-top-btn" title="更换当前作业段的视频（MP4/MOV/WebM 浏览器直接播放；AVI/MKV/FLV 等自动转码）">
+              更换视频
+              <input type="file" accept={VIDEO_ACCEPT} onChange={(e) => { pickVideo(e.target.files?.[0]); e.target.value = ''; }} />
+            </label>
           )}
-          {/* v3.45 手工分解线入口（P0-4）；v3.48 门控精确化：脏草稿/无已提交要素/忙碌/分析中置灰
-              （title 说明原因——fresh load 后 draft≡committed 不脏，按钮可点） */}
-          {can('suggestion:generate') && (
-            <button className="wb-top-btn" onClick={() => void runWasteAnalysis()}
-              disabled={draftDirty || !hasCommitted || busy || wasteBusy}
-              title={draftDirty
-                ? '分解有未提交修改：先「提交分解」后再识别（AI 基于已提交要素）'
-                : !hasCommitted
-                  ? '当前版本还没有已提交要素：先在监看区记录动作并提交分解'
-                  : '基于已提交的手工分解要素识别浪费，生成待审问题清单（手工线；AI 线在「浪费识别」页）'}>
-              {wasteBusy ? '分析中…' : '识别浪费（手工线）'}
-            </button>
-          )}
-          <label className="wb-top-btn" title="选择本地视频文件（MP4/MOV/WebM 浏览器直接播放；AVI/MKV/FLV 等自动转码）">
-            {videoUrl ? '更换视频' : '载入视频'}
-            <input type="file" accept={VIDEO_ACCEPT} onChange={(e) => { pickVideo(e.target.files?.[0]); e.target.value = ''; }} />
-          </label>
           <button className="wb-top-btn icon" onClick={() => setToolboxOpen(true)} title="快捷工具箱（Ctrl+K）——全部操作一处唤起，输入即过滤" aria-label="快捷工具箱"><IconToolbox /></button>
           <button className="wb-top-btn" onClick={() => setShowHelp(true)}
             title="查看动作分解步骤、循环复用和周期作业维护方法" aria-label="动作分解作业指导">作业指导</button>
@@ -3231,7 +3703,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                         onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitRatingText(); } }} />
                       {Number(batchRatingText) > 1.10 && <em className="warn">超 1.10 先查方法/治具是否不同</em>}
                     </label>
-                    <div className="wb-batch-t">宽放率（生理+疲劳+事务合并四档）</div>
+                    <div className="wb-batch-t">宽放率（默认值 + 常用档位）</div>
                     <div className="wb-batch-tiers">
                       {ALLOWANCE_TIERS.map((t) => (
                         <button key={t.v} type="button" className={`wb-tier${batchAllowance === t.v ? ' on' : ''}`}
@@ -3327,7 +3799,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   选择/填写后自动写入上方描述框（标题处）；手改描述 / 改判标记永远优先，自动同步即停。
                   填写提示见《动作标准与填写说明》文档，不在界面内堆叠 */}
               <div className="wb-sec">
-                <div className="wb-sec-t">结构化描述<span className="wb-sec-t-sub">{sdEntry?.format ? '按标准格式自动写入' : '该类型无标准格式（描述手写）'}</span></div>
+                <div className="wb-sec-t">结构化描述<span className="wb-sec-t-sub">{customActionSelected ? '自定义动词 + 对象 + 位置 + 距离' : sdEntry?.format ? '按标准格式自动写入' : '该类型无标准格式（描述手写）'}</span></div>
                 <div className="wb-sd">
                   <div className="wb-field wb-sd-type">
                     <span>动作要素</span>
@@ -3345,6 +3817,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                         // 位置/距离/属性等其余字段一律清空（多数情况下下一动作的位置参数不可复用）。
                         const prevEl = prevElementOf(selectedElement.key);
                         const { vals, hint } = carrySdFor(prevEl, type);
+                        setSdCustomVerb('');
                         setSdValues(vals);
                         setSdReach('');
                         setCarryHint(hint ? { key: selectedElement.key, msg: hint } : null);
@@ -3360,10 +3833,31 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                           desc: stripVaMarker(selectedElement.desc),
                         });
                       }}
-                      onManual={(verb, rest) => {
+                      onManual={(verb, rest, raw) => {
                         // 手动录入（v3.20）：动词已自动归类——沿用 onChange 全部语义（VA 重判/标记剥离/字段重置），
                         // 残留文本回填优先级：字段分段选项（"180"→"180°"）> 首个文本字段 > 仅动词本身。
                         // 显式整句录入 = 显式替换描述：用户刚用键盘写了这条内容，不适用"手改优先"保护。
+                        if (verb === '其他') {
+                          const text = raw.trim();
+                          const parsed = parseCustomActionDesc(text);
+                          const action = parsed?.action ?? text.split(/\s+/)[0] ?? '';
+                          const fields = parseFormat(CUSTOM_ACTION_FORMAT, action || '自定义动作');
+                          const fallback = parsed ?? parseDescToFields(CUSTOM_ACTION_FORMAT, action || '其他', text);
+                          const desc = buildPreview(action || '其他', fields, fallback.values, fallback.reach);
+                          setSdCustomVerb(action);
+                          setSdValues(fallback.values);
+                          setSdReach(fallback.reach);
+                          setCarryHint(null);
+                          lastAutoDescRef.current = desc;
+                          update(selectedElement.key, {
+                            type: '其他',
+                            va_class: typeDefaultOf('其他'),
+                            va_reason: '',
+                            desc,
+                          });
+                          return;
+                        }
+                        setSdCustomVerb('');
                         setSdValues({});
                         setSdReach('');
                         const entry = motionStd.byType[verb];
@@ -3379,6 +3873,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                           if (textField && rest) nextVals[textField.name] = rest;
                         }
                         setSdValues(nextVals);
+                          setSdReach('');
                         update(selectedElement.key, {
                           type: verb,
                           va_class: typeDefaultOf(verb),
@@ -3388,6 +3883,20 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                       }}
                     />
                   </div>
+                  {customActionSelected && (
+                    <label className="wb-field">
+                      <span>自定义动作</span>
+                      <input
+                        value={sdCustomVerb}
+                        placeholder="例如：蘸、撕、丢弃"
+                        maxLength={20}
+                        onChange={(e) => {
+                          lastAutoDescRef.current = selectedElement.desc;
+                          setSdCustomVerb(e.target.value);
+                        }}
+                      />
+                    </label>
+                  )}
                   {sdFields.map((f) => {
                     const carryPending = carryHint?.key === selectedElement.key && f.name === objectFieldName(sdFields) && !!carryHint;
                     return (
@@ -3449,7 +3958,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                 <div className="wb-insp-foot sd">
                   <button className="btn primary sm" onClick={commitAndNext} title="记录本条并跳到下一个要素（快捷键 Ctrl+Enter；描述框内回车同效）">✓ 完成·下一个</button>
                   <button type="button" className="btn sm ghost" title="清空本区结构化字段与行程草稿（跨要素保留的草稿在此一键清掉）"
-                    onClick={() => { setSdValues({}); setSdReach(''); setCarryHint(null); }}>清空</button>
+                    onClick={() => { setSdCustomVerb(''); setSdValues({}); setSdReach(''); setCarryHint(null); }}>清空</button>
                   <button className="btn sm danger" onClick={() => deleteElement(selectedElement.key)}>删除</button>
                 </div>
               </div>
@@ -3520,7 +4029,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   </label>
                 </div>
                 <div className="wb-st">
-                  <span title="时长 × 评比 × (1+宽放)">标准工时{!selectedElement.rated && <em className="rt-tag unrated" title="按默认 1.00/0.15 预估，提交前请批量或逐要素评定">默认值预估</em>}</span>
+                  <span title="时长 × 评比 × (1+宽放)">标准工时{!selectedElement.rated && <em className="rt-tag unrated" title="按默认 1.00/0.02 预估，提交前请批量或逐要素评定">默认值预估</em>}</span>
                   <b>{stdTime(selectedElement.dur_s, selectedElement.rating, selectedElement.allowance)}<i>s</i></b>
                 </div>
               </div>
@@ -3664,7 +4173,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               <span><i className="rnva" />RNVA {stats.rnva}s</span>
               <span><i className="nva" />NVA {stats.nva}s</span>
               {(unratedCount > 0 || batchCount > 0) && (
-                <span className="wb-legend-rt" title="ST 取值优先级：手改 > 批量 > 默认 1.00/0.15（未评定要素按默认值预估）">
+                <span className="wb-legend-rt" title="ST 取值优先级：手改 > 批量 > 默认 1.00/0.02（未评定要素按默认值预估）">
                   <i className="rt-hand" />手改 {handRatedCount}
                   <i className="rt-batch" />批量 {batchCount}
                   <i className="rt-def" />未评 {unratedCount}
@@ -3831,7 +4340,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
           )}
       </section>
 
-      <details className="wb-cycle-panel card" open={cyclePanelOpen}
+      <details className={`wb-cycle-panel card${cycleObservations.length ? ' has-cycles' : ''}`} open={cyclePanelOpen}
         onToggle={(event) => setCyclePanelOpen(event.currentTarget.open)}>
         <summary>
           <strong>作业循环划分与产量</strong>
@@ -3885,109 +4394,120 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
             </p>
           ) : (
             <>
-            <div className="row" style={{ flexWrap: 'wrap', marginTop: 12 }}>
-              <span className="tag t-blue">已划分 {cycleObservations.length} 个观察循环</span>
-              <span className="tag t-teal">纳入实测 {localCycleMetrics?.sample_count ?? 0} 个</span>
+            <div className="row" style={{ flexWrap: 'wrap', marginTop: 8 }}>
               <span className="tag t-gray">合格产量 {localCycleMetrics?.total_good_qty ?? 0} 件</span>
               <span className="tag t-gray">实测CT均值 {localCycleMetrics?.observed_ct_average ?? '—'}s</span>
               <span className="tag t-gray">标准CT均值 {localCycleMetrics?.standard_ct_average ?? '—'}s</span>
               <span className="tag t-gray">CV {localCycleMetrics?.cv == null ? '—' : (localCycleMetrics.cv * 100).toFixed(1) + '%'}</span>
               {cycleMetrics && <span className="muted">（已通过服务端校验计算）</span>}
+              {cycleObservations.length > 1 && <span className="muted">向下滚动可查看后续循环</span>}
             </div>
             <div className="wb-cycle-list">
-              {cycleObservations.map((cycle) => (
-                <div className="wb-cycle-row" key={cycle.cycle_id}>
-                  <strong>循环 {cycle.cycle_no}</strong>
-                  <label>起点 ms
-                    <input type="number" min={0} step={10} value={cycle.start_ms}
-                      disabled={!canWrite}
-                      onChange={(event) => patchCycle(cycle.cycle_id, { start_ms: Number(event.target.value) })} />
-                  </label>
-                  <label>止点 ms
-                    <input type="number" min={0} step={10} value={cycle.end_ms}
-                      disabled={!canWrite}
-                      onChange={(event) => patchCycle(cycle.cycle_id, { end_ms: Number(event.target.value) })} />
-                  </label>
-                  <label title="该时间段实际产出的合格产品件数；一循环可产出多件。">合格件数（件）
-                    <input type="number" min={0} step={1} value={cycle.good_qty}
-                      disabled={!canWrite}
-                      onChange={(event) => patchCycle(cycle.cycle_id, { good_qty: Number(event.target.value) })} />
-                  </label>
-                  <label>状态
-                    <SelectMenu ariaLabel={`循环 ${cycle.cycle_no} 状态`} value={cycle.status}
-                      options={[
-                        { value: 'normal', label: '正常' },
-                        { value: 'variant', label: '重复变体' },
-                        { value: 'abnormal', label: '异常' },
-                        { value: 'incomplete', label: '未完成' },
-                      ]}
-                      disabled={!canWrite}
-                      onChange={(value) => patchCycle(cycle.cycle_id, { status: value as CycleDraft['status'] })}
-                      triggerStyle={{ width: '100%' }} />
-                  </label>
-                  <label className="wb-cycle-check">
-                    <input type="checkbox" checked={cycle.include_in_stats} disabled={!canWrite}
-                      onChange={(event) => {
-                        const include = event.target.checked;
-                        if (include && (cycle.status === 'abnormal' || cycle.status === 'incomplete')
-                          && !window.confirm(`循环 ${cycle.cycle_no} 为${cycle.status === 'abnormal' ? '异常' : '未完成'}状态。重新纳入后只参与实测 CT/CV 与 CV 样本，不参与标准 CT。确认纳入？`)) return;
-                        patchCycle(cycle.cycle_id, { include_in_stats: include });
-                      }} />
-                    纳入实测 CT/CV
-                  </label>
-                  <label className="wb-cycle-reason">原因
-                    <input value={cycle.reason} maxLength={256} disabled={!canWrite}
-                      onChange={(event) => patchCycle(cycle.cycle_id, { reason: event.target.value })}
-                      placeholder="变体/异常/未完成循环必填" />
-                  </label>
-                  <label className="wb-cycle-template-name">另存为模板
-                    <input value={cycle.template_name ?? ''} maxLength={128} disabled={!canWrite}
-                      onChange={(event) => patchCycle(cycle.cycle_id, {
-                        template_name: event.target.value,
-                        template_kind: cycle.status === 'variant' ? 'variant' : 'normal',
-                        cycle_template_id: event.target.value ? undefined : cycle.cycle_template_id,
-                      })}
-                      placeholder="例如：正常循环 A" />
-                  </label>
-                  <label className="wb-cycle-template-select">复用已保存模板
-                    <SelectMenu ariaLabel={`循环 ${cycle.cycle_no} 复用已保存模板`}
-                      value={cycle.cycle_template_id ?? ''}
-                      options={[
-                        { value: '', label: '选择模板…' },
-                        ...cycleTemplates.map((template) => ({
-                          value: template.cycle_template_id,
-                          label: `${template.template_name} v${template.revision} · ${template.same_station ? '本工位' : template.same_task ? '本任务' : '同产线'}`,
-                        })),
-                      ]}
-                      disabled={!canWrite}
-                      onChange={(value) => patchCycle(cycle.cycle_id, {
-                        cycle_template_id: value || undefined,
-                        template_name: value ? '' : cycle.template_name,
-                      })}
-                      triggerStyle={{ width: '100%' }} />
-                  </label>
-                  <button type="button" className="btn sm ghost" disabled={!canWrite || !cycle.cycle_template_id}
-                    onClick={() => cycle.cycle_template_id && applyCycleTemplate(cycle.cycle_id, cycle.cycle_template_id)}>
-                    应用模板
-                  </button>
-                  {cycleObservations.length > 1 && (
-                    <>
-                      <label className="wb-cycle-template-select">复用本视频循环
-                      <SelectMenu ariaLabel={`循环 ${cycle.cycle_no} 复用本视频其他循环`}
-                        value=""
+              {cycleObservations.map((cycle) => {
+                const moreOpen = Boolean(cycleMoreOpen[cycle.cycle_id]);
+                return (
+                  <div className="wb-cycle-row" key={cycle.cycle_id}>
+                    <strong className="wb-cycle-no">循环 {cycle.cycle_no}</strong>
+                    <label className="wb-cycle-field wb-cycle-start">起点 ms
+                      <input type="number" min={0} step={10} value={cycle.start_ms}
+                        disabled={!canWrite}
+                        onChange={(event) => patchCycle(cycle.cycle_id, { start_ms: Number(event.target.value) })} />
+                    </label>
+                    <label className="wb-cycle-field wb-cycle-end">止点 ms
+                      <input type="number" min={0} step={10} value={cycle.end_ms}
+                        disabled={!canWrite}
+                        onChange={(event) => patchCycle(cycle.cycle_id, { end_ms: Number(event.target.value) })} />
+                    </label>
+                    <label className="wb-cycle-field wb-cycle-qty" title="该时间段实际产出的合格产品件数；一循环可产出多件。">合格件数
+                      <input type="number" min={0} step={1} value={cycle.good_qty}
+                        disabled={!canWrite}
+                        onChange={(event) => patchCycle(cycle.cycle_id, { good_qty: Number(event.target.value) })} />
+                    </label>
+                    <label className="wb-cycle-field wb-cycle-status">状态
+                      <SelectMenu ariaLabel={`循环 ${cycle.cycle_no} 状态`} value={cycle.status}
                         options={[
-                          { value: '', label: '选择来源循环…' },
-                          ...cycleObservations.filter((item) => item.cycle_id !== cycle.cycle_id)
-                            .map((item) => ({ value: item.cycle_id, label: `循环 ${item.cycle_no}` })),
+                          { value: 'normal', label: '正常' },
+                          { value: 'variant', label: '重复变体' },
+                          { value: 'abnormal', label: '异常' },
+                          { value: 'incomplete', label: '未完成' },
                         ]}
                         disabled={!canWrite}
-                        onChange={(value) => { if (value) copyDraftCycle(value, cycle.cycle_id); }}
+                        onChange={(value) => patchCycle(cycle.cycle_id, { status: value as CycleDraft['status'] })}
                         triggerStyle={{ width: '100%' }} />
+                    </label>
+                    <label className="wb-cycle-check" title="勾选后参与实测 CT/CV 样本统计">
+                      <input type="checkbox" checked={cycle.include_in_stats} disabled={!canWrite}
+                        onChange={(event) => {
+                          const include = event.target.checked;
+                          if (include && (cycle.status === 'abnormal' || cycle.status === 'incomplete')
+                            && !window.confirm(`循环 ${cycle.cycle_no} 为${cycle.status === 'abnormal' ? '异常' : '未完成'}状态。重新纳入后只参与实测 CT/CV 与 CV 样本，不参与标准 CT。确认纳入？`)) return;
+                          patchCycle(cycle.cycle_id, { include_in_stats: include });
+                        }} />
+                      纳入实测
+                    </label>
+                    {(cycle.status !== 'normal' || cycle.reason) && (
+                      <label className="wb-cycle-field wb-cycle-reason">原因
+                        <input value={cycle.reason} maxLength={256} disabled={!canWrite}
+                          onChange={(event) => patchCycle(cycle.cycle_id, { reason: event.target.value })}
+                          placeholder="变体/异常/未完成循环必填" />
                       </label>
-                    </>
-                  )}
-                </div>
-              ))}
+                    )}
+                    <button type="button" className={`btn sm ghost wb-cycle-more-toggle${moreOpen ? ' on' : ''}`}
+                      title="展开/收起模板与跨循环复用操作"
+                      onClick={() => setCycleMoreOpen((prev) => ({ ...prev, [cycle.cycle_id]: !prev[cycle.cycle_id] }))}>
+                      {moreOpen ? '收起模板 ▴' : '模板/复用 ▾'}
+                    </button>
+                    {moreOpen && (
+                      <div className="wb-cycle-extra">
+                        <label>另存为模板
+                          <input value={cycle.template_name ?? ''} maxLength={128} disabled={!canWrite}
+                            onChange={(event) => patchCycle(cycle.cycle_id, {
+                              template_name: event.target.value,
+                              template_kind: cycle.status === 'variant' ? 'variant' : 'normal',
+                              cycle_template_id: event.target.value ? undefined : cycle.cycle_template_id,
+                            })}
+                            placeholder="例如：正常循环 A" />
+                        </label>
+                        <label>复用已保存模板
+                          <SelectMenu ariaLabel={`循环 ${cycle.cycle_no} 复用已保存模板`}
+                            value={cycle.cycle_template_id ?? ''}
+                            options={[
+                              { value: '', label: '选择模板…' },
+                              ...cycleTemplates.map((template) => ({
+                                value: template.cycle_template_id,
+                                label: `${template.template_name} v${template.revision} · ${template.same_station ? '本工位' : template.same_task ? '本任务' : '同产线'}`,
+                              })),
+                            ]}
+                            disabled={!canWrite}
+                            onChange={(value) => patchCycle(cycle.cycle_id, {
+                              cycle_template_id: value || undefined,
+                              template_name: value ? '' : cycle.template_name,
+                            })}
+                            triggerStyle={{ width: '100%' }} />
+                        </label>
+                        <button type="button" className="btn sm ghost" disabled={!canWrite || !cycle.cycle_template_id}
+                          onClick={() => cycle.cycle_template_id && applyCycleTemplate(cycle.cycle_id, cycle.cycle_template_id)}>
+                          应用模板
+                        </button>
+                        {cycleObservations.length > 1 && (
+                          <label>复用本视频循环
+                            <SelectMenu ariaLabel={`循环 ${cycle.cycle_no} 复用本视频其他循环`}
+                              value=""
+                              options={[
+                                { value: '', label: '选择来源循环…' },
+                                ...cycleObservations.filter((item) => item.cycle_id !== cycle.cycle_id)
+                                  .map((item) => ({ value: item.cycle_id, label: `循环 ${item.cycle_no}` })),
+                              ]}
+                              disabled={!canWrite}
+                              onChange={(value) => { if (value) copyDraftCycle(value, cycle.cycle_id); }}
+                              triggerStyle={{ width: '100%' }} />
+                          </label>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
             <label className="wb-cycle-override">
               样本不足覆盖理由（仅任务负责人/系统管理员可提交）
@@ -4188,7 +4708,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               <summary className="btn sm ghost">版本</summary>
               <div className="wb-more-menu">
                 <button className="btn sm" onClick={startRetest}
-                  title={loaded.elements.length === 0 ? '当前版本还没有要素，无需复测' : '把当前版本封存为只读，新建下一版本空白分解'}>开始复测</button>
+                  title={committedElements.length === 0 ? '当前版本还没有要素，无需复测' : '把当前版本封存为只读，新建下一版本空白分解'}>开始复测</button>
                 <button className="btn sm danger" onClick={cancelRetest} disabled={loaded.station.version <= 1}>作废复测</button>
                 {effVersions.length >= 2 && (
                   <a className="btn sm" href={`#/diff/${encodeURIComponent(loaded.station.station_id)}/${effVersions[effVersions.length - 2].version}/${loaded.station.version}${taskQuery}`}
@@ -4380,9 +4900,9 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         <div className="modal-mask" onClick={() => setShowHelp(false)}>
           <div className="modal shortcut-modal" onClick={(e) => e.stopPropagation()}>
             <h3>动作分解作业指导</h3>
-            <p className="muted">按步骤完成视频分解。下面以连续分析 3 个作业循环为例；一循环生产多件时，按每循环实际合格产量填写。</p>
+            <p className="muted">先选择作业段；每段可独立载入视频、标记循环并分解动作。下面以单段连续分析 3 个循环为例；批量分段加工时，各段分别分解，工位 CT 按勾选纳入的段汇总，段间样本不合并。</p>
             <ol className="sc-flow">
-              <li><b>载入视频</b><span>点击右上「载入视频」，选择当前工位的录像。先确认操作画面、工位和分解版本正确；找不到视频时先检查任务工位关联。</span></li>
+              <li><b>选择作业段并载入视频</b><span>顶部可增加作业段、切换段名和作业方式；未载入视频时点击播放器中央入口选择文件，已载入后可用右上「更换视频」替换当前段。左右侧焊接等分批次加工，应分别选择对应段和视频，不能把不同视频时间轴的循环样本混在一起。</span></li>
               <li><b>标记循环 1 起点</b><span>播放到一遍作业真正开始的固定事件（例如开始取料），暂停并展开「作业循环划分与产量」，点击「标记第 1 个循环起点」。循环表示一遍完整重复作业，不等于一件产品。</span></li>
               <li><b>分解循环 1</b><span>按动作变化逐条记录：播放到动作边界按 <kbd>S</kbd> 分割，或用「新增要素」；选择动作类型、手别并填写描述。用时间线拖边界或 <kbd>I</kbd>/<kbd>O</kbd> 修正起止点。「新要素默认时长」只是新动作片段的初始长度，不是循环时长。</span></li>
               <li><b>标记循环 2</b><span>播放到下一遍作业的同一个起始事件，再点循环标记按钮。按钮会显示「结束循环 1，标记第 2 个起点」；系统自动以此处结束循环 1，并开始循环 2。循环 1 的动作草稿保留并按时间范围关联。</span></li>
@@ -4393,7 +4913,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               <li><b>保存并提交</b><span>草稿会自动保存在当前浏览器；离开前可点「保存草稿」。确认循环边界、件数、动作及周期作业后点「提交分解」。未填写周期作业只会提醒，不阻止提交；样本不足时按页面提示由有权限的负责人填写原因。</span></li>
             </ol>
             <div className="sc-tip">
-              重复的单个动作可用 <kbd>D</kbd> 同上新增；整组循环优先用循环行里的「复用本视频循环」。任意操作记不得位置时按 <kbd>Ctrl</kbd>+<kbd>K</kbd> 打开<b>快捷工具箱</b>，输入名称即可搜索。
+              重复的单个动作可用 <kbd>D</kbd> 同上新增；整组循环优先用循环行里的「复用本视频循环」。任意操作记不得位置时按 <kbd>Ctrl</kbd>+<kbd>K</kbd> 打开<b>快捷工具箱</b>，输入名称即可搜索。输入框/下拉框聚焦时快捷键让位于编辑；按 <kbd>Esc</kbd> 或点击视频区域后可继续操作。
             </div>
 
             {/* 打点粒度示范（会审 P1：新手首次打点必然犹豫，帮助内给正反示例） */}

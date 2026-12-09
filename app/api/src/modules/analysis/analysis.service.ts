@@ -11,6 +11,7 @@ import { TaskStation } from '../../entities/task-station.entity';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
 import { currentTenantId } from '../../tenant/tenant-context';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
+import { DecompositionSegment } from '../../entities/decomposition-segment.entity';
 import {
   aggregateCycleElements,
   computeCycleMetrics,
@@ -19,6 +20,7 @@ import {
   type CycleElementTime,
 } from '../elements/cycle-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
+import { aggregateStationSegments, type StationSegmentAggregation } from '../elements/segment-metrics';
 
 export type AnalysisSource = 'manual' | 'ai_assisted';
 
@@ -108,14 +110,32 @@ export class AnalysisService {
       })
       : [];
     const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
-    const cycleActions = cycles.length ? aggregateCycleElements(rawElements as any[], cycles, templateActions) : null;
+    const segments = scope.task_id
+      ? await this.ds.getRepository(DecompositionSegment).find({
+        where: {
+          tenant_id: currentTenantId() ?? 'DEFAULT',
+          task_id: scope.task_id,
+          station_id: stationId,
+          bol_version: analysisStation.version,
+          is_active: 1,
+        },
+        order: { segment_no: 'ASC' },
+      })
+      : [];
+    const segmented = aggregateStationSegments(cycles, rawElements as any[], templateActions, segments);
+    const cycleActions = segmented ?? (cycles.length ? aggregateCycleElements(rawElements as any[], cycles, templateActions) : null);
     const allElements = cycleActions?.actions ?? elementsWithPeriodicUnitTime(rawElements as any[], cycles);
     const elements = filterBySource(allElements, source);
     const metricElements = filterBySource(rawElements, source);
+    const sourceSegmented = source
+      ? aggregateStationSegments(cycles, metricElements as any[], templateActions, segments)
+      : segmented;
     const sourceCycleActions = source
-      ? aggregateCycleElements(metricElements as any[], cycles, templateActions)
+      ? sourceSegmented ?? aggregateCycleElements(metricElements as any[], cycles, templateActions)
       : cycleActions;
-    const cycleMetrics = cycles.length ? computeCycleMetrics(cycles, metricElements as any[], templateActions) : null;
+    const cycleMetrics = !segmented && cycles.length
+      ? computeCycleMetrics(cycles, metricElements as any[], templateActions)
+      : null;
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
     const result = analyzeStation(analysisStation, elements, vaRules.json, wasteRules.json);
@@ -125,9 +145,11 @@ export class AnalysisService {
       element_source: source ?? 'all',
       source_counts: sourceCounts,
       cycle_metrics: cycleMetrics,
+      segment_metrics: sourceSegmented,
       cycle_action_variations: (cycleActions?.variations ?? [])
         .filter((variation) => !source || variation.source === source),
       template_coverage: sourceCycleActions?.template_coverage ?? null,
+      template_coverage_by_segment: sourceSegmented?.template_coverage_by_segment ?? [],
       cycle_action_outliers: cycleActionOutliers(sourceCycleActions?.actions ?? []),
       rule_versions: { va_rules: vaRules.version, waste_triggers: wasteRules.version },
       task_scope: scopeMarker(scope),
@@ -200,12 +222,28 @@ export class AnalysisService {
       })
       : [];
     const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
-    const cycleActions = cycles.length ? aggregateCycleElements(rawElements as any[], cycles, templateActions) : null;
+    const segments = scope.task_id
+      ? await this.ds.getRepository(DecompositionSegment).find({
+        where: {
+          tenant_id: currentTenantId() ?? 'DEFAULT',
+          task_id: scope.task_id,
+          station_id: station.station_id,
+          bol_version: version,
+          is_active: 1,
+        },
+        order: { segment_no: 'ASC' },
+      })
+      : [];
+    const segmented = aggregateStationSegments(cycles, rawElements as any[], templateActions, segments);
+    const cycleActions = segmented ?? (cycles.length ? aggregateCycleElements(rawElements as any[], cycles, templateActions) : null);
     const allElements = cycleActions?.actions ?? elementsWithPeriodicUnitTime(rawElements as any[], cycles);
     const elements = filterBySource(allElements, source);
     const metricElements = filterBySource(rawElements, source);
+    const sourceSegmented = source
+      ? aggregateStationSegments(cycles, metricElements as any[], templateActions, segments)
+      : segmented;
     const sourceCycleActions = source
-      ? aggregateCycleElements(metricElements as any[], cycles, templateActions)
+      ? sourceSegmented ?? aggregateCycleElements(metricElements as any[], cycles, templateActions)
       : cycleActions;
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
@@ -214,10 +252,14 @@ export class AnalysisService {
       ...result,
       element_source: source ?? 'all',
       source_counts: sourceCounts,
-      cycle_metrics: cycles.length ? computeCycleMetrics(cycles, metricElements as any[], templateActions) : null,
+      cycle_metrics: !segmented && cycles.length
+        ? computeCycleMetrics(cycles, metricElements as any[], templateActions)
+        : null,
+      segment_metrics: sourceSegmented,
       cycle_action_variations: (cycleActions?.variations ?? [])
         .filter((variation) => !source || variation.source === source),
       template_coverage: sourceCycleActions?.template_coverage ?? null,
+      template_coverage_by_segment: sourceSegmented?.template_coverage_by_segment ?? [],
       cycle_action_outliers: cycleActionOutliers(sourceCycleActions?.actions ?? []),
     };
   }
@@ -294,8 +336,9 @@ export class AnalysisService {
     const rows: { station: any; elements: any[] }[] = [];
     const sourceStationCounts = { manual: 0, ai_assisted: 0 };
     const sourceMissingStationIds: Record<AnalysisSource, string[]> = { manual: [], ai_assisted: [] };
-    const cycleActionVariations: { station_id: string; cycle_id: string; cycle_no: number; kind: string; representative_seq?: number; sample_seq?: number; analysis_seq?: number; representative_desc?: string; sample_desc?: string }[] = [];
+    const cycleActionVariations: { station_id: string; cycle_id: string; cycle_no: number; kind: string; representative_seq?: number; sample_seq?: number; analysis_seq?: number; representative_desc?: string; sample_desc?: string; segment_id?: string; segment_no?: number; segment_name?: string }[] = [];
     const cycleMetricsByStation: Record<string, ReturnType<typeof computeCycleMetrics>> = {};
+    const segmentMetricsByStation: Record<string, StationSegmentAggregation> = {};
     const missingStationIds: string[] = [];
     for (const { station, seqNo } of lineStations) {
       const raw = await this.elementRepo.find(
@@ -314,10 +357,27 @@ export class AnalysisService {
         })
         : [];
       const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
-      const cycleActions = cycles.length ? aggregateCycleElements(raw as any[], cycles, templateActions) : null;
+      const segments = scope.task_id
+        ? await this.ds.getRepository(DecompositionSegment).find({
+          where: {
+            tenant_id: currentTenantId() ?? 'DEFAULT',
+            task_id: scope.task_id,
+            station_id: station.station_id,
+            bol_version: station.version,
+            is_active: 1,
+          },
+          order: { segment_no: 'ASC' },
+        })
+        : [];
+      const segmented = aggregateStationSegments(cycles, raw as any[], templateActions, segments);
+      const cycleActions = segmented ?? (cycles.length ? aggregateCycleElements(raw as any[], cycles, templateActions) : null);
       const all = cycleActions?.actions ?? elementsWithPeriodicUnitTime(raw as any[], cycles);
       const metricElements = filterBySource(raw, source);
-      if (cycles.length) cycleMetricsByStation[station.station_id] = computeCycleMetrics(cycles, metricElements as any[], templateActions);
+      const sourceSegmented = source
+        ? aggregateStationSegments(cycles, metricElements as any[], templateActions, segments)
+        : segmented;
+      if (sourceSegmented) segmentMetricsByStation[station.station_id] = sourceSegmented;
+      else if (cycles.length) cycleMetricsByStation[station.station_id] = computeCycleMetrics(cycles, metricElements as any[], templateActions);
       for (const variation of cycleActions?.variations ?? []) {
         if (source && variation.source !== source) continue;
         cycleActionVariations.push({ station_id: station.station_id, ...variation });
@@ -371,6 +431,7 @@ export class AnalysisService {
       source_missing_station_ids: sourceMissingStationIds,
       cycle_action_variations: cycleActionVariations,
       cycle_metrics_by_station: cycleMetricsByStation,
+      segment_metrics_by_station: segmentMetricsByStation,
       rule_versions: { va_rules: vaRules.version, waste_triggers: wasteRules.version },
     };
   }
