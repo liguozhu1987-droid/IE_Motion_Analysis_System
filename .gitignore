@@ -29,7 +29,8 @@ app/web/shots/
 ~$*
 .workbuddy/tmp/
 
-# 单文件发布包（195MB，走拷贝分发不进 git）
+# 发布包及解压目录（体积大，走拷贝分发不进 git）
+deliverables/IE-Platform-*.zip
 deliverables/IE-Platform-*/
 
 # WorkBuddy 平台自动化内部数据（非项目产物）
