@@ -7,6 +7,7 @@
     "build": "npm --prefix app/api run build && npm --prefix app/web run build",
     "build:api": "npm --prefix app/api run build",
     "build:web": "npm --prefix app/web run build",
+    "package:windows": "npm run build && node app/api/scripts/package-sea.mjs",
     "start:api": "npm --prefix app/api run start",
     "dev:web": "npm --prefix app/web run dev",
     "typecheck": "npm --prefix app/api run typecheck && npm --prefix app/web exec tsc --noEmit",

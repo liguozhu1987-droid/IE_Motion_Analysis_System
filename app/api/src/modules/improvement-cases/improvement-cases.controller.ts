@@ -1,6 +1,8 @@
 import { Body, Controller, Get, HttpCode, Param, Patch, Post, Query } from '@nestjs/common';
 import { ImprovementCasesService } from './improvement-cases.service';
-import { CreateCaseDto, PromoteCasesDto, ReviewCaseDto, UpdateActualsDto, UpdateCaseDto, VerifyCaseDto } from './dto';
+import {
+  CreateCaseDto, PromoteCasesDto, ReviewCaseDto, SaveCaseAttributionDto, UpdateActualsDto, UpdateCaseDto, VerifyCaseDto,
+} from './dto';
 import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { CurrentUser } from '../../rbac/current-user.decorator';
 import { AuthUser } from '../../auth/auth-user.interface';
@@ -156,5 +158,26 @@ export class ImprovementCasesController {
   async verify(@Param('id') id: string, @Body() body: VerifyCaseDto, @CurrentUser() user: AuthUser) {
     await this.assertWritable(id, user);
     return this.cases.verify(id, body, user.username);
+  }
+
+  /** 保存人工确认的改善前后要素映射及对应复测版本 */
+  @Patch(':id/attribution')
+  @RequirePermission('suggestion:status')
+  async saveAttribution(
+    @Param('id') id: string,
+    @Body() body: SaveCaseAttributionDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    await this.assertWritable(id, user);
+    return this.cases.saveAttribution(id, body, user.username);
+  }
+
+  /** 用已确认映射的后版要素标准工时回填 Case after_ct；不分摊工位净 ΔCT */
+  @Post(':id/verify-comparison')
+  @HttpCode(200)
+  @RequirePermission('suggestion:status')
+  async verifyComparison(@Param('id') id: string, @CurrentUser() user: AuthUser) {
+    await this.assertWritable(id, user);
+    return this.cases.verifyComparison(id, user.username);
   }
 }

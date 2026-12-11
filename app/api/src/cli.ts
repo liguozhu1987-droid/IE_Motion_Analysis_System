@@ -31,7 +31,7 @@ void (async () => {
       await import('../scripts/seed.js');
       return;
     case 'version':
-      console.log(`IE-Platform 1.0.1 (node ${process.version}, sea)`);
+      console.log(`IE-Platform 1.0.2 (node ${process.version}, sea)`);
       return;
     case 'stop': {
       // 自带停止命令：读 PID 文件 + process.kill，不依赖 taskkill/PATH，

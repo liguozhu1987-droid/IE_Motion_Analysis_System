@@ -98,7 +98,7 @@ const reviewPolicy = {
   ),
 };
 
-assert.equal(WASTE_PROMPT_VERSION, 'WV10');
+assert.equal(WASTE_PROMPT_VERSION, 'WV11');
 assert.equal(FAIL_CLOSED_WASTE_VALIDATION_POLICY.thresholds.issuesTotalMax, 24);
 assert.equal(FAIL_CLOSED_WASTE_VALIDATION_POLICY.thresholds.issueElementsPerProblemRecommendedMax, 3);
 assert(FAIL_CLOSED_WASTE_VALIDATION_POLICY.issueGranularity.splitDimensions.includes('方向/角度'));
@@ -275,7 +275,7 @@ assert.match(missingElement.batchBlocked, /全要素分析覆盖不完整/);
 const missingDimension = issue([1, 2, 3], '动作浪费', 'S');
 delete missingDimension.five_w.improvement_dimensions.tools;
 const incomplete = checkWastePayload([], [missingDimension], ctx);
-assert.match(incomplete.batchBlocked, /WV10 缺少完整分析字段/);
+assert.match(incomplete.batchBlocked, /WV11 缺少完整分析字段/);
 
 const unanchored = issue([1], '持住', 'E', 'D');
 unanchored.five_w.evidence = '仅凭感觉认为动作可能存在浪费';
@@ -307,7 +307,7 @@ const vaElimination = checkWastePayload([], [
   issue([2], '搬运', 'E', 'D'),
   issue([3], '动作浪费', 'S'),
 ], ctx);
-assert.match(vaElimination.batchBlocked, /WV10/);
+assert.match(vaElimination.batchBlocked, /WV11/);
 assert.match(vaElimination.batchBlocked, /全要素分析覆盖不完整/);
 assert(vaElimination.trace.some((entry) => entry.rule === 'W2.1' && entry.hit));
 
@@ -425,7 +425,7 @@ assert.equal(ref(1, 'E', 'D'), 4);
 assert.equal(ref(3, 'S', 'A'), 0);
 assert.equal(ref(3, 'S', 'D'), 2);
 
-console.log('AI waste analysis WV10: PASS');
+console.log('AI waste analysis WV11: PASS');
 
 void (async () => {
   const { AiWasteService } = require('../dist/src/modules/ai-waste/ai-waste.service.js');
@@ -451,6 +451,16 @@ void (async () => {
     five_w: JSON.stringify({ assessment_status: 'supported' }),
     validation_trace: JSON.stringify([{ rule: 'W2.1', hit: true }]),
   }), true, 'issues flagged for quality review cannot be confirmed directly');
+  reviewGuard.rules = { getActive: () => ({ json: { triggers: [] } }) };
+  const flaggedIssueVo = reviewGuard.issueVo({
+    issue_id: 'I-flagged', batch_id: 'B1', finding_id: null, station_id: 'S1', version: 1,
+    element_refs: '1', waste_type: '搬运', problem: '需复核', ecrs: 'S', suggestion: '复核',
+    est_save_s: 0, priority: 1, tier: 'P3', status: '待处理',
+    five_w: JSON.stringify({ assessment_status: 'supported', evidence: '#1「动作原文」' }),
+    validation_trace: JSON.stringify([{ rule: 'W2.1', hit: true }]),
+    created_at: new Date(),
+  });
+  assert.equal(flaggedIssueVo.requires_manual_review, true, 'issue DTO exposes backend review gate for frontend actions');
   assert.equal(reviewGuard.issueRequiresManualReview({
     five_w: JSON.stringify({ assessment_status: 'supported' }),
     validation_trace: JSON.stringify([{ rule: 'W2.3', hit: false }]),

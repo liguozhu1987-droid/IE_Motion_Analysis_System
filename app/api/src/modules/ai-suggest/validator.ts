@@ -3,7 +3,7 @@
  * 纯函数：规则集/要素/分析结果由调用方注入；处置写 validation_trace。
  *
  * R1 结构与引用：R1.1 Schema / R1.2 枚举（method、difficulty、factor 六档动态、waste_type 动态白名单）
- *               / R1.3 引用 / R1.4 文本 / R1.5 去重
+ *               / R1.3 引用 / R1.4 文本 / R1.5 去重 / R1.7 跨作业段引用拒绝
  * R2 业务逻辑：  R2.1 VA+E→剔除；R2.2 RNVA+E 依据校验（缺→降级 S）+条件词加签
  *               / R2.3 NVA 分型（可避免放行、不可避免剔除）/ R2.4 est_save_s 语义+上界防御
  *               / R2.5 矛盾检测 / R2.6 收益一致性
@@ -13,8 +13,9 @@
  */
 import { round2 } from '../../core/shared/util';
 import { FiveW, normalizeFiveW } from '../../core/improvement/case-helpers';
+import { promptSegmentKey } from '../elements/segment-prompt';
 
-export const PROMPT_VERSION = 'PV1';
+export const PROMPT_VERSION = 'PV2';
 
 /** 条件词正则（R2.2）：命中 → risk_flags += needs_quality_redline（正交加签，不剔除） */
 const CONDITIONAL_RE = /(若|如|经确认|评估后|不影响)/;
@@ -32,6 +33,9 @@ export interface ValidationElement {
   std_time: number;
   hand: string;
   desc: string;
+  segment_id?: string | null;
+  segment_no?: number | null;
+  segment_name?: string | null;
 }
 
 export interface ValidationContext {
@@ -181,6 +185,13 @@ export function validateSuggestions(
       continue;
     }
     const targetEls = seqs.map((q) => bySeq.get(q)!);
+    if (new Set(targetEls.map(promptSegmentKey)).size > 1) {
+      trace.push({
+        round: 'R1', rule: 'R1.7', hit: true, disposition: 'drop',
+        reason: '一条建议引用了多个作业段；请按段拆分后重新分析',
+      });
+      continue;
+    }
 
     // —— R1.4 文本：10≤trim(measure)≤200；E 类 eliminate_basis≥8 字（裁决 3）——
     const measure = String(s.measure).trim();

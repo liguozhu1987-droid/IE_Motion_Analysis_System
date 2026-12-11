@@ -213,7 +213,7 @@ async function downloadFile(
   return res.headers.get('X-Export-Stats');
 }
 
-const get = <T,>(path: string) => request<T>(path);
+const get = <T,>(path: string, options?: RequestInit) => request<T>(path, options);
 const post = <T,>(path: string, body?: unknown) =>
   request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
 const put = <T,>(path: string, body: unknown) => request<T>(path, { method: 'PUT', body: JSON.stringify(body) });
@@ -393,6 +393,7 @@ export interface StationVersion {
 export interface Element {
   element_id: string; tenant_id: string; station_id: string;
   seq: number; start_ms: number; dur_s: number;
+  actor_kind?: 'person' | 'machine';
   hand: string; type: string; desc: string; va_class: string;
   outlier_flag: number; outlier_reason: string | null; video_id: string | null;
   rating: number; allowance: number; std_time: number; bol_version: number;
@@ -403,10 +404,17 @@ export interface Element {
   cycle_id?: string | null;
   cycle_action_key?: string | null;
   segment_id?: string | null;
+  segment_no?: number;
+  segment_name?: string;
+  segment_seq?: number;
   template_element_id?: string | null;
   activity_kind?: 'cycle' | 'periodic';
   frequency_qty?: number;
   frequency_unit?: 'piece' | 'cycle';
+  machine_desc?: string | null;
+  machine_start_ms?: number | null;
+  machine_end_ms?: number | null;
+  wait_mode?: 'must_attend' | 'free_to_leave' | null;
 }
 export interface CycleObservation {
   cycle_id: string; tenant_id?: string; task_id: string; station_id: string;
@@ -447,6 +455,7 @@ export interface CycleMetrics {
 }
 export interface CycleActionOutlier {
   element_id: string; seq: number; type: string; desc: string;
+  segment_id?: string; segment_no?: number; segment_name?: string; segment_seq?: number;
   statistical_outlier_cycle_numbers: number[];
   effective_sample_count: number; eligible_cycle_count: number;
 }
@@ -502,6 +511,7 @@ export interface StationAnalysis {
   cycle_action_variations?: {
     cycle_id: string; cycle_no: number; source?: 'manual' | 'ai_assisted'; kind: 'missing' | 'additional' | 'changed';
     representative_seq?: number; sample_seq?: number; analysis_seq?: number;
+    segment_id?: string; segment_no?: number; segment_name?: string;
     representative_desc?: string; sample_desc?: string;
   }[];
   task_scope?: { task_id: string | null; task_no: string | null; source: 'explicit' | 'inherited' | 'legacy-fallback' | 'none'; fallback: boolean };
@@ -516,6 +526,7 @@ export interface StationAnalysis {
 /** 动作分析明细行（v3.48）：seq/ST/作业内容/分类/浪费类型/改善方向 */
 export interface MotionDetailRow {
   element_id: string; seq: number; type: string; desc: string;
+  segment_id?: string; segment_no?: number; segment_name?: string; segment_seq?: number;
   va_class: string; std_time: number; is_cycle_variation?: boolean;
   /** 命中该要素的浪费类型名（要素级 + 工位级聚合并集，可多个） */
   waste_types: string[];
@@ -525,10 +536,11 @@ export interface MotionDetailRow {
 export interface LineRow {
   seq_no: number; station_id: string; station_code?: string; name: string; version: number;
   ct_s: number; tt_s: number; va_s: number; rnva_s: number; nva_s: number; va_pct: number;
+  wait_s: number; operator_ct_s: number; operator_va_s: number; operator_rnva_s: number; operator_nva_s: number; operator_va_pct: number;
   element_count: number; outlier_count: number; waste_count: number; is_bottleneck: boolean;
 }
 export interface LineAnalysis {
-  line_id: string; tt_s: number; station_count: number; balance_rate: number; rows: LineRow[];
+  line_id: string; tt_s: number; station_count: number; balance_rate: number; operator_balance_rate: number; rows: LineRow[];
   bottleneck: { station_id: string; station_code?: string; name: string; ct_s: number; tt_s: number; gap_s: number; va_pct: number; waste_count: number }[];
   totals: { ct_s: number; va_s: number; rnva_s: number; nva_s: number; outlier_count: number };
   element_source?: 'all' | 'manual' | 'ai_assisted';
@@ -542,12 +554,174 @@ export interface LineAnalysis {
     station_id: string; cycle_id: string; cycle_no: number; source?: 'manual' | 'ai_assisted';
     kind: 'missing' | 'additional' | 'changed';
     representative_seq?: number; sample_seq?: number; analysis_seq?: number;
+    segment_id?: string; segment_no?: number; segment_name?: string;
     representative_desc?: string; sample_desc?: string;
   }[];
-  rule_versions: { va_rules: number; waste_triggers: number };
+  rule_versions: { va_rules: number; waste_triggers: number; motion_standard: number };
   /** v3.3 产线元数据（t_line + t_tenant enrich；无记录时降级为 lineId/null） */
   line_name?: string; process_type?: string | null; product_type?: string | null;
   product_project?: string | null; region?: string | null; company?: string | null;
+}
+export interface TaskLineBalanceSuggestion {
+  title: string;
+  method: 'E' | 'C' | 'R' | 'S' | 'BALANCE';
+  problem: string;
+  measure: string;
+  expected_effect: string;
+  risk: string;
+  verification: string;
+  references: {
+    station_id: string;
+    station_code: string;
+    station_name: string;
+    version: number;
+    elements: {
+      seq: number; type: string; desc: string; va_class: string; std_time: number;
+      segment_id?: string | null; segment_no?: number | null; segment_name?: string | null;
+      segment_seq?: number | null;
+    }[];
+  }[];
+}
+export interface TaskLineBalanceSuggestionResult {
+  task_id: string;
+  generated_at: string;
+  generated_by: 'ai';
+  status: 'pending_review';
+  model: string;
+  balance_rate: number;
+  station_count: number;
+  expected_station_count: number;
+  missing_station_ids: string[];
+  discarded_count: number;
+  suggestions: TaskLineBalanceSuggestion[];
+}
+
+export type LineBalancePlanStatus = 'draft' | 'in_review' | 'published' | 'superseded';
+export type LineBalancePlanCategory = 'work' | 'machine' | 'walk' | 'wait';
+export type LineBalancePlanWaitMode = 'must_attend' | 'free_to_leave';
+
+export interface LineBalancePlanRecord {
+  plan_id: string;
+  task_id: string;
+  plan_name: string;
+  status: LineBalancePlanStatus;
+  version_no: number;
+  parent_plan_id: string | null;
+  source_fingerprint: string;
+  takt_s: number | string | null;
+  created_by_user_id: string;
+  submitted_at: string | null;
+  published_at: string | null;
+  review_note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LineBalancePlanOperator {
+  op_id: string;
+  op_code: string;
+  seq_no: number;
+  label: string | null;
+}
+
+export interface LineBalancePlanItem {
+  item_id?: string;
+  source_derived?: boolean;
+  source_element_id: string | null;
+  source_segment_id: string | null;
+  source_seq: number | null;
+  description: string;
+  station_id: string;
+  station_code_snapshot?: string;
+  station_name_snapshot?: string;
+  op_code: string;
+  time_category: LineBalancePlanCategory | null;
+  source_std_time_s?: number | string;
+  standard_time_s: number | string;
+  activity_kind: 'cycle' | 'periodic';
+  frequency_qty: number | string;
+  frequency_unit: 'piece' | 'cycle';
+  station_order: number;
+  op_order: number;
+  parallel_group: string | null;
+  wait_mode: LineBalancePlanWaitMode | null;
+  walk_from_station_id: string | null;
+  walk_to_station_id: string | null;
+  operator_required: number | boolean;
+}
+
+export interface LineBalancePlanItemRemoval {
+  item_id?: string | null;
+  source_element_id: string | null;
+  source_segment_id: string | null;
+  source_seq: number | null;
+  description: string;
+  station_id: string;
+  station_code_snapshot?: string;
+  station_name_snapshot?: string;
+  op_code: string;
+  time_category: LineBalancePlanCategory | null;
+  standard_time_s: number;
+  source_derived?: boolean;
+  reason: string;
+}
+
+export interface LineBalancePlanItemRemovalLog extends Omit<LineBalancePlanItemRemoval, 'reason' | 'source_derived'> {
+  log_id: string;
+  operator: string;
+  created_at: string;
+  reason: string;
+}
+
+export interface LineBalancePlanStation {
+  station_id: string;
+  station_code: string;
+  station_name: string;
+  seq_no: number;
+}
+
+export interface LineBalancePlanAnalysisRow {
+  station_id?: string;
+  station_code?: string;
+  station_name?: string;
+  op_code?: string;
+  label?: string | null;
+  ct_s?: number;
+  labor_content_s?: number;
+  workload_s?: number;
+  category_s: Record<LineBalancePlanCategory, number>;
+  is_bottleneck: boolean;
+}
+
+export interface LineBalancePlanAnalysis {
+  station_rows: LineBalancePlanAnalysisRow[];
+  operator_rows: LineBalancePlanAnalysisRow[];
+  line_bottleneck_s: number;
+  takt_s: number | null;
+  takt_load_pct: number | null;
+  station_balance_rate: number;
+  operator_balance_rate: number;
+  timeline: { item_id: string; start_s: number; end_s: number }[];
+  elapsed_s: number;
+  issues: { code: string; item_ids: string[]; message: string }[];
+}
+
+export interface LineBalancePlanPreview {
+  analysis: LineBalancePlanAnalysis;
+  source_is_current: boolean;
+}
+
+export interface LineBalancePlanBundle {
+  plan: LineBalancePlanRecord;
+  operators: LineBalancePlanOperator[];
+  items: LineBalancePlanItem[];
+  dependencies: { dependency_id: string; predecessor_item_id: string; successor_item_id: string }[];
+  source_is_current: boolean;
+  analysis: LineBalancePlanAnalysis;
+  task_owner_user_id: string | null;
+  can_edit: boolean;
+  can_approve: boolean;
+  stations: LineBalancePlanStation[];
 }
 
 /* ---------------- 主数据：项目 / 产线（v3.7 新建分析对象向导） ---------------- */
@@ -670,6 +844,115 @@ export interface CompareResult {
   curr: { version: number; ct: number; metrics: Metrics; element_count: number; line?: 'manual' | 'ai' | 'mixed' };
   delta_ct: number; pairing_rate: number; pairs: PairRow[]; added: Element[]; removed: Element[];
   benefit: CompareBenefit | null; params_configured: boolean; warnings: string[];
+}
+export interface LineScenarioOptions {
+  task: { task_id: string; task_no: string; name: string; line_id: string };
+  source_line: 'manual' | 'ai';
+  source: 'manual' | 'ai_assisted';
+  stations: {
+    station_id: string;
+    station_code: string;
+    station_name: string;
+    seq_no: number;
+    baseline_version: number;
+    linked_measures: {
+      case_id: string;
+      measure: string;
+      status: 'pending' | 'accepted' | 'rejected' | 'ignored';
+      element_ids: string[];
+      actual_completed_at: string | null;
+      verified_at: string | null;
+      before_ct: number | null;
+      after_ct: number | null;
+      after_bol_version: number | null;
+      element_mappings: CaseElementMappingGroup[] | null;
+      attribution_confirmed_by: string | null;
+      attribution_confirmed_at: string | null;
+    }[];
+    available_versions: number[];
+  }[];
+}
+export interface LineScenarioSide {
+  ct: number;
+  va: number;
+  rnva: number;
+  nva: number;
+}
+export interface LineScenarioSummary {
+  total_ct_s: number;
+  bottleneck_ct_s: number;
+  bottlenecks: { station_id: string; station_code: string; station_name: string; ct_s: number }[];
+  balance_rate: number;
+  va_s: number;
+  rnva_s: number;
+  nva_s: number;
+  va_pct: number;
+  rnva_pct: number;
+  nva_pct: number;
+}
+export interface LineScenarioPairSide {
+  element_id: string;
+  seq: number;
+  type: string;
+  desc: string;
+  std_time: number;
+  va_class: string;
+}
+export interface LineScenarioElementPair {
+  prev: LineScenarioPairSide | null;
+  curr: LineScenarioPairSide | null;
+  quality: 'success' | 'partial' | 'unmatched';
+  rule: string;
+  delta_std: number;
+  referenced: boolean;
+}
+export interface LineScenarioResult {
+  task: LineScenarioOptions['task'];
+  source_line: LineScenarioOptions['source_line'];
+  source: LineScenarioOptions['source'];
+  scenario_kind: 'mixed_retest_and_baseline' | 'fully_retested';
+  generated_at: string;
+  before: LineScenarioSummary;
+  after: LineScenarioSummary;
+  delta: {
+    work_content_s: number;
+    bottleneck_ct_s: number;
+    balance_rate_pp: number;
+    va_s: number;
+    rnva_s: number;
+    nva_s: number;
+  };
+  coverage: { station_count: number; retested_count: number; reused_count: number; retested_pct: number };
+  rows: {
+    station_id: string;
+    station_code: string;
+    station_name: string;
+    seq_no: number;
+    baseline_version: number;
+    after_version: number;
+    status: 'retested' | 'reused';
+    before: LineScenarioSide;
+    after: LineScenarioSide;
+    quality: {
+      before: { sample_count: number | null; outlier_count: number };
+      after: { sample_count: number | null; outlier_count: number };
+    };
+    delta_ct: number;
+    element_comparison: {
+      pairing_rate: number;
+      pairs: LineScenarioElementPair[];
+      added: LineScenarioPairSide[];
+      removed: LineScenarioPairSide[];
+      warnings: string[];
+    } | null;
+  }[];
+  warnings: string[];
+}
+export interface CaseElementMappingGroup {
+  before_element_ids: string[];
+  after_element_ids: string[];
+  change_type: 'unchanged' | 'modified' | 'merged' | 'split' | 'removed' | 'added' | 'unmatched';
+  reason: string | null;
 }
 export interface BenefitParamsLine {
   line_id: string; rate_yuan_per_hour: number; daily_output: number; land_rate: number;
@@ -851,6 +1134,8 @@ export interface ImprovementCaseVo {
   actual_measure: string | null; actual_completed_at: string | null; actual_save_s: number | null;
   verified_by: string | null; verified_at: string | null;
   before_ct: number | null; after_ct: number | null;
+  after_bol_version: number | null; element_mappings: CaseElementMappingGroup[] | null;
+  attribution_confirmed_by: string | null; attribution_confirmed_at: string | null;
   effect_gap: number | null; effect_ratio: number | null;
   created_at: string; updated_at: string;
 }
@@ -926,7 +1211,10 @@ export const api = {
     patch<Station>(`/stations/${encodeURIComponent(id)}`, payload),
   /** 删除工位（v3.21 主数据维护）：级联删除全部版本要素与改善记录，不可恢复 */
   deleteStation: (id: string) =>
-    del<{ station_id: string; deleted: boolean; cascaded: { elements: number; improvements: number } }>(
+    del<{ station_id: string; deleted: boolean; cascaded: {
+      elements: number; improvements: number; cases: number; taskAssociations: number;
+      segments: number; analysisSets: number; planItems: number;
+    } }>(
       `/stations/${encodeURIComponent(id)}`),
   startRetest: (id: string, taskId?: string | null) =>
     post<Station>(taskQuery(`/stations/${encodeURIComponent(id)}/retest`, taskId), {}),
@@ -995,7 +1283,60 @@ export const api = {
   workbenchDigestPreference: () => get<WorkbenchDigestPreference>('/me/workbench/digest'),
   setWorkbenchDigestPreference: (enabled: boolean) =>
     patch<WorkbenchDigestPreference>('/me/workbench/digest', { enabled }),
-  taskDetail: (id: string) => get<TaskDetail>(`/tasks/${encodeURIComponent(id)}`),
+  taskDetail: (id: string) => get<TaskDetail>(`/tasks/${encodeURIComponent(id)}`, { cache: 'no-store' }),
+  lineBalancePlans: (taskId: string) =>
+    get<{ items: LineBalancePlanRecord[] }>(`/tasks/${encodeURIComponent(taskId)}/line-balance-plans`),
+  lineBalancePlan: (taskId: string, planId: string) =>
+    get<LineBalancePlanBundle>(`/tasks/${encodeURIComponent(taskId)}/line-balance-plans/${encodeURIComponent(planId)}`),
+  lineBalancePlanItemRemovals: (taskId: string, planId: string, q = '', page = 1) => {
+    const params = new URLSearchParams({ page: String(page) });
+    if (q.trim()) params.set('q', q.trim());
+    return get<{ items: LineBalancePlanItemRemovalLog[]; total: number; page: number; page_size: number }>(
+      `/tasks/${encodeURIComponent(taskId)}/line-balance-plans/${encodeURIComponent(planId)}/item-removals?${params.toString()}`,
+    );
+  },
+  deleteLineBalancePlan: (taskId: string, planId: string) =>
+    del<{ plan_id: string; deleted: true }>(
+      `/tasks/${encodeURIComponent(taskId)}/line-balance-plans/${encodeURIComponent(planId)}`),
+  previewLineBalancePlan: (
+    taskId: string,
+    planId: string,
+    payload: {
+      takt_s: number | null;
+      operators: { op_code: string; seq_no: number; label: string | null }[];
+      items: LineBalancePlanItem[];
+    },
+  ) => post<LineBalancePlanPreview>(
+    `/tasks/${encodeURIComponent(taskId)}/line-balance-plans/${encodeURIComponent(planId)}/preview`, payload),
+  createLineBalancePlan: (taskId: string, plan_name?: string) =>
+    post<LineBalancePlanBundle>(`/tasks/${encodeURIComponent(taskId)}/line-balance-plans`, { plan_name }),
+  saveLineBalancePlan: (
+    taskId: string,
+    planId: string,
+    payload: {
+      plan_name: string;
+      takt_s: number | null;
+      operators: { op_code: string; seq_no: number; label: string | null }[];
+      items: LineBalancePlanItem[];
+      removed_items?: LineBalancePlanItemRemoval[];
+    },
+  ) => patch<LineBalancePlanBundle>(
+    `/tasks/${encodeURIComponent(taskId)}/line-balance-plans/${encodeURIComponent(planId)}`, payload),
+  cloneLineBalancePlan: (taskId: string, planId: string) =>
+    post<LineBalancePlanBundle>(
+      `/tasks/${encodeURIComponent(taskId)}/line-balance-plans/${encodeURIComponent(planId)}/clone`, {}),
+  submitLineBalancePlan: (taskId: string, planId: string) =>
+    post<LineBalancePlanBundle>(
+      `/tasks/${encodeURIComponent(taskId)}/line-balance-plans/${encodeURIComponent(planId)}/submit`, {}),
+  publishLineBalancePlan: (taskId: string, planId: string) =>
+    post<LineBalancePlanBundle>(
+      `/tasks/${encodeURIComponent(taskId)}/line-balance-plans/${encodeURIComponent(planId)}/publish`, {}),
+  rejectLineBalancePlan: (taskId: string, planId: string, review_note: string) =>
+    post<LineBalancePlanBundle>(
+      `/tasks/${encodeURIComponent(taskId)}/line-balance-plans/${encodeURIComponent(planId)}/reject`, { review_note }),
+  generateTaskLineBalanceSuggestions: (id: string) =>
+    post<TaskLineBalanceSuggestionResult>(
+      `/tasks/${encodeURIComponent(id)}/line-balance/suggestions`, {}),
   taskMembers: (id: string) => get<{ items: TaskMember[] }>(`/tasks/${encodeURIComponent(id)}/members`),
   taskMemberCandidates: (id: string, q?: string) => {
     const qs = q?.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
@@ -1252,7 +1593,8 @@ export const api = {
      *  source 可选：不传 = 旧行为（服务端默认 ai_assisted 线，逐字节不变）。 */
     latest: (stationId: string, source?: AiWasteElementSource) =>
       get<AiWasteLatestResult>(taskQuery(
-        `/stations/${encodeURIComponent(stationId)}/ai-waste/latest${source ? `?source=${source}` : ''}`, getCurrentTaskId())),
+        `/stations/${encodeURIComponent(stationId)}/ai-waste/latest${source ? `?source=${source}` : ''}`, getCurrentTaskId()),
+      { cache: 'no-store' }),
     /** 批次历史（只读溯源；source 可选，缺省 ai_assisted 线） */
     batches: (stationId: string, source?: AiWasteElementSource) =>
       get<AiWasteBatchesResult>(taskQuery(
@@ -1288,7 +1630,8 @@ export const api = {
       if (opts?.source) qs.set('source', opts.source);
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
       return get<AiWasteItemsResult>(taskQuery(
-        `/stations/${encodeURIComponent(stationId)}/ai-waste/items${suffix}`, getCurrentTaskId()));
+        `/stations/${encodeURIComponent(stationId)}/ai-waste/items${suffix}`, getCurrentTaskId()),
+      { cache: 'no-store' });
     },
     analysisSets: (stationId: string, source?: AiWasteElementSource) =>
       get<AiWasteAnalysisSetsResult>(taskQuery(
@@ -1385,6 +1728,11 @@ export const api = {
     }) => patch<ImprovementCaseVo>(`/improvement-cases/${encodeURIComponent(caseId)}/actuals`, payload),
     verify: (caseId: string, payload: { after_ct?: number; note?: string }) =>
       post<ImprovementCaseVo>(`/improvement-cases/${encodeURIComponent(caseId)}/verify`, payload),
+    saveAttribution: (caseId: string, payload: {
+      after_bol_version: number; mappings: CaseElementMappingGroup[];
+    }) => patch<ImprovementCaseVo>(`/improvement-cases/${encodeURIComponent(caseId)}/attribution`, payload),
+    verifyComparison: (caseId: string) =>
+      post<ImprovementCaseVo>(`/improvement-cases/${encodeURIComponent(caseId)}/verify-comparison`, {}),
     rejectSummary: (stationId?: string) =>
       get<CaseRejectSummary>(`/improvement-cases/reject-summary${stationId ? `?station_id=${encodeURIComponent(stationId)}` : ''}`),
   },
@@ -1453,6 +1801,24 @@ export const api = {
     if (source) qs.set('source', source);
     const suffix = qs.toString() ? `?${qs}` : '';
     return get<CompareResult>(`/stations/${encodeURIComponent(id)}/compare${suffix}`);
+  },
+  lineScenarioOptions: (id: string, taskId: string) => {
+    const qs = new URLSearchParams({ task_id: taskId });
+    return get<LineScenarioOptions>(
+      `/stations/${encodeURIComponent(id)}/compare/line-options?${qs}`,
+    );
+  },
+  lineScenario: (
+    id: string,
+    taskId: string,
+    source: LineScenarioOptions['source'],
+    selections: { station_id: string; after_version: number }[],
+  ) => {
+    const qs = new URLSearchParams({ task_id: taskId });
+    return post<LineScenarioResult>(
+      `/stations/${encodeURIComponent(id)}/compare/line-scenario?${qs}`,
+      { source, selections },
+    );
   },
   /** v3.53 AI 差异解读：前后版本对比的自然语言解读 + 倒退预警（纯文案，待审态）。
    *  v3.67：与 compare 保持同一任务/来源线/版本，避免解读对象与展示对象不一致。 */
@@ -2007,11 +2373,17 @@ export interface SubmitCyclePayload {
 }
 export interface SubmitElementPayload {
   seq: number; start_ms: number; dur_s: number; hand: string; type: string; desc: string;
-  va_class: string; outlier_flag: number; outlier_reason: string; rating: number; allowance: number;
+  actor_kind?: 'person' | 'machine';
+  va_class: string; outlier_flag: number; outlier_reason: string; rating?: number; allowance?: number;
   source?: 'manual' | 'ai_assisted';
   cycle_id?: string;
   cycle_action_key?: string;
   template_element_id?: string;
+  machine_enabled?: boolean;
+  machine_desc?: string | null;
+  machine_start_ms?: number | null;
+  machine_end_ms?: number | null;
+  wait_mode?: 'must_attend' | 'free_to_leave' | null;
 }
 
 export interface SubmitPayload {
@@ -2095,6 +2467,8 @@ export interface AiWasteFinding {
   /** v3.57：路由——finding=确定性命中计收益 / pool=待标定观察项仍进清单、est 不计值 */
   route?: AiWasteRoute;
   confidence?: AiWasteConfidence;
+  /** 当前批次提示词版本；用于安全判断动作序号是否可映射到作业段 */
+  prompt_version?: string | null;
 }
 
 /** v3.57 浪费点路由（两轴规则落地）：finding 确定性 / pool 待标定观察 */
@@ -2121,6 +2495,7 @@ export interface AiWasteIssue {
   imp_id: string | null;
   reviewed_by: string | null;
   reviewed_at: string | null;
+  requires_manual_review: boolean;
   validation_trace: unknown;
   created_at: string;
   /** v3.51：ai=AI 识别产出 / manual=人工录入 */
@@ -2128,6 +2503,8 @@ export interface AiWasteIssue {
   created_by?: string | null;
   updated_at?: string | null;
   confidence?: AiWasteConfidence;
+  /** 当前批次提示词版本；历史版本未携带分段上下文时不可按当前序号猜测来源段 */
+  prompt_version?: string | null;
 }
 
 /** v3.51 合并清单查询响应（AI 批次条目 + 人工条目；AI 关停亦可查） */

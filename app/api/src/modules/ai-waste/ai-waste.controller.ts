@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, ForbiddenException, Get, HttpCode, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, ForbiddenException, Get, Header, HttpCode, Param, Patch, Post, Query } from '@nestjs/common';
 import { AiWasteService } from './ai-waste.service';
 import {
   ArchiveKbDto, CreateManualFindingDto, CreateManualIssueDto, ListKbQuery, ListWasteBatchesQuery,
@@ -62,6 +62,7 @@ export class AiWasteStationController {
    *  ?source=manual|ai_assisted 可选，缺省 ai_assisted（不传即旧行为逐字节不变）。
    *  v3.55：按可见范围校验。 */
   @Get('latest')
+  @Header('Cache-Control', 'no-store')
   @RequirePermission('suggestion:generate')
   async latest(@Param('stationId') stationId: string, @Query() query: WasteLatestQuery, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
     await this.stations.assertReadableInTask(stationId, user, taskId);
@@ -86,6 +87,7 @@ export class AiWasteStationController {
    * v3.55：按可见范围校验。
    */
   @Get('items')
+  @Header('Cache-Control', 'no-store')
   @RequirePermission('suggestion:generate')
   async items(@Param('stationId') stationId: string, @Query() query: WasteItemsQuery, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
     await this.stations.assertReadableInTask(stationId, user, taskId);

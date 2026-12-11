@@ -27,7 +27,8 @@ import {
 } from '../../core/improvement/constants';
 import { draftFiveW, inferMotionEconomy, inferMotionEconomyFromRules, isCompleteFiveW } from '../../core/improvement/case-helpers';
 import {
-  CreateCaseDto, PromoteCasesDto, ReviewCaseDto, UpdateActualsDto, UpdateCaseDto, VerifyCaseDto,
+  CaseElementMappingGroupDto, CreateCaseDto, PromoteCasesDto, ReviewCaseDto, SaveCaseAttributionDto,
+  UpdateActualsDto, UpdateCaseDto, VerifyCaseDto,
 } from './dto';
 
 class CaseRepository extends BaseRepository<ImprovementCase> {
@@ -194,6 +195,11 @@ export class ImprovementCasesService {
       verified_at: c.verified_at ?? null,
       before_ct: c.before_ct === null || c.before_ct === undefined ? null : Number(c.before_ct),
       after_ct: c.after_ct === null || c.after_ct === undefined ? null : Number(c.after_ct),
+      after_bol_version: c.after_bol_version === null || c.after_bol_version === undefined
+        ? null : Number(c.after_bol_version),
+      element_mappings: this.parse<CaseElementMappingGroupDto[] | null>(c.element_mapping_json, null),
+      attribution_confirmed_by: c.attribution_confirmed_by ?? null,
+      attribution_confirmed_at: c.attribution_confirmed_at ?? null,
       effect_gap: c.effect_gap === null || c.effect_gap === undefined ? null : Number(c.effect_gap),
       effect_ratio: c.effect_ratio === null || c.effect_ratio === undefined ? null : Number(c.effect_ratio),
       created_at: c.created_at,
@@ -339,6 +345,7 @@ export class ImprovementCasesService {
         scoring_model: scored[i].scoring_model,
         status: 'pending',
         before_ct: ct || null,
+        owner: operator,
       }));
     }
 
@@ -876,6 +883,7 @@ export class ImprovementCasesService {
         after_ct: null,
         source,
         ai_suggestion_id: aiRef,
+        owner: c.owner ?? operator,
       } as any);
       await mgr.save(imp);
       await mgr.update(ImprovementCase, { case_id: caseId } as any, {
@@ -976,6 +984,164 @@ export class ImprovementCasesService {
       }
     }
     return this.detail(caseId);
+  }
+
+  private validateAttributionMappings(
+    caseElementIds: string[],
+    mappings: CaseElementMappingGroupDto[],
+    afterElementIds: Set<string>,
+  ) {
+    if (!Array.isArray(mappings) || mappings.length === 0) {
+      throw new BadRequestException('至少需要一组人工要素映射');
+    }
+    const expectedBeforeIds = new Set(caseElementIds);
+    const seenBeforeIds = new Set<string>();
+    const seenAfterIds = new Set<string>();
+    for (const [index, mapping] of mappings.entries()) {
+      const beforeIds = mapping.before_element_ids ?? [];
+      const afterIds = mapping.after_element_ids ?? [];
+      const changeType = mapping.change_type;
+      if (beforeIds.length === 0 && afterIds.length === 0) {
+        throw new BadRequestException(`第 ${index + 1} 组映射必须至少选择一个前版或后版要素`);
+      }
+      for (const elementId of beforeIds) {
+        if (!expectedBeforeIds.has(elementId)) {
+          throw new BadRequestException(`前版要素 ${elementId} 不属于此改善措施`);
+        }
+        if (seenBeforeIds.has(elementId)) {
+          throw new BadRequestException(`前版要素 ${elementId} 被重复归因`);
+        }
+        seenBeforeIds.add(elementId);
+      }
+      for (const elementId of afterIds) {
+        if (!afterElementIds.has(elementId)) {
+          throw new BadRequestException(`后版要素 ${elementId} 不属于所选复测版本`);
+        }
+        if (seenAfterIds.has(elementId)) {
+          throw new BadRequestException(`后版要素 ${elementId} 被重复归因`);
+        }
+        seenAfterIds.add(elementId);
+      }
+
+      const validShape = changeType === 'unchanged' || changeType === 'modified'
+        ? beforeIds.length === 1 && afterIds.length === 1
+        : changeType === 'merged'
+          ? beforeIds.length > 1 && afterIds.length === 1
+          : changeType === 'split'
+            ? beforeIds.length === 1 && afterIds.length > 1
+            : changeType === 'removed'
+              ? beforeIds.length > 0 && afterIds.length === 0
+              : changeType === 'added'
+                ? beforeIds.length === 0 && afterIds.length > 0
+                : changeType === 'unmatched'
+                  ? beforeIds.length > 0
+                  : false;
+      if (!validShape) {
+        throw new BadRequestException(`第 ${index + 1} 组要素数量与变化类型「${changeType}」不匹配`);
+      }
+      if ((changeType === 'removed' || changeType === 'unmatched') && !mapping.reason?.trim()) {
+        throw new BadRequestException(`第 ${index + 1} 组「${changeType}」需填写原因`);
+      }
+    }
+    if (seenBeforeIds.size !== expectedBeforeIds.size) {
+      const missing = [...expectedBeforeIds].filter((elementId) => !seenBeforeIds.has(elementId));
+      throw new BadRequestException(`尚未处理全部改善前要素：${missing.join(', ')}`);
+    }
+  }
+
+  async saveAttribution(caseId: string, dto: SaveCaseAttributionDto, operator: string) {
+    const row = await this.cases.findOne({
+      case_id: caseId,
+      tenant_id: currentTenantId() ?? 'DEFAULT',
+    } as any);
+    if (!row) throw new NotFoundException(`Case ${caseId} 不存在`);
+    if (!row.task_id) throw new ConflictException('历史无任务 Case 不能关联产线复测版本');
+    if (row.status !== 'accepted') throw new ConflictException('只有已采纳的改善措施可以进行人工归因');
+    if (!row.actual_completed_at) throw new ConflictException('请先回填措施实施完成时间，再关联复测版本');
+    if (row.verified_at) throw new ConflictException('已验证 Case 的归因快照已锁定；如需再次复测请建立新 Case');
+
+    const scope = await this.scope.resolveCurrent(row.station_id, row.task_id);
+    const baselineVersion = await this.scope.selectedStationVersion(row.station_id, scope.task_id);
+    if (Number(row.bol_version) !== baselineVersion) {
+      throw new ConflictException('Case 基线版本与任务封存基线不一致，不能用于本次产线对比');
+    }
+    const afterVersion = Number(dto.after_bol_version);
+    if (!Number.isInteger(afterVersion) || afterVersion <= baselineVersion) {
+      throw new BadRequestException('复测版本必须晚于任务锁定的改善前基线版本');
+    }
+    const station = await this.stations.get(row.station_id);
+    const before = await this.analysis.analyzeStationAtVersion(
+      station, baselineVersion, scope.task_id, row.element_source as any,
+    );
+    const after = await this.analysis.analyzeStationAtVersion(
+      station, afterVersion, scope.task_id, row.element_source as any,
+    );
+    if (!after.elements.length) throw new ConflictException(`复测版 v${afterVersion} 没有同源有效要素`);
+
+    const caseElementIds = [...new Set(this.parse<string[]>(row.element_ids, []))];
+    if (caseElementIds.length === 0) throw new ConflictException('此 Case 未关联改善前要素，无法建立人工配对');
+    const beforeIds = new Set((before.elements ?? []).map((element: any) => element.element_id));
+    if (caseElementIds.some((elementId) => !beforeIds.has(elementId))) {
+      throw new ConflictException('Case 引用的改善前要素与封存版本不一致');
+    }
+    const afterElementRows = (after.elements ?? []) as Array<{ element_id: string; std_time: number }>;
+    const afterIds = new Set<string>(afterElementRows.map((element) => element.element_id));
+    this.validateAttributionMappings(caseElementIds, dto.mappings, afterIds);
+
+    const normalizedMappings = dto.mappings.map((mapping) => ({
+      before_element_ids: [...mapping.before_element_ids],
+      after_element_ids: [...mapping.after_element_ids],
+      change_type: mapping.change_type,
+      reason: mapping.reason?.trim() || null,
+    }));
+    await this.cases.update({ case_id: caseId, tenant_id: currentTenantId() ?? 'DEFAULT' } as any, {
+      after_bol_version: afterVersion,
+      element_mapping_json: JSON.stringify(normalizedMappings),
+      attribution_confirmed_by: operator,
+      attribution_confirmed_at: new Date(),
+    } as any);
+    return this.detail(caseId);
+  }
+
+  async verifyComparison(caseId: string, operator: string) {
+    const row = await this.cases.findOne({
+      case_id: caseId,
+      tenant_id: currentTenantId() ?? 'DEFAULT',
+    } as any);
+    if (!row) throw new NotFoundException(`Case ${caseId} 不存在`);
+    if (row.status !== 'accepted') throw new ConflictException('只有已采纳的改善措施可以复测验证');
+    if (!row.task_id || !row.actual_completed_at) {
+      throw new ConflictException('请先完成措施实施回填，再进行复测验证');
+    }
+    if (!row.after_bol_version || !row.element_mapping_json || !row.attribution_confirmed_at) {
+      throw new ConflictException('请先保存人工要素映射和复测版本关联');
+    }
+    if (row.verified_at) throw new ConflictException('此 Case 已验证；再次复测请建立新 Case');
+
+    const scope = await this.scope.resolveCurrent(row.station_id, row.task_id);
+    const baselineVersion = await this.scope.selectedStationVersion(row.station_id, scope.task_id);
+    if (Number(row.bol_version) !== baselineVersion) {
+      throw new ConflictException('Case 基线版本与任务封存基线不一致，不能用于本次产线对比');
+    }
+    const station = await this.stations.get(row.station_id);
+    const after = await this.analysis.analyzeStationAtVersion(
+      station, Number(row.after_bol_version), scope.task_id, row.element_source as any,
+    );
+    if (!after.elements.length) throw new ConflictException(`复测版 v${row.after_bol_version} 没有同源有效要素`);
+
+    const mappings = this.parse<CaseElementMappingGroupDto[] | null>(row.element_mapping_json, null);
+    if (!mappings) throw new ConflictException('人工要素映射快照无效，请重新保存');
+    const caseElementIds = [...new Set(this.parse<string[]>(row.element_ids, []))];
+    const afterElementRows = (after.elements ?? []) as Array<{ element_id: string; std_time: number }>;
+    const afterIds = new Set<string>(afterElementRows.map((element) => element.element_id));
+    this.validateAttributionMappings(caseElementIds, mappings, afterIds);
+    const stdTimeById = new Map<string, number>(afterElementRows.map((element) => [
+      element.element_id,
+      Number(element.std_time),
+    ]));
+    const mappedAfterIds = mappings.flatMap((mapping) => mapping.after_element_ids);
+    const afterCt = round2(mappedAfterIds.reduce((total, elementId) => total + (stdTimeById.get(elementId) ?? 0), 0));
+    return this.verify(caseId, { after_ct: afterCt }, operator);
   }
 
   /** 拒绝原因汇总：默认跨来源线聚合；兼容调用方仍可显式按来源线过滤。 */

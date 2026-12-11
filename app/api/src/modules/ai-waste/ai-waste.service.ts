@@ -349,6 +349,9 @@ export class AiWasteService {
     const outliers = selectedOutliers.map((el: any) => ({
       seq: Number(el.seq), type: el.type,
       desc: String(el.desc ?? '').slice(0, 60), reason: String(el.outlier_reason ?? ''),
+      segment_id: el.segment_id ?? null, segment_no: el.segment_no ?? null,
+      segment_name: el.segment_name ?? null, segment_seq: el.segment_seq ?? null,
+      segment_kind: el.segment_kind ?? null,
     }));
     // CT 口径：多循环时只按所选循环还原并求和，避免把循环平均值误当作单循环动作时长。
     const ct = round2(cycleMetrics?.standard_ct_average
@@ -595,7 +598,11 @@ export class AiWasteService {
   /** LLM 调用 → JSON 解析（重试 1 次）→ 数字剥除 → W1-W3 校验 → 服务端算数 → 落库 */
   private async runLlmAndValidate(
     station: any, batchId: string, userId: string, elements: any[], ct: number,
-    outliers: { seq: number; type: string; desc: string; reason: string }[],
+    outliers: {
+      seq: number; type: string; desc: string; reason: string;
+      segment_id?: string | null; segment_no?: number | null; segment_name?: string | null;
+      segment_seq?: number | null; segment_kind?: string | null;
+    }[],
     source: 'manual' | 'ai_assisted',
     eff: { baseUrl: string; apiKey: string; model: string },
     policy: AiWasteValidationPolicy,
@@ -1032,6 +1039,7 @@ export class AiWasteService {
       waste_type: it.waste_type, problem: it.problem, ecrs: it.ecrs, suggestion: it.suggestion,
       est_save_s: Number(it.est_save_s), priority: it.priority, tier: it.tier,
       status: it.status, imp_id: it.imp_id, reviewed_by: it.reviewed_by, reviewed_at: it.reviewed_at,
+      requires_manual_review: this.issueRequiresManualReview(it),
       validation_trace: it.validation_trace ? JSON.parse(it.validation_trace) : null,
       five_w: (() => { try { return (it as any).five_w ? JSON.parse((it as any).five_w) : null; } catch { return null; } })(),
       created_at: it.created_at,
@@ -1330,6 +1338,7 @@ export class AiWasteService {
     let aiFindings: AiWasteFinding[] = [];
     let aiIssues: AiWasteIssue[] = [];
     const batchesUsed: string[] = [];
+    const promptVersionByBatch = new Map<string, string | null>();
     if (origin !== 'manual') {
       const all = await this.ds.getRepository(AiWasteBatch)
         .createQueryBuilder('b')
@@ -1339,6 +1348,7 @@ export class AiWasteService {
         .orderBy('b.created_at', 'DESC')
         .getMany();
       const picked = scope === 'all' ? all : all.slice(0, 1);
+      for (const batch of picked) promptVersionByBatch.set(batch.batch_id, batch.prompt_version ?? null);
       const ids = picked.map((b) => b.batch_id);
       batchesUsed.push(...ids);
       if (ids.length > 0) {
@@ -1380,8 +1390,17 @@ export class AiWasteService {
       cycleMetrics = null;
       requiredCycleCount = null;
     }
-    const findings = [...aiFindings, ...manualFindings].map((f) => this.findingVo(f, cycleMetrics, requiredCycleCount, calibration));
-    const issues = [...aiIssues, ...manualIssues].map((it) => this.issueVo(it, cycleMetrics, requiredCycleCount, calibration));
+    const promptVersionOf = (item: AiWasteFinding | AiWasteIssue) => item.origin === 'manual'
+      ? 'MANUAL'
+      : item.batch_id ? promptVersionByBatch.get(item.batch_id) ?? null : null;
+    const findings = [...aiFindings, ...manualFindings].map((f) => ({
+      ...this.findingVo(f, cycleMetrics, requiredCycleCount, calibration),
+      prompt_version: promptVersionOf(f),
+    }));
+    const issues = [...aiIssues, ...manualIssues].map((it) => ({
+      ...this.issueVo(it, cycleMetrics, requiredCycleCount, calibration),
+      prompt_version: promptVersionOf(it),
+    }));
     const byType: Record<string, number> = {};
     for (const f of findings) byType[f.waste_type] = (byType[f.waste_type] ?? 0) + 1;
     const totalEstSaveS = round2(issues
@@ -2237,7 +2256,10 @@ export class AiWasteService {
     }
 
     const station = await this.stationOf(issue.station_id);
-    const impId = `IMP-${issue.station_id}-${Date.now()}-AIW`;
+    /* imp_id 列为 nvarchar(36)：station_id 可能是 32 位 hex，整段拼接会超长，
+       插入报 truncation → 事务回滚 → 条目状态仍为「待处理」。用工位简码并限长 12。 */
+    const stationTag = (station.station_code || issue.station_id).slice(0, 12);
+    const impId = `IMP-${stationTag}-${Date.now()}-AIW`;
     // Wave2 / #106：归属来源批次任务号；人工录入条目（batch_id 为空）按当前任务上下文解析
     const impTaskId = sourceBatch?.task_id
       ?? (await this.taskScope.resolveCurrent(issue.station_id, explicitTaskId)).task_id;

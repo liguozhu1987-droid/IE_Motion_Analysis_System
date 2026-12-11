@@ -119,3 +119,12 @@ export async function assertTaskOperable(ds: DataSource, taskId: string, user: A
   }
   return task;
 }
+
+export async function canReadTaskStationData(ds: DataSource, taskId: string, user: AuthUser): Promise<boolean> {
+  const task = await findReadableTask(ds, taskId, user);
+  if (hasFullAccess(user.roles) || task.owner_user_id === user.userId) return true;
+  const member = await ds.getRepository(TaskMember).findOne({
+    where: { task_id: taskId, user_id: user.userId, tenant_id: user.tenantId, status: 'active' },
+  } as any);
+  return member?.member_role === 'operator';
+}

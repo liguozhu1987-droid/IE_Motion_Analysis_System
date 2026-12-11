@@ -16,8 +16,10 @@ interface Props {
   allowedStationIds?: ReadonlySet<string>;
   /** L1 集团看板的当前聚合结果（group 模式数据源，由外壳统一下发） */
   dash?: DashboardSummary | null;
+  dashError?: string | null;
   /** group 模式：点击关注清单产线行进产线总览 */
   onOpenLine?: (lineId: string) => void;
+  onRetry?: () => void;
   /** 瓶颈榜点击 → 打开该工位 */
   onOpenStation?: (stationId: string) => void;
   /** 当前产线概览（名称/工艺/平衡率），来自导航层 */
@@ -44,7 +46,7 @@ const WORKFLOW: { key: WorkflowStage; route: string; n: string; label: string; d
   { key: 'compare', route: 'compare', n: '5', label: '改善对比', desc: '同来源线前后验证与收益' },
 ];
 
-export default function ContextPanel({ mode, lineId, station, activeStage, allowedStationIds, dash, onOpenLine, onOpenStation, lineRow, company, region }: Props) {
+export default function ContextPanel({ mode, lineId, station, activeStage, allowedStationIds, dash, dashError, onOpenLine, onRetry, onOpenStation, lineRow, company, region }: Props) {
   const { can } = useAuth();
   const [la, setLa] = useState<LineAnalysis | null>(null);
   const [todo, setTodo] = useState<StationTodo | null>(null);
@@ -128,7 +130,12 @@ export default function ContextPanel({ mode, lineId, station, activeStage, allow
               <a className="btn sm" href="#/improvements">查看全部改善任务 →</a>
             </div>
           </>
-        ) : <div className="panel-empty">加载中…</div>}
+        ) : dashError ? (
+          <div className="panel-empty panel-error" role="alert">
+            关注清单加载失败：{dashError}
+            {onRetry && <button className="btn sm" onClick={onRetry}>重试</button>}
+          </div>
+        ) : <div className="panel-empty" aria-live="polite">加载中…</div>}
       </aside>
     );
   }

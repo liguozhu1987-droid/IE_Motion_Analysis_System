@@ -2,7 +2,7 @@
  * Phase 3 / Wave 1 · #103 写入侧真实 HTTP 契约（A-103-1~7）
  * ------------------------------------------------------------
  * 前置：API 已启动（生产 mssql，默认 http://127.0.0.1:3001）。
- * 夹具：新建专用工位 {line}-ST98 + 两个分解任务（T1 active / T2 archived），
+ * 夹具：新建专用工位 {line}-ST98 + 两个分解任务（写入测试期间均 active），
  *       跑完按名清理任务与工位（FK 倒序），不改写任何存量 element_id。
  *
  *   node test/task-scope-write.cjs
@@ -50,7 +50,7 @@ async function main() {
       console.log(`    自动关联：${links[0].task_id} · 锁定 v${links[0].bol_version}`);
     });
 
-    /* ── 两个任务：T1 active（自动继承）/ T2 archived（仅显式指定时可读） ── */
+    /* ── 两个活动任务：只允许显式 task_id 写入 ── */
     await ok('A-103-0 夹具：创建 T1 / T2 两个同产线任务', async () => {
       for (const [key, name] of [['t1', 'Phase3契约测试-写入侧A'], ['t2', 'Phase3契约测试-写入侧B']]) {
         const r = await postJson('/api/tasks', {
@@ -63,13 +63,12 @@ async function main() {
         if (key === 't1') t1 = r.data.task_id; else t2 = r.data.task_id;
       }
       assert.notEqual(t1, t2);
-      // 避免「多个生效任务」触发 D1 的 409（该行为由 A-103-7 前置单独验证）
-      await exec(pool, `UPDATE t_decomposition_task SET status = 'archived' WHERE task_id = @tid`, { tid: t2 });
-      console.log(`    T1=${t1}(active) T2=${t2}(archived)`);
+      await exec(pool, `UPDATE t_decomposition_task SET status = 'active' WHERE task_id IN (@t1, @t2)`, { t1, t2 });
+      console.log(`    T1=${t1}(active) T2=${t2}(active)`);
     });
 
     /* ── A-103-1 / -2 / -3 ─────────────────────────────────────────── */
-    await ok('A-103-1 提交 T1 不误删 T2 要素（delete 条件带 task_id）', async () => {
+    await ok('A-103-1 已提交基线只读且 T1 重提不影响 T2', async () => {
       const a = await postJson(`/api/stations/${stationId}/elements/submit`, {
         task_id: t1, cycle_count: 15, cv: 0.05, elements: elements(4),
       }, token);
@@ -83,13 +82,37 @@ async function main() {
       const c = await postJson(`/api/stations/${stationId}/elements/submit`, {
         task_id: t1, cycle_count: 15, cv: 0.05, elements: elements(2),
       }, token);
-      assert.equal(c.status, 201);
+      assert.equal(c.status, 409, `基线重复提交应被封存守卫拒绝，实际 ${c.status}`);
       const rows = await query(pool,
         `SELECT task_id, COUNT(*) AS n FROM t_element WHERE station_id = @sid GROUP BY task_id`, { sid: stationId });
       const byTask = Object.fromEntries(rows.map((r) => [String(r.task_id), Number(r.n)]));
-      assert.equal(byTask[t1], 2, `T1 应为 2 条，实际 ${byTask[t1]}`);
+      assert.equal(byTask[t1], 4, `T1 基线应保留 4 条，实际 ${byTask[t1]}`);
       assert.equal(byTask[t2], 3, `T2 被连坐删除，仅剩 ${byTask[t2]} 条`);
       console.log(`    T1=${byTask[t1]} 条 / T2=${byTask[t2]} 条（互不干扰）`);
+
+      const sealedElementId = (await query(pool,
+        `SELECT TOP 1 element_id FROM t_element WHERE task_id = @tid AND bol_version = 1 ORDER BY seq`,
+        { tid: t1 }))[0].element_id;
+      const vaEdit = await call('PATCH',
+        `/api/stations/${stationId}/elements/${encodeURIComponent(sealedElementId)}/va-class`,
+        { token, body: { task_id: t1, va_class: 'VA', reason: 'sealed baseline test' } });
+      assert.equal(vaEdit.status, 409, `封存基线 VA 改判应被拒绝，实际 ${vaEdit.status}`);
+      const vaConfirm = await postJson(
+        `/api/stations/${stationId}/elements/${encodeURIComponent(sealedElementId)}/va-confirm`,
+        { task_id: t1, va_class: 'VA' }, token);
+      assert.equal(vaConfirm.status, 409, `封存基线 VA 确认应被拒绝，实际 ${vaConfirm.status}`);
+
+      const retest = await postJson(`/api/stations/${stationId}/retest?task_id=${encodeURIComponent(t1)}`, {}, token);
+      assert.equal(retest.status, 201, `开始复测失败 ${retest.status}: ${JSON.stringify(retest.data)}`);
+      assert.equal(Number(retest.data.version), 2);
+      const revised = await postJson(`/api/stations/${stationId}/elements/submit`, {
+        task_id: t1, bol_version: 2, cycle_count: 15, cv: 0.05, elements: elements(2),
+      }, token);
+      assert.equal(revised.status, 201, `提交 v2 失败 ${revised.status}: ${JSON.stringify(revised.data)}`);
+      const overwrite = await postJson(`/api/stations/${stationId}/elements/submit`, {
+        task_id: t1, bol_version: 2, cycle_count: 15, cv: 0.05, elements: elements(1),
+      }, token);
+      assert.equal(overwrite.status, 409, `已提交 v2 重复提交应被拒绝，实际 ${overwrite.status}`);
     });
 
     await ok('A-103-2 新增要素 task_id 均为请求任务，全库 legacy 新增行数 = 0', async () => {
@@ -126,18 +149,20 @@ async function main() {
       csvText = r.buf.toString('utf8').replace(/^\uFEFF/, '');
       const lines = csvText.trim().split(/\r?\n/);
       assert.deepEqual(lines[0].split(','), CSV_HEADER, 'CSV 模板列被改动');
-      assert.equal(lines.length - 1, 2, `应只含 T1 的 2 条要素，实际 ${lines.length - 1}`);
+      assert.equal(lines.length - 1, 4, `应只含 T1 基线的 4 条要素，实际 ${lines.length - 1}`);
       assert.equal(r.headers.get('x-task-scope'), 'explicit');
     });
 
-    await ok('A-103-4 CSV 回导（上下文注入任务号）后行数一致且不影响 T2', async () => {
+    await ok('A-103-4 CSV 回导不能覆盖封存基线或影响 T2', async () => {
       const r = await postJson(`/api/stations/${stationId}/elements/import`, { csv: csvText, task_id: t1 }, token);
-      assert.equal(r.status, 201, `回导失败 ${r.status}: ${JSON.stringify(r.data)}`);
+      assert.equal(r.status, 409, `CSV 覆盖封存基线应被拒绝，实际 ${r.status}`);
       const rows = await query(pool,
-        `SELECT task_id, COUNT(*) AS n FROM t_element WHERE station_id = @sid GROUP BY task_id`, { sid: stationId });
-      const byTask = Object.fromEntries(rows.map((x) => [String(x.task_id), Number(x.n)]));
-      assert.equal(byTask[t1], 2, `T1 回导后应 2 条，实际 ${byTask[t1]}`);
-      assert.equal(byTask[t2], 3, `T2 被回导影响，仅剩 ${byTask[t2]} 条`);
+        `SELECT task_id, bol_version, COUNT(*) AS n FROM t_element WHERE station_id = @sid GROUP BY task_id, bol_version`,
+        { sid: stationId });
+      const byRevision = Object.fromEntries(rows.map((x) => [`${x.task_id}|${Number(x.bol_version)}`, Number(x.n)]));
+      assert.equal(byRevision[`${t1}|1`], 4, `T1 基线回导后应保留 4 条，实际 ${byRevision[`${t1}|1`]}`);
+      assert.equal(byRevision[`${t1}|2`], 2, `T1 v2 被回导影响，实际 ${byRevision[`${t1}|2`]}`);
+      assert.equal(byRevision[`${t2}|1`], 3, `T2 被回导影响，实际 ${byRevision[`${t2}|1`]}`);
     });
 
     /* ── A-103-5 权限与跨租户 ──────────────────────────────────────── */

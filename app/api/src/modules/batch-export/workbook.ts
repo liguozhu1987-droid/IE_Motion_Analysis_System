@@ -3,6 +3,7 @@ import { stripVaMarker } from '../../core/shared/util';
 import type { ExportModel } from './export-model';
 import { displayStamp, shortDesc, vaLabel } from './format';
 import { TIME_BUCKET_LABELS, bucketOf, type TimeBucket } from './time-buckets';
+import { addMachineDetailsWorksheet } from './machine-details';
 
 /**
  * 固定 8 张 sheet 的 XLSX 生成（定稿 §4 / §5）。
@@ -20,6 +21,7 @@ const C = {
   grayBg: 'FFF0F0EE', redBg: 'FFFBE8E6',
 };
 const SHEETS = ['00_封面', '01_工位汇总', '02_动作分解', '03_增值非增值分析', '04_动作分析', '05_循环观测明细', '06_作业段汇总', '99_说明'] as const;
+const MACHINE_DETAILS_SHEET = '07_设备并行明细';
 
 const fill = (argb: string): ExcelJS.Fill => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } });
 const font = (opts: { bold?: boolean; color?: string; size?: number; italic?: boolean } = {}): Partial<ExcelJS.Font> => ({
@@ -157,7 +159,19 @@ function buildCover(wb: ExcelJS.Workbook, model: ExportModel) {
   line(24, '生成信息', `${displayStamp(m.exportedAt)}（服务器本地时间）　·　${m.exporter}`);
 
   put(ws, 26, 1, '工作表索引', { bold: true, color: C.head });
-  const duties = ['元数据与关键结论', '一工位一行 · CT/TT/VA/四桶', '全要素 · 事实层', '全有效要素 · 分类层（四类时间独立成列）', '仅焦点要素 · 改善层', '逐循环原始读数 · 起止/时长/异常标记', '各作业段动作数、样本数与 CT', '字段字典 / 公式 / 口径 / 免责'];
+  const hasMachineDetails = Boolean(model.machineDetails?.length);
+  const sheetNames = [
+    ...SHEETS.slice(0, 7),
+    ...(hasMachineDetails ? [MACHINE_DETAILS_SHEET] : []),
+    SHEETS[7],
+  ];
+  const duties = [
+    '元数据与关键结论', '一工位一行 · CT/TT/VA/四桶', '全要素 · 事实层',
+    '全有效要素 · 分类层（四类时间独立成列）', '仅焦点要素 · 改善层',
+    '逐循环原始读数 · 起止/时长/异常标记', '各作业段动作数、样本数与 CT',
+    ...(hasMachineDetails ? ['设备并行区间及辅助时长，不计入 CT/人员负荷'] : []),
+    '字段字典 / 公式 / 口径 / 免责',
+  ];
   const counts = [
     1, model.stations.length + 1,
     model.stations.reduce((a, s) => a + (model.options.includeOutliers ? s.elements.length : s.active.length), 0) + 1,
@@ -165,9 +179,10 @@ function buildCover(wb: ExcelJS.Workbook, model: ExportModel) {
     model.focus.length + 1,
     model.stations.reduce((a, s) => a + (s.cycleObservations?.length ?? 0), 0) + 1,
     model.stations.reduce((a, s) => a + (s.workSegments?.length ?? 0), 0) + 1,
+    ...(hasMachineDetails ? [(model.machineDetails?.length ?? 0) + 5] : []),
     1,
   ];
-  SHEETS.forEach((name, i) => {
+  sheetNames.forEach((name, i) => {
     if (!model.options.withFocus && i === 4) return;
     const r = 27 + i;
     put(ws, r, 1, { text: name, hyperlink: `#'${name}'!A1`, tooltip: `跳转到 ${name}` } as any, { color: C.head, bold: true });
@@ -177,7 +192,7 @@ function buildCover(wb: ExcelJS.Workbook, model: ExportModel) {
     put(ws, r, 6, `约 ${counts[i]} 行　·　打开 →`, { color: C.muted, size: 9 });
   });
 
-  const last = 27 + SHEETS.length + 1;
+  const last = 27 + sheetNames.length + 1;
   ws.mergeCells(last, 1, last, 8);
   put(ws, last, 1,
     '用途与免责：仅供阅读 / 评审 / 打印归档，不可回导；四类时间、占CT%、预计可压缩均为规则推导值，不是采集字段，须现场实测与工程师复核；AI 输出为决策辅助，不替代工程判断。',
@@ -206,7 +221,7 @@ function buildSummary(wb: ExcelJS.Workbook, model: ExportModel) {
       (s.cycleActionVariations?.length ?? 0) > 0 ? `循环变体 ${s.cycleActionVariations?.length}` : '',
     ].filter(Boolean).join(' · ');
     const base = { bg: s.isBottleneck ? C.redBg : undefined };
-    put(ws, r, 1, s.stationId, { ...base, bold: true });
+    put(ws, r, 1, s.stationCode, { ...base, bold: true });
     put(ws, r, 2, s.stationName, base);
     put(ws, r, 3, `v${s.version}`, { align: 'center' });
     put(ws, r, 4, Number(m.element_count), { numFmt: '0', align: 'right' });
@@ -265,7 +280,7 @@ function buildElements(wb: ExcelJS.Workbook, model: ExportModel, opts?: { standa
       const outlier = Number(el.outlier_flag) === 1;
       const bg = outlier ? C.grayBg : undefined;
       const color = outlier ? C.muted : C.ink;
-      put(ws, r, 1, s.stationId, { bg, color, bold: !outlier });
+      put(ws, r, 1, s.stationCode, { bg, color, bold: !outlier });
       put(ws, r, 2, Number(el.seq), { numFmt: '0', align: 'center', bg, color });
       put(ws, r, 3, Number(el.start_ms) / 1000, { numFmt: '0.00', align: 'right', bg, color });
       put(ws, r, 4, Number(el.dur_s), { numFmt: '0.00', align: 'right', bg, color });
@@ -322,7 +337,7 @@ function buildElements(wb: ExcelJS.Workbook, model: ExportModel, opts?: { standa
       r += 1;
     }
     for (const action of s.unobservedTemplateActions ?? []) {
-      put(ws, r, 1, s.stationId, { color: C.muted });
+      put(ws, r, 1, s.stationCode, { color: C.muted });
       put(ws, r, 2, Number(action.seq), { numFmt: '0', align: 'center', color: C.muted });
       put(ws, r, 3, Number(action.start_ms) / 1000, { numFmt: '0.00', align: 'right', color: C.muted });
       put(ws, r, 4, null);
@@ -397,7 +412,7 @@ function buildVaAnalysis(wb: ExcelJS.Workbook, model: ExportModel) {
       if (el.is_cycle_variation) notes.push('循环变体');
       if (/\[VA(改判|确认)\|/.test(String(el.desc ?? ''))) notes.push('VA改判');
       if (String(el.type) === '机器自动') notes.push('机器占位');
-      put(ws, r, 1, s.stationId, { bold: true, bg: outlier ? C.grayBg : undefined });
+      put(ws, r, 1, s.stationCode, { bold: true, bg: outlier ? C.grayBg : undefined });
       put(ws, r, 2, Number(el.seq), { numFmt: '0', align: 'center' });
       put(ws, r, 3, shortDesc(el.desc), { wrap: false, color: outlier ? C.muted : C.ink });
       put(ws, r, 4, vaLabel(va), { align: 'center', bg: vs.bg, color: vs.color, bold: true, size: 9 });
@@ -414,7 +429,7 @@ function buildVaAnalysis(wb: ExcelJS.Workbook, model: ExportModel) {
     }
     // 工位合计区（紧跟该工位数据之后，浅色带）
     const m = s.metrics;
-    put(ws, r, 1, `${s.stationId} 小计`, { bold: true, bg: C.band, size: 9 });
+    put(ws, r, 1, `${s.stationCode} 小计`, { bold: true, bg: C.band, size: 9 });
     put(ws, r, 2, '', { bg: C.band });
     put(ws, r, 3, `CT ${Number(m.ct).toFixed(2)}s`, { bold: true, bg: C.band, size: 9 });
     put(ws, r, 4, 'Σ四桶 = CT ✓', { bold: true, bg: C.band, color: C.va, size: 9 });
@@ -459,9 +474,10 @@ function buildFocus(wb: ExcelJS.Workbook, model: ExportModel) {
       `焦点规则：命中浪费 / NVA 且 ST≥0.5s / ST≥1.0s 或占CT≥3%；每工位 Top5 · 全任务 Top${model.options.focusTop}；异常要素不进本表。`,
     ]);
   let r = 5;
+  const stationCodeById = new Map(model.stations.map((station) => [station.stationId, station.stationCode]));
   for (const f of model.focus) {
     const vs = vaStyle(f.vaLabel.includes('RNVA') ? 'RNVA' : f.vaLabel.includes('NVA') ? 'NVA' : 'VA');
-    put(ws, r, 1, f.stationId, { bold: true });
+    put(ws, r, 1, stationCodeById.get(f.stationId) ?? '', { bold: true });
     put(ws, r, 2, f.seq, { numFmt: '0', align: 'center' });
     put(ws, r, 3, f.desc, { wrap: false });
     put(ws, r, 4, f.vaLabel, { align: 'center', bg: vs.bg, color: vs.color, bold: true, size: 9 });
@@ -500,7 +516,7 @@ function buildCycleObservations(wb: ExcelJS.Workbook, model: ExportModel) {
       const flagged = Boolean(row.outlierLabel);
       const bg = flagged ? C.grayBg : undefined;
       const color = flagged ? C.muted : C.ink;
-      put(ws, r, 1, row.stationId, { bold: !flagged, bg, color });
+      put(ws, r, 1, s.stationCode, { bold: !flagged, bg, color });
       put(ws, r, 2, row.cycleNo, { numFmt: '0', align: 'center', bg, color });
       put(ws, r, 3, row.cycleStartS, { numFmt: '0.000', align: 'right', bg, color });
       put(ws, r, 4, row.cycleEndS, { numFmt: '0.000', align: 'right', bg, color });
@@ -541,13 +557,12 @@ function buildWorkSegments(wb: ExcelJS.Workbook, model: ExportModel) {
   setupSheet(ws, '06_作业段汇总　·　段内独立统计，不合并样本', headers,
     [14, 22, 8, 24, 12, 12, 9, 9, 10, 14, 14, 14, 10], model,
     infoLines(model, '每段独立保留样本与时间轴；单件标准CT按计入工位CT的段求和，段间不合并样本/CV'));
-  const stationNames = new Map(model.stations.map((station) => [station.stationId, station.stationName]));
   let r = 5;
   let count = 0;
   for (const station of model.stations) {
     for (const segment of station.workSegments ?? []) {
-      put(ws, r, 1, segment.stationId, { bold: true });
-      put(ws, r, 2, stationNames.get(segment.stationId) ?? '');
+      put(ws, r, 1, station.stationCode, { bold: true });
+      put(ws, r, 2, station.stationName);
       put(ws, r, 3, segment.segmentNo, { numFmt: '0', align: 'center' });
       put(ws, r, 4, segment.segmentName, { wrap: true });
       put(ws, r, 5, segment.segmentKind, { align: 'center' });
@@ -606,6 +621,9 @@ function buildNotes(wb: ExcelJS.Workbook, model: ExportModel) {
   row('04_动作分析', '工位编码 / 序号 / 作业内容 / 增值判定 / 标准工时(s) / 浪费类型 / ECRS / 改善方向 / 预计可压缩(s)');
   row('05_循环观测明细', '工位编码 / 循环号 / 循环起点(s)与终点(s) / 循环时长(s) / 循环状态 / 纳入统计 / 合格产量 / 循环备注 / 观测序号 / 动作起点(s)与时长(s) / 手别 / 作业内容 / 异常标记 / 异常原因。一行 = 一次循环内的一条动作原始观测，含异常与未纳入统计循环。');
   row('06_作业段汇总', '工位编码 / 工位名称 / 段序与段名 / 段类型 / 是否计入工位CT / 动作数 / 段内样本数与合格产量 / 批次CT、单件实测CT、单件标准CT、CV。不同段独立统计，不把段样本相加伪装成完整循环样本。');
+  if (model.machineDetails?.length) {
+    row('07_设备并行明细', '设备作业内容、视频时间轴起止、设备区间时长及关联人员动作；合计仅作并行辅助参考，不参与人员负荷、工位CT或原有四桶校验。');
+  }
   row('01_工位汇总', '工位编码 / 名称 / 版本 / 要素数 / CT / TT / CT−TT / VA% / RNVA / NVA / 机器 / 走动 / 等待 / 标记。手作业 = CT − 机器 − 走动 − 等待。');
   r += 1;
 
@@ -667,12 +685,12 @@ function buildNotes(wb: ExcelJS.Workbook, model: ExportModel) {
   row('05 原始观测口径', '05 表逐循环保留原始读数：动作起点 = 要素 start_ms、动作时长 = 观测 dur_s（未乘评比与宽放）；循环起止来自 t_cycle_observation。人工异常取 outlier_flag，统计异常按同动作样本 modified Z-score > 3.5 或 1.5×IQR 判定；异常与未纳入统计循环照原样列出并打标，仅从 02/03 的统计聚合剔除。');
   for (const station of model.stations.filter((item) => item.cycleMetrics)) {
     const metrics = station.cycleMetrics!;
-    row(`工位 ${station.stationId} 循环样本`,
+    row(`工位 ${station.stationCode} 循环样本`,
       `${metrics.sample_count} 个纳入循环 / ${metrics.total_good_qty} 件合格产量 · 批次CT均值 ${metrics.average_batch_ct ?? '—'}s · 单件实测CT ${metrics.observed_ct_average ?? '—'}s · 单件标准CT ${metrics.standard_ct_average ?? '—'}s · 单件CV ${metrics.cv == null ? '—' : `${(metrics.cv * 100).toFixed(1)}%`}`);
     for (const variation of station.cycleActionVariations ?? []) {
       const kind = variation.kind === 'missing' ? '缺失' : variation.kind === 'additional' ? '新增' : '变化';
       row(`循环动作${kind}`,
-        `工位 ${station.stationId} · 循环 ${variation.cycle_no} · 基准序号 ${variation.representative_seq ?? '—'} · 样本序号 ${variation.sample_seq ?? '—'} · ${variation.representative_desc ?? ''}${variation.sample_desc ? ` → ${variation.sample_desc}` : ''}`);
+        `工位 ${station.stationCode} · 循环 ${variation.cycle_no} · 基准序号 ${variation.representative_seq ?? '—'} · 样本序号 ${variation.sample_seq ?? '—'} · ${variation.representative_desc ?? ''}${variation.sample_desc ? ` → ${variation.sample_desc}` : ''}`);
     }
   }
   r += 1;
@@ -680,6 +698,9 @@ function buildNotes(wb: ExcelJS.Workbook, model: ExportModel) {
   section('7. 数据边界与口径声明');
   row('未采集字段', 'CV / 最低重复值 / Route / 步数 / MTM 代码 / TMU 均未采集。02 表是单循环动作描述与单件工时汇总，05 表提供逐循环原始观测（起止/时长/异常标记）；两表都不是 REFA 式测时评分表，也不得冒充 MTM-1 分析表。');
   row('四类时间性质', '由动作类型推导的派生列，不是采集字段；类型选错即列错。合并区标注 + 三级校验 + 本说明页，须现场复核。');
+  if (model.machineDetails?.length) {
+    row('设备辅助时间', '07_设备并行明细中的显式设备区间独立展示，不加入 CT 或人员负荷；03 表中由历史“机器自动”等动作类型派生的 Machine 类别保持既有公式与兼容口径。');
+  }
   row('版本边界', '任务模式导出任务锁定版本；兼容模式导出各工位当前生效版本。跨任务或跨期比较请使用 #/diff。');
   row('被砍列的追溯', 'VA 改判理由原文、AI 证据、完整措施、element_id、source 一律不进 Excel（逐循环起止读数见 05 表）；取数入口：分解工作台 / 分析页 / 单工位 CSV / #/diff。');
   row('AI 与模块边界', '04 表的浪费与措施只来自 waste_triggers ∪ ecrsa_map 规则口径，不跨模块合并 AI 浪费证据与 AI 建议全文；AI 输出恒为决策辅助，不替代工程判断。');
@@ -693,7 +714,7 @@ function buildNotes(wb: ExcelJS.Workbook, model: ExportModel) {
   ws.pageSetup = { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 } as any;
 }
 
-/** 生成 XLSX 二进制；固定 7 张 sheet（关闭 04 表时为 6 张），不随工位数增长、不产生分卷 ZIP */
+/** 生成 XLSX 二进制；按需追加设备并行明细，不随工位数增长、不产生分卷 ZIP */
 export async function buildWorkbook(model: ExportModel): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'IE Improvement Platform';
@@ -706,6 +727,9 @@ export async function buildWorkbook(model: ExportModel): Promise<Buffer> {
   if (model.options.withFocus) buildFocus(wb, model);
   buildCycleObservations(wb, model);
   buildWorkSegments(wb, model);
+  if (model.machineDetails?.length) {
+    addMachineDetailsWorksheet(wb, model.machineDetails, MACHINE_DETAILS_SHEET);
+  }
   buildNotes(wb, model);
   const buf = await wb.xlsx.writeBuffer();
   return Buffer.from(buf as ArrayBuffer);

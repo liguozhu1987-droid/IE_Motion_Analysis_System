@@ -8,6 +8,10 @@ export interface TaskStationNavigationScope {
   decomposedStationCount: number;
 }
 
+export function getTaskStationNavigationScopeKey(taskId: string, routePage: string): string {
+  return taskId ? `${taskId}:${routePage}` : '';
+}
+
 export function buildTaskStationNavigationScope(task: TaskDetail): TaskStationNavigationScope {
   const activeLinks = task.stations.filter((link) => link.membership_status === 'active');
   return {

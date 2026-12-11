@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, ApiError, type DashboardFilters, type DashboardSummary, type Improvement, type SuggestionReport } from '../api';
+import { api, ApiError, type DashboardFilters, type DashboardSummary, type Improvement } from '../api';
 import { useAuth } from '../auth';
 import FilterSelect from '../components/FilterSelect';
 
@@ -37,9 +37,6 @@ export default function ImprovementsPage() {
   const [editDue, setEditDue] = useState('');
   const [editActual, setEditActual] = useState('');
   const [editStatus, setEditStatus] = useState('');
-  /** 建议书弹窗（第 4/5 步产物；从分析结果页迁入任务页） */
-  const [report, setReport] = useState<SuggestionReport | null>(null);
-
   const openEdit = (r: Improvement) => {
     setEditRow(r);
     setEditOwner(r.owner ?? '');
@@ -66,18 +63,6 @@ export default function ImprovementsPage() {
       if (err instanceof ApiError) setError(`${err.message}${err.hint ? `（${err.hint}）` : ''}`);
       else setError((err as Error).message);
     } finally { setBusyId(null); }
-  };
-
-  const openReport = async (r: Improvement) => {
-    setBusyId(r.imp_id);
-    setError(null);
-    try {
-      setReport(await api.improvementReport(r.imp_id));
-    } catch (err) {
-      setError(err instanceof ApiError && err.hint ? `${err.message}（${err.hint}）` : (err as Error).message);
-    } finally {
-      setBusyId(null);
-    }
   };
 
   /* 维度字典 */
@@ -197,15 +182,15 @@ export default function ImprovementsPage() {
       {msg && <div className="success-banner">{msg}</div>}
 
       <div className="card">
-        <div className="table-scroll">
-          <table>
+        <div className="table-scroll improvements-table-scroll" role="region" aria-label="改善任务列表，可横向滚动" tabIndex={0}>
+          <table className="improvements-table">
             <thead>
               <tr>
-                <th>工位</th><th>产线</th><th>来源</th>
-                {groupMode && <><th>公司</th><th>区域</th></>}
-                <th>项目类型</th><th>浪费类型</th><th>措施</th>
-                <th className="num">节省(s)</th><th>状态</th>
-                <th>责任人</th><th>截止</th><th>建议书</th>{canFlow && <th>操作</th>}
+                <th className="improvements-col-station">工位</th><th className="improvements-col-line">产线</th><th className="improvements-col-source">来源</th>
+                {groupMode && <th className="improvements-col-company">公司</th>}
+                <th className="improvements-col-waste">浪费类型</th><th className="improvements-col-measure">措施</th>
+                <th className="improvements-col-save num">节省(s)</th><th className="improvements-col-status">状态</th>
+                <th className="improvements-col-owner">责任人</th><th className="improvements-col-due">截止</th>{canFlow && <th className="improvements-col-action">操作</th>}
               </tr>
             </thead>
             <tbody>
@@ -215,28 +200,26 @@ export default function ImprovementsPage() {
                 return (
                   <tr key={r.imp_id}
                     style={ov ? { background: 'var(--red-bg)', borderLeft: '3px solid var(--red)' } : undefined}>
-                    <td>{r.station_name ?? r.station_id}<div className="muted mono">{r.station_code ?? r.station_id}</div></td>
-                    <td>{r.line_name ?? r.line_id ?? '—'}</td>
-                    <td>
+                    <td className="improvements-col-station"><span className="improvements-cell-primary">{r.station_name ?? r.station_id}</span><div className="muted mono improvements-code" title={r.station_code ?? r.station_id}>{r.station_code ?? r.station_id}</div></td>
+                    <td className="improvements-col-line">{r.line_name ?? r.line_id ?? '—'}</td>
+                    <td className="improvements-col-source">
                       <span className={`tag ${r.element_source === 'ai_assisted' ? 't-blue' : r.element_source === 'manual' ? 't-amber' : 't-gray'}`}>
                         {r.element_source === 'ai_assisted' ? 'AI 分解' : r.element_source === 'manual' ? '手工分解' : r.element_source === 'mixed' ? '混合' : '—'}
                       </span>
                       {r.bol_version != null && <span className="muted mono" style={{ marginLeft: 4, fontSize: 11 }}>v{r.bol_version}</span>}
                       {r.source && <div className="muted" style={{ fontSize: 10 }}>{r.source === 'ai' ? 'AI 建议' : r.source === 'manual' ? '人工录入' : '规则建议'}</div>}
                     </td>
-                    {groupMode && <><td>{r.company ?? '—'}</td><td>{r.region ?? '—'}</td></>}
-                    <td>{r.project_type ?? '—'}</td>
-                    <td>{r.waste_type}</td>
-                    <td title={r.measure}>{r.measure.length > 40 ? r.measure.slice(0, 40) + '…' : r.measure}
-                      {r.actual_measure && <div className="muted" style={{ fontSize: 11, maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={r.actual_measure}>实：{r.actual_measure}</div>}
+                    {groupMode && <td className="improvements-col-company">{r.company ?? '—'}</td>}
+                    <td className="improvements-col-waste">{r.waste_type}</td>
+                    <td className="improvements-col-measure" title={r.measure}><span className="improvements-measure">{r.measure}</span>
+                      {r.actual_measure && <div className="muted improvements-actual" title={r.actual_measure}>实：{r.actual_measure}</div>}
                     </td>
-                    <td className="num">{r.est_save_s}</td>
-                    <td><span className={`tag ${STATUS_CLS[r.status] ?? 't-gray'}`}>{r.status}</span>{ov && <span className="tag" style={{ background: 'var(--red)', color: '#fff', marginLeft: 4, fontSize: 10 }}>超期</span>}</td>
-                    <td>{r.owner ?? '—'}</td>
-                    <td>{r.due ? String(r.due).slice(0, 10) : '—'}</td>
-                    <td><button className="btn sm ghost" disabled={busyId === r.imp_id} onClick={() => void openReport(r)}>建议书</button></td>
+                    <td className="improvements-col-save num">{r.est_save_s}</td>
+                    <td className="improvements-col-status"><span className={`tag ${STATUS_CLS[r.status] ?? 't-gray'}`}>{r.status}</span>{ov && <span className="tag" style={{ background: 'var(--red)', color: '#fff', marginLeft: 4, fontSize: 10 }}>超期</span>}</td>
+                    <td className="improvements-col-owner">{r.owner ?? '—'}</td>
+                    <td className="improvements-col-due">{r.due ? String(r.due).slice(0, 10) : '—'}</td>
                     {canFlow && (
-                      <td style={{ whiteSpace: 'nowrap' }}>
+                      <td className="improvements-col-action" style={{ whiteSpace: 'nowrap' }}>
                         {next ? (
                           <button className="btn sm" disabled={busyId === r.imp_id} onClick={() => void flow(r)}>
                             {busyId === r.imp_id ? '…' : `标记${next}`}
@@ -249,7 +232,7 @@ export default function ImprovementsPage() {
                 );
               })}
               {rows.length === 0 && (
-                <tr><td colSpan={groupMode ? 15 : 13} className="empty">
+                <tr><td colSpan={groupMode ? 11 : 10} className="empty">
                   {activeCount > 0 ? '该筛选组合暂无任务。' : '暂无改善任务：先到工位「分析结果」页生成建议并采纳。'}
                 </td></tr>
               )}
@@ -293,70 +276,6 @@ export default function ImprovementsPage() {
               <button className="btn sm ghost" onClick={() => setEditRow(null)}>取消</button>
               <button className="btn sm primary" disabled={busyId === editRow.imp_id}
                 onClick={() => void saveEdit()}>{busyId === editRow.imp_id ? '保存中…' : '保存'}</button>
-            </div>
-          </div>
-        </div>
-      )}
-{report && (
-        <div className="modal-mask" onClick={() => setReport(null)}>
-          <div className="modal" style={{ width: 'min(720px, 100%)' }} onClick={(e) => e.stopPropagation()}>
-            <div className="row no-print" style={{ justifyContent: 'space-between' }}>
-              <h3 style={{ margin: 0 }}>改善建议书</h3>
-              <div className="row tight">
-                <button className="btn sm" onClick={() => window.print()}>打印 / 导出PDF</button>
-                <button className="btn sm ghost" onClick={() => setReport(null)}>关闭</button>
-              </div>
-            </div>
-            <div className="print-area" style={{ marginTop: 12 }}>
-              <h3 style={{ textAlign: 'center' }}>IE 改善建议书</h3>
-              <table>
-                <tbody>
-                  <tr><th style={{ width: 110 }}>工位</th><td>{report.header.station_name}（{report.header.station_code ?? report.header.station_id}）</td><th style={{ width: 90 }}>产线</th><td>{report.header.line_id}</td></tr>
-                  <tr><th>版本</th><td>v{report.header.version}</td><th>建议编号</th><td className="mono">{report.header.imp_id}</td></tr>
-                  <tr><th>状态</th><td>{report.status}</td><th>生成</th><td>{report.header.generated_by} · {report.header.generated_at.slice(0, 16).replace('T', ' ')}</td></tr>
-                  {report.problem.provenance && (
-                    <tr><th>来源</th><td colSpan={3}>
-                      {report.problem.provenance.element_source === 'ai_assisted' ? 'AI 分解' : report.problem.provenance.element_source === 'manual' ? '手工分解' : '—'}
-                      {report.problem.provenance.bol_version != null ? ` · v${report.problem.provenance.bol_version}` : ''}
-                      {report.problem.provenance.source ? ` · ${report.problem.provenance.source}` : ''}
-                      {report.problem.provenance.task_id ? ` · 任务 ${report.problem.provenance.task_id}` : ''}
-                    </td></tr>
-                  )}
-                </tbody>
-              </table>
-              <h4 style={{ marginTop: 12 }}>问题与措施</h4>
-              <div className="law"><b>{report.problem.waste_type}</b>：{report.problem.measure}</div>
-              <table>
-                <thead><tr><th className="num">#</th><th>类型</th><th>描述</th><th>VA</th><th className="num">ST(s)</th></tr></thead>
-                <tbody>
-                  {report.problem.involved.map((el) => (
-                    <tr key={`${el.seq}-${el.desc}`}><td className="num">{el.seq}</td><td>{el.type}</td><td>{el.desc}</td><td>{el.va_class}</td><td className="num">{el.std_time}</td></tr>
-                  ))}
-                </tbody>
-              </table>
-              <h4 style={{ marginTop: 12 }}>收益估算</h4>
-              <div className="mono" style={{ background: '#f7f9fc', padding: 10, borderRadius: 8 }}>
-                预估节省 {report.benefit.est_save_s}s/件
-                {report.benefit.params_configured
-                  ? ` · 年化收益 ≈ ¥${(report.benefit.annual_yuan ?? 0).toLocaleString()}/年`
-                  : ' · 收益参数未配置，暂不估算金额'}
-                <br />公式：{report.benefit.formula}
-              </div>
-              {report.benefit.before_ct !== null && (
-                <div className="muted" style={{ marginTop: 6 }}>
-                  采纳时 CT {report.benefit.before_ct}s{report.benefit.after_ct !== null ? ` → 复测后 CT ${report.benefit.after_ct}s` : '（尚未复测回填）'}
-                </div>
-              )}
-              <h4 style={{ marginTop: 12 }}>实施步骤</h4>
-              <ol className="list">
-                {report.steps.map((step, i) => <li key={i}>{step}</li>)}
-              </ol>
-              <h4 style={{ marginTop: 12 }}>签署</h4>
-              <table>
-                <tbody>
-                  <tr>{report.signatures.map((s) => <td key={s} style={{ height: 32 }}>{s}</td>)}</tr>
-                </tbody>
-              </table>
             </div>
           </div>
         </div>

@@ -780,6 +780,24 @@
 .aw-issue-actions { display: flex; flex-direction: column; align-items: stretch; gap: 5px; }
 .aw-issue-actions .btn { width: 100%; min-width: 0; padding: 4px 5px; white-space: normal; line-height: 1.25; }
 .aw-issue-row-decided { opacity: 0.68; background: var(--stone-50); }
+.aw-bulk-toolbar {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  margin-top: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-md);
+  background: var(--stone-50); font-size: 12px;
+}
+.aw-bulk-toolbar > label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+.aw-bulk-toolbar input[type="checkbox"], .aw-issue-select input[type="checkbox"] {
+  width: 18px; height: 18px; accent-color: var(--steel); cursor: pointer;
+}
+.aw-issue-select { text-align: center; }
+.aw-issue-select input[type="checkbox"] { margin: 0; }
+.aw-bulk-row-actions { display: flex; min-width: 0; flex-direction: column; gap: 5px; }
+.aw-bulk-row-actions select {
+  width: 100%; min-width: 0; max-width: 100%; padding: 5px 6px;
+  border: 1px solid var(--line2); border-radius: var(--r-sm); background: var(--card-solid);
+  color: var(--ink); font: inherit; font-size: 11px;
+}
+.aw-bulk-row-error { color: var(--red); font-size: 11px; line-height: 1.4; }
 .aw-fivew-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 7px; margin-top: 8px; }
 .aw-fivew-item { padding: 8px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--card-solid); }
 .aw-fivew-item b { font-size: 11px; color: var(--ink2); }
@@ -799,6 +817,9 @@
   .aw-advanced-filter-content { align-items: flex-start; }
   .aw-next-step { justify-content: flex-start; }
   .aw-next-step > .muted { flex-basis: 100%; }
+  .table-scroll.aw-issue-table-scroll { overflow-x: auto; }
+  .aw-issue-table { min-width: 760px; }
+  .aw-bulk-toolbar > .muted { flex-basis: 100%; }
   .aw-diagnostics-head { align-items: flex-start; flex-direction: column; gap: 3px; }
   .aw-analysis-fivew-list > div { grid-template-columns: minmax(96px, 0.35fr) minmax(0, 1fr); }
   .aw-analysis-list-item { grid-template-columns: 20px minmax(0, 1fr); }

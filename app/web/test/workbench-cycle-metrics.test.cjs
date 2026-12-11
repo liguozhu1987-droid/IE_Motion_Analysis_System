@@ -15,7 +15,7 @@ esbuild.buildSync({
 });
 
 try {
-  const { calculateWorkbenchStandardBreakdown } = require(output);
+  const { calculateWorkbenchStandardBreakdown, calculateWorkbenchStationBreakdown } = require(output);
   const cycles = [
     { cycle_id: 'c1', cycle_no: 1, start_ms: 0, good_qty: 1, status: 'normal', include_in_stats: true },
     { cycle_id: 'c2', cycle_no: 2, start_ms: 10000, good_qty: 3, status: 'variant', include_in_stats: true },
@@ -94,6 +94,30 @@ try {
     [],
   );
   assert.equal(lowSampleResult.outliers, 0);
+
+  const segmentAction = (key, hand, dur_s, va_class, rated, outlier_flag = 0) => ({
+    key, seq: 1, start_ms: 0, dur_s, rating: 1, allowance: 0,
+    hand, type: '装配', desc: key, va_class, outlier_flag, rated,
+  });
+  const stationResult = calculateWorkbenchStationBreakdown([
+    {
+      include_in_ct: true, cycles: [], templates: [],
+      elements: [segmentAction('included-va', 'L', 2, 'VA', 'hand')],
+    },
+    {
+      include_in_ct: 1, cycles: [], templates: [],
+      elements: [segmentAction('included-rnva', 'R', 3, 'RNVA', undefined)],
+    },
+    {
+      include_in_ct: false, cycles: [], templates: [],
+      elements: [segmentAction('excluded-nva', 'B', 100, 'NVA', undefined, 1)],
+    },
+  ]);
+  assert.deepEqual(stationResult, {
+    ct: 5, va: 2, rnva: 3, nva: 0, outliers: 1,
+    elementCount: 3, unratedCount: 1, vaPct: 40,
+    handCount: { L: 1, R: 1, B: 1 },
+  });
   console.log('Workbench cycle metrics: PASS');
 } finally {
   delete require.cache[require.resolve(output)];

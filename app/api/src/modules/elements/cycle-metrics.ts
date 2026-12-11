@@ -28,6 +28,7 @@ export interface CycleTemplateAction {
 }
 
 export interface CycleElementTime {
+  actor_kind?: 'person' | 'machine';
   segment_id?: string | null;
   cycle_id?: string | null;
   activity_kind?: 'cycle' | 'periodic' | string;
@@ -403,7 +404,9 @@ function cycleActionEntries<T extends CycleElementTime>(
   const templateKeyByAction = new Map<string, string>();
   const templateKeyByDescriptor = new Map<string, string>();
   const templateDescriptorOccurrences = new Map<string, number>();
-  for (const action of [...templateActions].sort((a, b) => a.step_no - b.step_no)) {
+  for (const action of [...templateActions]
+    .filter((item) => item.type !== '机器自动')
+    .sort((a, b) => a.step_no - b.step_no)) {
     const key = `template:${action.template_element_id}`;
     templateKeyById.set(action.template_element_id, key);
     const actionKey = String(action.cycle_action_key ?? '').trim();
@@ -497,6 +500,7 @@ export function computeCycleMetrics(
   }
 
   const totalGoodQty = included.reduce((sum, cycle) => sum + goodQuantity(cycle), 0);
+  const standardCycles = included.filter(isStandardCycle);
   const actionAggregation = aggregateCycleElements(elements, cycles, templateActions);
   const excludedOutlierIds = new Set(actionAggregation.outlier_element_ids);
   const rawBatchTimes = included.map((cycle) =>
@@ -505,8 +509,44 @@ export function computeCycleMetrics(
     excludedDurationForCycle(cycle, elements, excludedOutlierIds));
   const batchTimes = rawBatchTimes.map((value, index) => Math.max(0, value - excludedDurations[index]));
   const unitTimes = included.map((cycle, index) => batchTimes[index] / goodQuantity(cycle));
-  const standardTotal = actionAggregation.actions.reduce((sum, action) =>
+  const personStandardTotal = actionAggregation.actions.reduce((sum, action) =>
     action.counts_toward_standard_ct ? sum + Number(action.std_time) : sum, 0);
+  const machineDurationByCycle = new Map<string, number>();
+  for (const cycle of standardCycles) {
+    const cycleStart = Number(cycle.start_ms);
+    const cycleEnd = Number(cycle.end_ms);
+    const intervals = elements
+      .filter((element) => element.actor_kind === 'machine'
+        && element.cycle_id === cycle.cycle_id
+        && Number(element.outlier_flag) !== 1)
+      .map((element) => ({
+        start: Math.max(cycleStart, Number(element.start_ms ?? 0)),
+        end: Math.min(cycleEnd, Number(element.start_ms ?? 0) + Math.round(Number(element.dur_s ?? 0) * 1000)),
+      }))
+      .filter((interval) => interval.end > interval.start)
+      .sort((left, right) => left.start - right.start);
+    let durationMs = 0;
+    let currentStart: number | null = null;
+    let currentEnd = 0;
+    for (const interval of intervals) {
+      if (currentStart === null) {
+        currentStart = interval.start;
+        currentEnd = interval.end;
+      } else if (interval.start > currentEnd) {
+        durationMs += currentEnd - currentStart;
+        currentStart = interval.start;
+        currentEnd = interval.end;
+      } else if (interval.end > currentEnd) {
+        currentEnd = interval.end;
+      }
+    }
+    if (currentStart !== null) durationMs += currentEnd - currentStart;
+    machineDurationByCycle.set(cycle.cycle_id, durationMs / 1000 / goodQuantity(cycle));
+  }
+  const standardAverage = standardCycles.length > 0
+    ? standardCycles.reduce((sum, cycle) =>
+      sum + Math.max(personStandardTotal, machineDurationByCycle.get(cycle.cycle_id) ?? 0), 0) / standardCycles.length
+    : 0;
   const batchTotal = batchTimes.reduce((sum, value) => sum + value, 0);
   const observedAverage = batchTotal / totalGoodQty;
   const unitMean = unitTimes.reduce((sum, value) => sum + value, 0) / unitTimes.length;
@@ -520,7 +560,7 @@ export function computeCycleMetrics(
     total_good_qty: totalGoodQty,
     average_batch_ct: round2(batchTotal / included.length),
     observed_ct_average: round2(observedAverage),
-    standard_ct_average: round2(standardTotal),
+    standard_ct_average: round2(standardAverage),
     sample_stdev: sampleStdev === null ? null : round2(sampleStdev),
     cv: sampleStdev === null || unitMean === 0 ? null : sampleStdev / unitMean,
     excluded_outlier_element_count: excludedOutlierIds.size,
@@ -566,14 +606,16 @@ export function aggregateCycleElements<T extends CycleElementTime>(
   }
 
   const templateActions = allTemplateActions
-    .filter((action) => action.cycle_template_id === representative.cycle_template_id)
+    .filter((action) => action.cycle_template_id === representative.cycle_template_id
+      && action.type !== '机器自动')
     .sort((a, b) => a.step_no - b.step_no);
   const templateMode = templateActions.length > 0;
   const templateKeyById = new Map(templateActions.map((action) => [
     action.template_element_id,
     `template:${action.template_element_id}`,
   ]));
-  const entries = cycleActionEntries(elements, standardCycles, templateActions);
+  const entries = cycleActionEntries(elements, standardCycles, templateActions)
+    .filter((entry) => entry.element.actor_kind !== 'machine');
   const statisticalOutliers = detectStatisticalOutliers(entries);
   const statisticalOutlierIds = [...new Set([...statisticalOutliers]
     .map((entry) => String(entry.element.element_id ?? ''))

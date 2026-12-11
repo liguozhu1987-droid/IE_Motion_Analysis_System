@@ -612,7 +612,7 @@ export class AiSuggestService {
         ok: false, stage: 'parse', latency_ms: Date.now() - t0, tokens_used: tokensUsed,
         model, base_url: baseUrl, error: parseError,
         raw_head: text.slice(0, 200),
-        suggestion: '模型未按 JSON 数组输出——确认模型遵循指令能力（建议 ≥7B 指令模型），或 PV1 提示词需适配该模型',
+        suggestion: '模型未按 JSON 数组输出——确认模型遵循指令能力（建议 ≥7B 指令模型），或 PV2 提示词需适配该模型',
       };
     }
 
@@ -885,6 +885,9 @@ export class AiSuggestService {
     const compact: CompactElement[] = active.map((el: any) => ({
       seq: Number(el.seq), type: el.type, va_class: el.va_effective ?? el.va_class,
       dur_s: round2(Number(el.dur_s)), hand: el.hand, desc: String(el.desc ?? '').slice(0, 60),
+      segment_id: el.segment_id ?? null, segment_no: el.segment_no ?? null,
+      segment_name: el.segment_name ?? null, segment_seq: el.segment_seq ?? null,
+      segment_kind: el.segment_kind ?? null,
     }));
     const wastes = (analysis.wastes ?? []).map((w: any) => ({
       waste: w.waste, evidence: String(w.evidence ?? '').slice(0, 80), seqs: (w.seqs ?? []).map(Number),
@@ -923,6 +926,8 @@ export class AiSuggestService {
         element_id: el.element_id, seq: Number(el.seq), type: el.type,
         va_class: el.va_effective ?? el.va_class, dur_s: Number(el.dur_s),
         std_time: Number(el.std_time), hand: el.hand, desc: el.desc,
+        segment_id: el.segment_id ?? null, segment_no: el.segment_no ?? null,
+        segment_name: el.segment_name ?? null,
       })),
       ct: Number(analysis.metrics?.ct ?? 0),
       wastes: (analysis.wastes ?? []).map((w: any) => ({ waste: w.waste, element_ids: w.element_ids ?? [] })),

@@ -1,15 +1,24 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
-import { DataSource } from 'typeorm';
+import { DataSource, In } from 'typeorm';
+import { AuthUser } from '../../auth/auth-user.interface';
 import { Element } from '../../entities/element.entity';
+import { DecompositionTask } from '../../entities/decomposition-task.entity';
+import { Station } from '../../entities/station.entity';
+import { TaskStation } from '../../entities/task-station.entity';
+import { ImprovementCase } from '../../entities/improvement-case.entity';
 import { RulesService } from '../../core/rules/rules.service';
-import { StationRepository } from '../stations/stations.service';
+import { StationRepository, StationsService } from '../stations/stations.service';
 import { AnalysisService } from '../analysis/analysis.service';
 import { ImprovementRepository } from './improvement.repository';
 import { estimateBenefit, getLineParams, pairElements } from './engine';
 import { round1, round2 } from '../../core/shared/util';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 import { TaskScope } from '../../core/task-scope/task-scope';
+import { currentTenantId } from '../../tenant/tenant-context';
+import { LineScenarioRequestDto } from './line-scenario.dto';
+import { LineScenarioRow, summarizeLineScenario } from './line-scenario-engine';
+import { TtlCache } from '../../core/shared/ttl-cache';
 
 export type ElementSource = 'manual' | 'ai_assisted';
 type VersionLine = 'manual' | 'ai' | 'mixed';
@@ -30,6 +39,8 @@ export interface CompareQuery {
   source?: ElementSource | string;
 }
 
+type ScenarioSourceLine = 'manual' | 'ai';
+
 /**
  * 对比服务（MVP compare/service.js 1:1 平移）：
  * 三层配对 + ΔCT 权威口径 + 收益估算（参数未配置即阻断）。
@@ -44,15 +55,70 @@ export interface CompareQuery {
 export class CompareService {
   private readonly stationRepo: StationRepository;
   private readonly impRepo: ImprovementRepository;
+  private readonly lineScenarioCache: TtlCache;
 
   constructor(
     @InjectDataSource() private readonly ds: DataSource,
     private readonly analysis: AnalysisService,
     private readonly rules: RulesService,
     private readonly scope: TaskScopeService,
+    private readonly stations: StationsService,
   ) {
     this.stationRepo = new StationRepository(ds);
     this.impRepo = new ImprovementRepository(ds);
+    this.lineScenarioCache = new TtlCache({
+      ttlMs: 5 * 60 * 1000,
+      maxEntries: 128,
+      label: 'line-scenario',
+    });
+  }
+
+  private async lineScenarioFingerprint(taskId: string, tenantId: string) {
+    const task = await this.ds.getRepository(DecompositionTask).findOne({
+      where: { tenant_id: tenantId, task_id: taskId },
+    } as any);
+    if (!task) throw new NotFoundException('分解任务不存在');
+    const includeWithdrawn = ['closed', 'archived'].includes(String(task.status));
+    const links = await this.ds.getRepository(TaskStation).find({
+      where: {
+        tenant_id: tenantId,
+        task_id: taskId,
+        ...(!includeWithdrawn ? { membership_status: 'active' } : {}),
+      },
+      order: { seq_no: 'ASC', station_id: 'ASC' },
+    } as any);
+    const stationIds = links.map((link) => String(link.station_id));
+    if (stationIds.length === 0) throw new ConflictException('该改善任务尚无可比较工位');
+
+    const versionRows = await this.ds.getRepository(Element)
+      .createQueryBuilder('e')
+      .select('e.station_id', 'station_id')
+      .addSelect('MAX(e.bol_version)', 'latest_version')
+      .addSelect('COUNT(*)', 'element_count')
+      .addSelect('MAX(e.created_at)', 'latest_created_at')
+      .where('e.tenant_id = :tenantId AND e.task_id = :taskId AND e.station_id IN (:...stationIds)', {
+        tenantId, taskId, stationIds,
+      })
+      .groupBy('e.station_id')
+      .getRawMany();
+    const versionByStation = new Map<string, any>(
+      (versionRows as any[]).map((row) => [String(row.station_id), row]),
+    );
+    const dataFingerprint = links.map((link) => {
+      const row = versionByStation.get(String(link.station_id));
+      const latestCreatedAt = row?.latest_created_at
+        ? new Date(row.latest_created_at).toISOString()
+        : '';
+      return [
+        link.station_id,
+        link.bol_version,
+        link.membership_status,
+        row?.latest_version ?? '',
+        row?.element_count ?? '',
+        latestCreatedAt,
+      ].join(':');
+    }).join('|');
+    return { stationIds, fingerprint: `${task.status}:${dataFingerprint}` };
   }
 
   /** 该工位存在要素的版本列表（降序；含来源线判定；封存版本只读可对比） */
@@ -291,10 +357,12 @@ export class CompareService {
       prev: {
         version: prevV, ct: ctPrev, metrics: prevAnalysis.metrics,
         element_count: prevActive.length, line: prevMeta.line,
+        cycle_metrics: prevAnalysis.cycle_metrics ?? null,
       },
       curr: {
         version: currV, ct: ctCurr, metrics: currAnalysis.metrics,
         element_count: currActive.length, line: currMeta.line,
+        cycle_metrics: currAnalysis.cycle_metrics ?? null,
       },
       delta_ct: deltaCt,
       pairing_rate: pairingRate,
@@ -346,6 +414,311 @@ export class CompareService {
       benefit: data.benefit,
       warnings: data.warnings,
       signatures: ['IE工程师：', '主管抽审：', '日期：'],
+    };
+  }
+
+  async lineScenarioOptions(anchorStationId: string, taskId: string, user: AuthUser) {
+    const scope = await this.scope.resolveCurrent(anchorStationId, taskId);
+    if (!scope.task_id) throw new BadRequestException('产线场景比较必须指定有效改善任务');
+    const tenantId = currentTenantId() ?? 'DEFAULT';
+    const task = await this.ds.getRepository(DecompositionTask).findOne({
+      where: { tenant_id: tenantId, task_id: scope.task_id },
+    } as any);
+    if (!task) throw new NotFoundException('分解任务不存在');
+
+    const includeWithdrawn = ['closed', 'archived'].includes(String(task.status));
+    const links = await this.ds.getRepository(TaskStation).find({
+      where: {
+        tenant_id: tenantId,
+        task_id: scope.task_id,
+        ...(!includeWithdrawn ? { membership_status: 'active' } : {}),
+      },
+      order: { seq_no: 'ASC', station_id: 'ASC' },
+    } as any);
+    if (links.length === 0) throw new ConflictException('该改善任务尚无可比较工位');
+    if (!links.some((link) => link.station_id === anchorStationId)) {
+      throw new NotFoundException(`工位 ${anchorStationId} 不属于该改善任务`);
+    }
+    for (const link of links) {
+      await this.stations.assertReadableInTask(String(link.station_id), user, scope.task_id);
+    }
+
+    const stationIds = links.map((link) => String(link.station_id));
+    const [stations, versionRows] = await Promise.all([
+      this.ds.getRepository(Station).find({
+        where: { tenant_id: tenantId, station_id: In(stationIds) },
+      } as any),
+      this.ds.getRepository(Element)
+        .createQueryBuilder('e')
+        .select('e.station_id', 'station_id')
+        .addSelect('e.bol_version', 'version')
+        .addSelect('COUNT(*)', 'element_count')
+        .addSelect("SUM(CASE WHEN e.source = 'ai_assisted' THEN 1 ELSE 0 END)", 'ai_count')
+        .where('e.tenant_id = :tenantId AND e.task_id = :taskId AND e.station_id IN (:...stationIds)', {
+          tenantId, taskId: scope.task_id, stationIds,
+        })
+        .groupBy('e.station_id')
+        .addGroupBy('e.bol_version')
+        .getRawMany(),
+    ]);
+
+    const stationById = new Map(stations.map((station) => [station.station_id, station]));
+    const versionsByStation = new Map<string, VersionMeta[]>();
+    for (const row of versionRows as any[]) {
+      const count = Number(row.element_count ?? 0);
+      const aiCount = Number(row.ai_count ?? 0);
+      const version: VersionMeta = {
+        version: Number(row.version),
+        element_count: count,
+        line: count > 0 && aiCount === count ? 'ai' : aiCount === 0 ? 'manual' : 'mixed',
+      };
+      const list = versionsByStation.get(String(row.station_id)) ?? [];
+      list.push(version);
+      versionsByStation.set(String(row.station_id), list);
+    }
+
+    const baselineLines = new Set<ScenarioSourceLine>();
+    const prepared = links.map((link) => {
+      const station = stationById.get(String(link.station_id));
+      if (!station) throw new NotFoundException(`任务工位 ${link.station_id} 不存在`);
+      if (String(station.line_id) !== String(task.line_id)) {
+        throw new ConflictException(`工位 ${station.station_code} 不属于任务产线，不能汇总为同一产线场景`);
+      }
+
+      const baselineVersion = Number(link.bol_version);
+      const versions = versionsByStation.get(String(link.station_id)) ?? [];
+      const baseline = versions.find((item) => item.version === baselineVersion);
+      if (!baseline) {
+        throw new ConflictException(`工位 ${link.station_code_snapshot || station.station_code} 的锁定基线 v${baselineVersion} 没有可比较的要素数据`);
+      }
+      if (baseline.line === 'mixed') {
+        throw new ConflictException(`工位 ${link.station_code_snapshot || station.station_code} 的基线 v${baselineVersion} 混有 AI 与手工要素，不能参与同源产线比较`);
+      }
+      baselineLines.add(baseline.line);
+      return { link, station, baselineVersion, baseline, versions };
+    });
+
+    if (baselineLines.size !== 1) {
+      throw new ConflictException('任务锁定基线包含不同来源线，不能混合比较；请先统一为 AI 线或手工线基线');
+    }
+    const sourceLine = [...baselineLines][0];
+    const source: ElementSource = sourceLine === 'ai' ? 'ai_assisted' : 'manual';
+    const linkedCases = await this.ds.getRepository(ImprovementCase)
+      .createQueryBuilder('c')
+      .select([
+        'c.case_id',
+        'c.tenant_id',
+        'c.task_id',
+        'c.station_id',
+        'c.bol_version',
+        'c.element_source',
+        'c.measure',
+        'c.status',
+        'c.element_ids',
+        'c.actual_completed_at',
+        'c.verified_at',
+        'c.before_ct',
+        'c.after_ct',
+        'c.after_bol_version',
+        'c.element_mapping_json',
+        'c.attribution_confirmed_by',
+        'c.attribution_confirmed_at',
+        'c.priority',
+        'c.created_at',
+      ])
+      .where('c.tenant_id = :tenantId', { tenantId })
+      .andWhere('c.task_id = :taskId', { taskId: scope.task_id })
+      .andWhere('c.station_id IN (:...stationIds)', { stationIds })
+      .andWhere('c.element_source = :source', { source })
+      .orderBy('c.priority', 'DESC')
+      .addOrderBy('c.created_at', 'DESC')
+      .getMany();
+    const casesByBaseline = new Map<string, ImprovementCase[]>();
+    for (const linkedCase of linkedCases) {
+      const key = `${linkedCase.station_id}:${Number(linkedCase.bol_version)}`;
+      casesByBaseline.set(key, [...(casesByBaseline.get(key) ?? []), linkedCase]);
+    }
+
+    return {
+      task: { task_id: task.task_id, task_no: task.task_no, name: task.name, line_id: task.line_id },
+      source_line: sourceLine,
+      source,
+      stations: prepared.map(({ link, station, baselineVersion, versions }) => ({
+        station_id: station.station_id,
+        station_code: link.station_code_snapshot || station.station_code,
+        station_name: link.station_name_snapshot || station.name,
+        seq_no: Number(link.seq_no) || 0,
+        baseline_version: baselineVersion,
+        linked_measures: (casesByBaseline.get(`${station.station_id}:${baselineVersion}`) ?? []).map((linkedCase) => {
+          if (!['pending', 'accepted', 'rejected', 'ignored'].includes(linkedCase.status)) {
+            throw new ConflictException(`Case ${linkedCase.case_id} 的状态无效，无法显示改善措施状态`);
+          }
+          let elementIds: unknown = [];
+          let elementMappings: unknown = null;
+          try {
+            elementIds = linkedCase.element_ids ? JSON.parse(linkedCase.element_ids) : [];
+            elementMappings = linkedCase.element_mapping_json ? JSON.parse(linkedCase.element_mapping_json) : null;
+          } catch {
+            throw new ConflictException(`Case ${linkedCase.case_id} 的要素归因数据无效，无法显示`);
+          }
+          if (!Array.isArray(elementIds) || (elementMappings !== null && !Array.isArray(elementMappings))) {
+            throw new ConflictException(`Case ${linkedCase.case_id} 的要素归因数据格式无效，无法显示`);
+          }
+          return {
+            case_id: linkedCase.case_id,
+            measure: linkedCase.measure,
+            status: linkedCase.status,
+            element_ids: elementIds,
+            actual_completed_at: linkedCase.actual_completed_at,
+            verified_at: linkedCase.verified_at,
+            before_ct: linkedCase.before_ct === null || linkedCase.before_ct === undefined
+              ? null : Number(linkedCase.before_ct),
+            after_ct: linkedCase.after_ct === null || linkedCase.after_ct === undefined
+              ? null : Number(linkedCase.after_ct),
+            after_bol_version: linkedCase.after_bol_version === null || linkedCase.after_bol_version === undefined
+              ? null : Number(linkedCase.after_bol_version),
+            element_mappings: elementMappings,
+            attribution_confirmed_by: linkedCase.attribution_confirmed_by ?? null,
+            attribution_confirmed_at: linkedCase.attribution_confirmed_at ?? null,
+          };
+        }),
+        available_versions: [
+          baselineVersion,
+          ...versions
+            .filter((item) => item.line === sourceLine && item.version > baselineVersion)
+            .map((item) => item.version)
+            .sort((a, b) => a - b),
+        ],
+      })),
+    };
+  }
+
+  async buildLineScenario(anchorStationId: string, taskId: string, input: LineScenarioRequestDto, user: AuthUser) {
+    const scope = await this.scope.resolveCurrent(anchorStationId, taskId);
+    if (!scope.task_id) throw new BadRequestException('产线场景比较必须指定有效改善任务');
+    const tenantId = currentTenantId() ?? 'DEFAULT';
+    const { stationIds, fingerprint } = await this.lineScenarioFingerprint(scope.task_id, tenantId);
+    for (const stationId of stationIds) {
+      await this.stations.assertReadableInTask(stationId, user, scope.task_id);
+    }
+    const selections = [...input.selections]
+      .sort((a, b) => a.station_id.localeCompare(b.station_id))
+      .map((selection) => `${selection.station_id}:${selection.after_version}`)
+      .join('|');
+    const cacheKey = [tenantId, scope.task_id, input.source, fingerprint, selections].join('::');
+    const cached = await this.lineScenarioCache.resolve(cacheKey, () =>
+      this.computeLineScenario(anchorStationId, taskId, input, user));
+    return cached.value;
+  }
+
+  private async computeLineScenario(anchorStationId: string, taskId: string, input: LineScenarioRequestDto, user: AuthUser) {
+    const options = await this.lineScenarioOptions(anchorStationId, taskId, user);
+    if (input.source !== options.source) {
+      throw new ConflictException('所选来源线与任务锁定基线不一致，不能跨来源线比较');
+    }
+    const selections = new Map<string, number>();
+    for (const selection of input.selections) {
+      if (selections.has(selection.station_id)) {
+        throw new BadRequestException(`工位 ${selection.station_id} 重复选择`);
+      }
+      selections.set(selection.station_id, Number(selection.after_version));
+    }
+    const allowedStations = new Set(options.stations.map((station) => station.station_id));
+    for (const stationId of selections.keys()) {
+      if (!allowedStations.has(stationId)) throw new BadRequestException(`工位 ${stationId} 不属于该改善任务`);
+    }
+    if (selections.size !== allowedStations.size) {
+      throw new BadRequestException('必须为任务中的每个工位明确选择复测版本或沿用基线');
+    }
+
+    const rows: LineScenarioRow[] = [];
+    for (const stationOption of options.stations) {
+      const afterVersion = selections.get(stationOption.station_id)!;
+      if (!stationOption.available_versions.includes(afterVersion)) {
+        throw new ConflictException(`工位 ${stationOption.station_code} 的 v${afterVersion} 不是同源的有效改善后版本`);
+      }
+      const station = await this.stationRepo.findOne({ station_id: stationOption.station_id });
+      if (!station) throw new NotFoundException(`工位 ${stationOption.station_code} 不存在`);
+
+      const compared = afterVersion === stationOption.baseline_version
+        ? null
+        : await this.compareVersions(stationOption.station_id, {
+          v1: afterVersion,
+          v2: stationOption.baseline_version,
+          task_id: taskId,
+          source: options.source,
+        });
+      const baselineAnalysis = compared
+        ? compared.prev
+        : await this.analysis.analyzeStationAtVersion(
+          station, stationOption.baseline_version, taskId, options.source,
+        );
+      const afterAnalysis = compared
+        ? compared.curr
+        : baselineAnalysis;
+      const beforeMetrics = baselineAnalysis.metrics;
+      const afterMetrics = afterAnalysis.metrics;
+      if (Number(beforeMetrics.ct) <= 0 || Number(beforeMetrics.element_count) <= 0) {
+        throw new ConflictException(`工位 ${stationOption.station_code} 的基线没有有效标准 CT，无法计算产线场景`);
+      }
+      if (Number(afterMetrics.ct) <= 0 || Number(afterMetrics.element_count) <= 0) {
+        throw new ConflictException(`工位 ${stationOption.station_code} 的改善后 v${afterVersion} 没有有效标准 CT，不能纳入产线场景`);
+      }
+
+      rows.push({
+        station_id: stationOption.station_id,
+        station_code: stationOption.station_code,
+        station_name: stationOption.station_name,
+        seq_no: stationOption.seq_no,
+        baseline_version: stationOption.baseline_version,
+        after_version: afterVersion,
+        status: compared ? 'retested' : 'reused',
+        before: {
+          ct: round2(Number(beforeMetrics.ct)),
+          va: round2(Number(beforeMetrics.va)),
+          rnva: round2(Number(beforeMetrics.rnva)),
+          nva: round2(Number(beforeMetrics.nva)),
+        },
+        after: {
+          ct: round2(Number(afterMetrics.ct)),
+          va: round2(Number(afterMetrics.va)),
+          rnva: round2(Number(afterMetrics.rnva)),
+          nva: round2(Number(afterMetrics.nva)),
+        },
+        quality: {
+          before: {
+            sample_count: baselineAnalysis.cycle_metrics?.sample_count ?? null,
+            outlier_count: Number(beforeMetrics.outlier_count) || 0,
+          },
+          after: {
+            sample_count: afterAnalysis.cycle_metrics?.sample_count ?? null,
+            outlier_count: Number(afterMetrics.outlier_count) || 0,
+          },
+        },
+        delta_ct: round2(Number(beforeMetrics.ct) - Number(afterMetrics.ct)),
+        element_comparison: compared ? {
+          pairing_rate: compared.pairing_rate,
+          pairs: compared.pairs,
+          added: compared.added,
+          removed: compared.removed,
+          warnings: compared.warnings,
+        } : null,
+      });
+    }
+
+    const summary = summarizeLineScenario(rows);
+    const scenarioKind = summary.coverage.reused_count > 0 ? 'mixed_retest_and_baseline' : 'fully_retested';
+    return {
+      task: options.task,
+      source_line: options.source_line,
+      source: options.source,
+      scenario_kind: scenarioKind,
+      generated_at: new Date().toISOString(),
+      ...summary,
+      rows: rows.sort((a, b) => a.seq_no - b.seq_no || a.station_id.localeCompare(b.station_id)),
+      warnings: summary.coverage.reused_count > 0
+        ? ['改善后为“复测工位 + 沿用基线工位”的产线场景，不代表全线改善后实测。']
+        : [],
     };
   }
 }

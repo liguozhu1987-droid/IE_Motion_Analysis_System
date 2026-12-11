@@ -107,7 +107,7 @@ export class StationsController {
   @RequirePermission('station:read')
   async get(@Param('id') id: string, @Query('task_id') taskId: string, @Req() req: AuthedRequest) {
     await this.stations.assertReadableInTask(id, req.user!, taskId);
-    return this.stations.get(id);
+    return taskId ? this.stations.getInTask(id, taskId) : this.stations.get(id);
   }
 
   @Post()
@@ -197,7 +197,7 @@ export class StationsController {
 
   /**
    * 删除工位（v3.21 主数据维护页）：级联删除全部版本要素与改善记录，不可恢复。
-   * 前端必须先弹确认框（列出要素/改善条数）——本接口不设软删除，工位是分析对象根节点。
+   * 前端必须先弹确认框（列出要素/改善/任务关联条数）——本接口不设软删除，工位是分析对象根节点。
    * v3.42：仅 owner / admin 可删（用户决策 #2），资源级 ACL 校验。
    */
   @Delete(':id')

@@ -30,6 +30,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
 
 const require = createRequire(import.meta.url);
 const postject = require('postject');
@@ -41,8 +42,9 @@ const bundleFile = path.join(workDir, 'ie-platform.bundle.cjs');
 const blobFile = path.join(workDir, 'sea-prep.blob');
 const exeName = 'IE-Platform.exe';
 const exeFile = path.join(workDir, exeName);
-const releaseName = 'IE-Platform-v1.0.1';
+const releaseName = 'IE-Platform-v1.0.2';
 const releaseDir = path.join(projectRoot, 'deliverables', releaseName);
+const zipFile = `${releaseDir}.zip`;
 
 function fail(msg) {
   console.error(`[package-sea] ${msg}`);
@@ -53,6 +55,7 @@ if (process.platform !== 'win32') fail('本打包脚本面向 Windows Server 部
 if (process.arch !== 'x64') fail(`仅支持 x64，当前 ${process.arch}`);
 if (!fs.existsSync(path.join(apiRoot, 'dist', 'src', 'cli.js'))) fail('缺少 dist/src/cli.js，请先执行 npx tsc -p tsconfig.json');
 if (fs.existsSync(releaseDir)) fail(`发布目录已存在：${releaseDir}；请归档旧包或提升版本号后再构建`);
+if (fs.existsSync(zipFile)) fail(`发布 ZIP 已存在：${zipFile}；请归档旧包或提升版本号后再构建`);
 
 // 0) 清理工作目录（幂等重打）
 fs.rmSync(workDir, { recursive: true, force: true });
@@ -110,12 +113,12 @@ await postject.inject(exeFile, 'NODE_SEA_BLOB', fs.readFileSync(blobFile), {
 // 4) 自检：产物能跑 version 子命令（不碰数据库/网络，最轻量验证）
 console.log('[package-sea] 4/4 自检 …');
 const out = execFileSync(exeFile, ['version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-if (!String(out).trim().startsWith('IE-Platform 1.0.1 ')) fail(`自检异常输出：${out}`);
+if (!String(out).trim().startsWith('IE-Platform 1.0.2 ')) fail(`自检异常输出：${out}`);
 const sizeMb = (fs.statSync(exeFile).size / 1024 / 1024).toFixed(1);
 console.log(`[package-sea] 完成：${exeFile}（${sizeMb} MB）`);
 console.log(`[package-sea] 自检输出：${String(out).trim()}`);
 
-// 5) 组装发布包（deliverables/IE-Platform-v1.0.1/）
+// 5) 组装发布包（deliverables/IE-Platform-v1.0.2/）
 console.log('[package-sea] 5/5 组装发布包 …');
 fs.mkdirSync(releaseDir, { recursive: true });
 const apiReleaseDir = path.join(releaseDir, 'app', 'api');
@@ -163,3 +166,20 @@ function dirSize(dir) {
   return total;
 }
 console.log(`[package-sea] 发布包就绪：${releaseDir}（约 ${pkgSizeMb.toFixed(0)} MB）`);
+
+console.log('[package-sea] 6/6 压缩发布 ZIP …');
+const psSourcePath = `${releaseDir}${path.sep}*`.replaceAll("'", "''");
+const psZipPath = zipFile.replaceAll("'", "''");
+execFileSync('powershell.exe', [
+  '-NoProfile',
+  '-NonInteractive',
+  '-ExecutionPolicy',
+  'Bypass',
+  '-Command',
+  `Compress-Archive -Path '${psSourcePath}' -DestinationPath '${psZipPath}' -CompressionLevel Optimal`,
+], { stdio: 'inherit' });
+if (!fs.existsSync(zipFile)) fail('未产出发布 ZIP');
+const zipHash = createHash('sha256').update(fs.readFileSync(zipFile)).digest('hex').toUpperCase();
+const zipSizeMb = (fs.statSync(zipFile).size / 1024 / 1024).toFixed(1);
+console.log(`[package-sea] ZIP 就绪：${zipFile}（${zipSizeMb} MB）`);
+console.log(`[package-sea] SHA-256：${zipHash}`);

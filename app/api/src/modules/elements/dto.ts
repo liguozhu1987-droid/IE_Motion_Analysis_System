@@ -11,6 +11,7 @@ export class ElementItemDto {
   @IsOptional() @IsNumber() seq?: number;
   @IsNumber() start_ms!: number;
   @IsNumber() dur_s!: number;
+  @IsOptional() @IsIn(['person', 'machine']) actor_kind?: 'person' | 'machine';
   @IsOptional() @IsString() hand?: string;
   @IsOptional() @IsString() type?: string;
   @IsOptional() @IsString() desc?: string;
@@ -29,6 +30,11 @@ export class ElementItemDto {
   @IsOptional() @IsIn(['cycle', 'periodic']) activity_kind?: 'cycle' | 'periodic';
   @IsOptional() @IsNumber() @Min(0.01) frequency_qty?: number;
   @IsOptional() @IsIn(['piece', 'cycle']) frequency_unit?: 'piece' | 'cycle';
+  @IsOptional() @IsBoolean() machine_enabled?: boolean;
+  @IsOptional() @IsString() @MaxLength(120) machine_desc?: string | null;
+  @IsOptional() @IsInt() @Min(0) machine_start_ms?: number | null;
+  @IsOptional() @IsInt() @Min(0) machine_end_ms?: number | null;
+  @IsOptional() @IsIn(['must_attend', 'free_to_leave']) wait_mode?: 'must_attend' | 'free_to_leave' | null;
 }
 
 export class CycleObservationDto {
@@ -70,7 +76,7 @@ export class TaskScopedDto {
 }
 
 export class SubmitElementsDto extends TaskScopedDto {
-  /** 写守卫：必须等于工位当前 version（封存版本只读），缺省视为当前版本 */
+  /** 任务内必须为锁定基线或下一修订；已提交修订只读，缺省使用任务锁定版本。 */
   @IsOptional() @IsNumber() bol_version?: number;
   /** 有效循环数（V3 规则的服务端裁决字段；少于 3 个时不能提交） */
   @IsOptional() @IsNumber() cycle_count?: number;

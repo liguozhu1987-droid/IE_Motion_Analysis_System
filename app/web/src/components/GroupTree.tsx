@@ -5,9 +5,11 @@ import { IconMenu } from './Icons';
 interface Props {
   /** 无筛选维度字典（树结构数据源：区域/公司/产线全集） */
   dim: DashboardSummary | null;
+  error?: string | null;
   filters: DashboardFilters;
   collapsed: boolean;
   onToggleCollapse: () => void;
+  onRetry?: () => void;
   /** 点击区域/公司行 = 加筛选（下钻即筛选） */
   onFilter: (patch: Partial<DashboardFilters>) => void;
   /** 点击产线行 = 进入该产线总览（L2） */
@@ -19,7 +21,7 @@ interface Props {
  * 与产线模式树（StationTree）互为双模式：本模式回答"数据分布在哪些区域/公司/产线"，
  * 点击任一级即把该维度加为筛选（面包屑同步显示下钻路径）。
  */
-export default function GroupTree({ dim, filters, collapsed, onToggleCollapse, onFilter, onOpenLine }: Props) {
+export default function GroupTree({ dim, error, filters, collapsed, onToggleCollapse, onRetry, onFilter, onOpenLine }: Props) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
 
   const regions = useMemo(() => dim?.by_region ?? [], [dim]);
@@ -63,7 +65,12 @@ export default function GroupTree({ dim, filters, collapsed, onToggleCollapse, o
         <button className="sider-toggle" title="收起集团树" onClick={onToggleCollapse}>⇤</button>
       </div>
       <div className="sider-body">
-        {regions.length === 0 && <div className="sider-empty">暂无数据<br />（灌入演示或真实分解后出现）</div>}
+        {error ? (
+          <div className="sider-empty" role="alert">
+            维度数据加载失败：{error}
+            {onRetry && <button className="btn sm" onClick={onRetry}>重试</button>}
+          </div>
+        ) : regions.length === 0 && <div className="sider-empty">暂无数据<br />（灌入演示或真实分解后出现）</div>}
         {/* v3.25 层级配置化：大区/公司 = CMC 派生（factories.region/name），公司键改公司名 */}
         {regions.map((r) => {
           const rKey = `r:${r.region}`;

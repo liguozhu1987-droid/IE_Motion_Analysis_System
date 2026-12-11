@@ -21,6 +21,7 @@ import {
 } from '../elements/cycle-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 import { aggregateStationSegments, type StationSegmentAggregation } from '../elements/segment-metrics';
+import { makeBucketResolver } from '../batch-export/time-buckets';
 
 export type AnalysisSource = 'manual' | 'ai_assisted';
 
@@ -188,6 +189,10 @@ export class AnalysisService {
         return {
           element_id: el.element_id,
           seq: Number(el.seq),
+          segment_id: el.segment_id,
+          segment_no: el.segment_no,
+          segment_name: el.segment_name,
+          segment_seq: el.segment_seq,
           type: el.type,
           desc: el.desc,
           is_cycle_variation: el.is_cycle_variation === true,
@@ -395,13 +400,16 @@ export class AnalysisService {
     }
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
+    const motionRules = this.rules.getActive('motion_standard');
+    const resolveBucket = makeBucketResolver(motionRules.json);
     const result = rows.length > 0
-      ? buildLineAnalysis(lineId, rows, vaRules.json, wasteRules.json)
+      ? buildLineAnalysis(lineId, rows, vaRules.json, wasteRules.json, (type) => resolveBucket(type) === 'wait')
       : {
         line_id: lineId,
         tt_s: lineStations[0]?.station?.tt ?? 0,
         station_count: 0,
         balance_rate: 0,
+        operator_balance_rate: 0,
         rows: [],
         bottleneck: [],
         totals: { ct_s: 0, va_s: 0, rnva_s: 0, nva_s: 0, outlier_count: 0 },
@@ -432,7 +440,11 @@ export class AnalysisService {
       cycle_action_variations: cycleActionVariations,
       cycle_metrics_by_station: cycleMetricsByStation,
       segment_metrics_by_station: segmentMetricsByStation,
-      rule_versions: { va_rules: vaRules.version, waste_triggers: wasteRules.version },
+      rule_versions: {
+        va_rules: vaRules.version,
+        waste_triggers: wasteRules.version,
+        motion_standard: motionRules.version,
+      },
     };
   }
 

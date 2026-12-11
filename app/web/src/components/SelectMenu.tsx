@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { getOverlayPortalTarget } from './portalTarget';
 
 export interface SelectOption {
   value: string;
@@ -49,19 +50,28 @@ export default function SelectMenu({ value, options, onChange, placeholder = '�
   /* 打开时：坐标 = 触发器视口位置（fixed）；空间不足向上翻转；激活当前项 */
   useLayoutEffect(() => {
     if (!open) { setPos(null); return; }
-    const btn = btnRef.current;
-    if (!btn) return;
-    const r = btn.getBoundingClientRect();
-    const spaceBelow = window.innerHeight - r.bottom - 8;
-    const need = Math.min(320, options.length * 32 + 16);
-    const up = spaceBelow < need && r.top > spaceBelow;
-    setPos({
-      top: up ? r.top - need - 4 : r.bottom + 4,
-      left: r.left,
-      width: Math.max(r.width, 220),
-      up,
-    });
+    const place = () => {
+      const btn = btnRef.current;
+      if (!btn) return;
+      const r = btn.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - r.bottom - 8;
+      const need = Math.min(320, options.length * 32 + 16);
+      const up = spaceBelow < need && r.top > spaceBelow;
+      setPos({
+        top: up ? r.top - need - 4 : r.bottom + 4,
+        left: r.left,
+        width: Math.max(r.width, 220),
+        up,
+      });
+    };
+    place();
     setActive(Math.max(0, options.findIndex((o) => o.value === value)));
+    window.addEventListener('resize', place);
+    document.addEventListener('fullscreenchange', place);
+    return () => {
+      window.removeEventListener('resize', place);
+      document.removeEventListener('fullscreenchange', place);
+    };
   }, [open, options, value]);
 
   /* 打开时滚动激活项进入可视区 */
@@ -89,7 +99,7 @@ export default function SelectMenu({ value, options, onChange, placeholder = '�
     onChange(v);
   };
 
-  const portalTarget = btnRef.current?.closest('dialog[open]') ?? document.body;
+  const portalTarget = getOverlayPortalTarget(btnRef.current);
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (!open) {

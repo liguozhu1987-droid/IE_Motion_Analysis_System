@@ -119,12 +119,14 @@ async function main() {
   const repositories = {
     TaskStation: { find: async () => links },
     CycleObservation: { find: async () => [] },
+    DecompositionSegment: { find: async () => [] },
     Station: { find: async () => [{
       station_id: 'station-1', station_code: 'S01', name: '测试工位',
     }] },
     Element: { find: async () => [
       { element_id: 'element-1', station_id: 'station-1', task_id: 'task-1', source: 'manual',
-        bol_version: 2, seq: 1, type: '装配', desc: '手工作业（手腕）', dur_s: 2.5, va_class: 'VA' },
+        bol_version: 2, seq: 1, type: '装配', desc: '手工作业（手腕）', dur_s: 2.5, va_class: 'VA',
+        machine_desc: '设备压合', machine_start_ms: 1000, machine_end_ms: 2000 },
       { element_id: 'element-machine', station_id: 'station-1', task_id: 'task-1', source: 'manual',
         bol_version: 2, seq: 2, type: '机器自动', desc: '设备自动运行', dur_s: 3.5, va_class: 'NVA' },
       { element_id: 'element-walk', station_id: 'station-1', task_id: 'task-1', source: 'manual',
@@ -204,7 +206,7 @@ async function main() {
   const scopedWorkbook = new ExcelJS.Workbook();
   await scopedWorkbook.xlsx.load(result.buffer);
   const scopedMain = scopedWorkbook.getWorksheet('VA Template');
-  assert.equal(scopedWorkbook.worksheets.length, 2);
+  assert.equal(scopedWorkbook.worksheets.length, 3);
   assert.equal(scopedMain.getCell('A6').value, 'S01');
   assert.equal(scopedMain.getCell('F6').value, '手腕');
   assert.equal(scopedMain.getCell('G6').value, 2.5);
@@ -212,6 +214,13 @@ async function main() {
   assert.equal(scopedMain.getCell('G7').value, null);
   assert.equal(scopedMain.getCell('I8').value, 1.5);
   assert.equal(scopedMain.getCell('J9').value, 2);
+  assert.equal(scopedMain.getCell('J4').value.result, 3.5, 'explicit machine intervals do not alter the legacy Machine total');
+  const machineDetails = scopedWorkbook.getWorksheet('设备并行明细');
+  assert.equal(machineDetails.getCell('A6').value, 'S01');
+  assert.equal(machineDetails.getCell('F6').value, '手工作业（手腕）');
+  assert.equal(machineDetails.getCell('H6').value, '设备压合');
+  assert.equal(machineDetails.getCell('K6').value, 1);
+  assert.equal(machineDetails.getCell('E3').value, 1);
   assert.equal(scopedMain.getCell('L6').value, 'Y', 'adopted suggestions and confirmed improvement measures mark IF Improved');
   assert.equal(scopedMain.getCell('L7').value, null);
   assert.match(String(scopedMain.getCell('M6').value), /已采纳措施：合并取料与 放置动作/);

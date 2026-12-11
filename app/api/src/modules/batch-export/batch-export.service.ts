@@ -26,6 +26,7 @@ import {
 } from '../elements/cycle-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 import { aggregateStationSegments } from '../elements/segment-metrics';
+import { machineDetailFromElement, type MachineDetailRow } from './machine-details';
 
 /** 单批上限（定稿 §7.2）：不静默截断，超限直接 400 让用户拆分范围 */
 const MAX_STATIONS = 200;
@@ -413,7 +414,7 @@ export class BatchExportService {
     const analyses = rows.map(({ station, elements }) =>
       analyzeStation(station, elements, vaRules.json, wasteRules.json));
     const lineAnalysis = rows.length > 0
-      ? buildLineAnalysis(q.line_id, rows, vaRules.json, wasteRules.json)
+      ? buildLineAnalysis(q.line_id, rows, vaRules.json, wasteRules.json, (type) => resolveBucket(type) === 'wait')
       : null;
     const maxCt = Math.max(0, ...analyses.map((a) => num(a.metrics.ct)));
 
@@ -434,8 +435,10 @@ export class BatchExportService {
         if (!knownTypeSet.has(String(el.type))) unknownTypeS += st;
       }
       for (const k of Object.keys(buckets) as TimeBucket[]) buckets[k] = round2(buckets[k]);
+      const taskStation = linkByStation.get(String(station.station_id));
       return {
         stationId: String(station.station_id),
+        stationCode: String(taskStation?.station_code_snapshot || station.station_code),
         stationName: String(station.name ?? station.station_id),
         version: Number(station.version),
         elements: rows[i].elements,
@@ -458,6 +461,19 @@ export class BatchExportService {
     const focus = options.withFocus
       ? this.buildFocusRows(stations, mappings, options.focusTop)
       : [];
+    const machineDetails = stations.flatMap((station) => {
+      const cycleNoByElementId = new Map(
+        (station.cycleObservations ?? []).map((observation) => [observation.elementId, observation.cycleNo]),
+      );
+      return station.elements
+        .map((element) => machineDetailFromElement({
+          stationCode: station.stationCode,
+          stationName: station.stationName,
+          cycleNo: cycleNoByElementId.get(String(element.element_id)) ?? null,
+          element,
+        }))
+        .filter((detail): detail is MachineDetailRow => detail !== null);
+    });
     // 03 表 ★ 与 04 表行一一对应：按 element_id 精确回填（不靠编码拼接）
     const focusKeys = new Set(focus.map((f) => f.elementId));
     for (const s of stations) {
@@ -520,6 +536,7 @@ export class BatchExportService {
         operatorVaPct: ct - machine > 0 ? round1((va / (ct - machine)) * 100) : 0,
       },
       stations,
+      machineDetails,
       focus,
       options,
       bucketResolver: resolveBucket,

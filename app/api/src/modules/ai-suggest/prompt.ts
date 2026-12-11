@@ -1,5 +1,5 @@
 /**
- * AI 建议系统提示词（规格书 §5；prompt_version='PV1'）。
+ * AI 建议系统提示词（规格书 §5；prompt_version='PV2'）。
  *
  * 语料来源 = phase1-方法论内核-龚平衡.md：
  *  §1 表 W1-W7+W10 浪费定义与识别信号（W8/W9 不进首轮，P2-2）
@@ -11,6 +11,12 @@
  * 硬约束（铁律②）：输出严格 JSON 数组；禁止输出任何节省秒数/金额/优先级数字。
  */
 import { PROMPT_VERSION } from './validator';
+import {
+  formatPromptSegmentLabel,
+  groupPromptElements,
+  hasPromptSegmentMetadata,
+  promptSegmentKey,
+} from '../elements/segment-prompt';
 
 export { PROMPT_VERSION };
 
@@ -87,6 +93,7 @@ ${TIMING_RULES}
 - what=哪个动作/现象；why=根因；how=发生机制；how_much=定性频次/范围（如「单循环一次」）
 - factor 只能取给定档位集合中的值（仅 S/C/R 需要，E 类可省略；涉及 B/C 级重复操作时按折算系数填写，非全额）
 - element_seqs 只能引用输入表中存在的序号；每个序号最多出现在 2 条建议中
+- 【多作业段边界】输入要素按作业段分组；一条建议的 element_seqs 必须全部属于同一作业段。不得因动作名称、浪费类型或描述相似而跨段合并建议。
 - timing_level 涉及重复操作（同工种≥2次）时必填 A/B/C/D，并在 measure 中说明折算依据；非重复操作填 —
 - 设备自动运行/检测的建议必须标注 ≤10% 封顶及支撑措施（定检点+定时长+目视化检点表等）
 - verif 可验证性自评：3=工位内要素级可复测；2=需跨班组/换型验证；1=需供应商/工艺/设备投入
@@ -96,6 +103,8 @@ ${TIMING_RULES}
 /** 紧凑要素负载（调用策略 1：只传必需字段，输入 token 压缩） */
 export interface CompactElement {
   seq: number; type: string; va_class: string; dur_s: number; hand: string; desc: string;
+  segment_id?: string | null; segment_no?: number | null; segment_name?: string | null;
+  segment_seq?: number | null; segment_kind?: string | null;
 }
 
 export interface SuggestUserPayload {
@@ -108,19 +117,54 @@ export interface SuggestUserPayload {
   factor_levels: number[];
 }
 
+function formatWasteSequenceReferences(
+  seqs: number[],
+  elementsBySeq: Map<number, CompactElement>,
+  segmented: boolean,
+): string {
+  if (!segmented) return seqs.join(',');
+  const groups = new Map<string, { label: string; seqs: number[] }>();
+  for (const seq of seqs) {
+    const element = elementsBySeq.get(seq);
+    const key = element ? promptSegmentKey(element) : `missing:${seq}`;
+    const group = groups.get(key) ?? {
+      label: element ? formatPromptSegmentLabel(element) : '未映射作业段',
+      seqs: [],
+    };
+    group.seqs.push(seq);
+    groups.set(key, group);
+  }
+  return [...groups.values()].map((group) => `${group.label}：${group.seqs.join(',')}`).join('；');
+}
+
 export function buildSuggestUserPrompt(payload: SuggestUserPayload): string {
   const lines: string[] = [];
   lines.push(`工位 ${payload.station_id}（CT=${payload.ct}s / TT=${payload.tt}s / 工艺=${payload.process_type}）`);
   lines.push('');
-  lines.push('【要素表】seq | 类型 | VA | 时长s | 手 | 描述');
-  for (const e of payload.elements) {
-    lines.push(`${e.seq} | ${e.type} | ${e.va_class} | ${e.dur_s} | ${e.hand} | ${e.desc}`);
+  const segmented = hasPromptSegmentMetadata(payload.elements);
+  if (segmented) {
+    lines.push('【分段要素表】全局 seq 用于引用；段内序号只用于识别本段内部顺序。');
+    for (const segment of groupPromptElements(payload.elements)) {
+      lines.push(`【${formatPromptSegmentLabel(segment)}】`);
+      lines.push('全局 seq | 段内序号 | 类型 | VA | 时长s | 手 | 描述');
+      for (const e of segment.elements) {
+        lines.push(`${e.seq} | ${e.segment_seq ?? e.seq} | ${e.type} | ${e.va_class} | ${e.dur_s} | ${e.hand} | ${e.desc}`);
+      }
+    }
+    lines.push('每条建议只能引用一个作业段内的 seq；不同作业段必须分别分析。');
+  } else {
+    lines.push('【要素表】seq | 类型 | VA | 时长s | 手 | 描述');
+    for (const e of payload.elements) {
+      lines.push(`${e.seq} | ${e.type} | ${e.va_class} | ${e.dur_s} | ${e.hand} | ${e.desc}`);
+    }
   }
   lines.push('');
+  const elementsBySeq = new Map<number, CompactElement>(payload.elements.map((element) => [element.seq, element]));
   if (payload.wastes.length > 0) {
     lines.push('【规则引擎已识别的浪费证据】（建议应与之呼应，不允许编造证据外的浪费类型）');
     for (const w of payload.wastes) {
-      lines.push(`- ${w.waste}：${w.evidence}（涉及序号：${w.seqs.join(',')}）`);
+      const references = formatWasteSequenceReferences(w.seqs, elementsBySeq, segmented);
+      lines.push(`- ${w.waste}：${w.evidence}（涉及序号：${references}）`);
     }
   } else {
     lines.push('【规则引擎未识别出浪费】仅当你在要素表中看到明显异常时给出最多 5 条建议，否则返回 []');

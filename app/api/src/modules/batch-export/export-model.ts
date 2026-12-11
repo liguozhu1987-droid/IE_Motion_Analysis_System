@@ -1,5 +1,6 @@
 import type { BucketResolver, TimeBucket } from './time-buckets';
 import type { CycleMetrics, CycleActionVariation, UnobservedCycleTemplateAction } from '../elements/cycle-metrics';
+import type { MachineDetailRow } from './machine-details';
 
 /** 05_循环观测明细 一行：一次循环内的一条动作原始观测（不做统计聚合）。
  *  异常/未纳入统计的循环照原样保留，仅从 02/03 的统计口径剔除。 */
@@ -49,6 +50,7 @@ export interface SegmentExportRow {
 /** 单个工位在导出中的全部派生数据（事实层 + 分类层，不落库） */
 export interface StationExportRow {
   stationId: string;
+  stationCode: string;
   stationName: string;
   version: number;
   /** 当前生效版本全部要素（含异常），已按 seq 升序 */
@@ -149,6 +151,8 @@ export interface ExportModel {
     operatorVaPct: number;
   };
   stations: StationExportRow[];
+  /** 设备并行辅助明细；不参与动作时间桶、CT 或人员负荷计算。 */
+  machineDetails?: MachineDetailRow[];
   focus: FocusRow[];
   options: ExportOptions;
   /** Phase 2：由生效 motion_standard 构造的四类时间解析器；离线契约可不传（回落内置映射） */

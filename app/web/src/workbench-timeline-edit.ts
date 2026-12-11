@@ -6,6 +6,8 @@ export interface TimelineEditElement {
   hand: string;
   cycle_id?: string;
   activity_kind?: string;
+  machine_start_ms?: number;
+  machine_end_ms?: number;
 }
 
 export interface RippleShift<T> {
@@ -22,44 +24,114 @@ const endMs = (element: TimelineEditElement) =>
 const isCycleAction = (element: TimelineEditElement) =>
   element.activity_kind !== 'periodic';
 
-export function rollTimelineEnd<T extends TimelineEditElement>(
+const machineIntervalMatchesAction = (element: TimelineEditElement) =>
+  Number.isFinite(element.machine_start_ms)
+  && Number(element.machine_start_ms) === element.start_ms
+  && Number.isFinite(element.machine_end_ms)
+  && Number(element.machine_end_ms) === endMs(element);
+
+export function syncMachineIntervalWithActionEdit<T extends TimelineEditElement>(
+  before: T,
+  after: T,
+): T {
+  if (!machineIntervalMatchesAction(before)) return after;
+  return {
+    ...after,
+    machine_start_ms: after.start_ms,
+    machine_end_ms: endMs(after),
+  };
+}
+
+export function shiftMachineIntervalForStartChange<T extends TimelineEditElement>(
+  element: T,
+  deltaMs: number,
+): T {
+  if (!deltaMs) return element;
+  return {
+    ...element,
+    machine_start_ms: Number.isFinite(element.machine_start_ms)
+      ? Number(element.machine_start_ms) + deltaMs
+      : element.machine_start_ms,
+    machine_end_ms: Number.isFinite(element.machine_end_ms)
+      ? Number(element.machine_end_ms) + deltaMs
+      : element.machine_end_ms,
+  };
+}
+
+export function shiftMachineIntervalsForMovedElements<T extends TimelineEditElement>(
+  before: T[],
+  after: T[],
+): T[] {
+  const previousByKey = new Map(before.map((element) => [element.key, element]));
+  return after.map((element) => {
+    const previous = previousByKey.get(element.key);
+    return previous
+      ? shiftMachineIntervalForStartChange(element, element.start_ms - previous.start_ms)
+      : element;
+  });
+}
+
+export function rippleResizeEnd<T extends TimelineEditElement>(
   elements: T[],
   key: string,
   requestedEndMs: number,
   minimumDurationMs: number,
+  cycleEndMs?: number,
   gridMs = 10,
-): { elements: T[]; actualEndMs: number; rolledKey: string | null; clamped: boolean } | null {
+): {
+  elements: T[];
+  actualEndMs: number;
+  shiftedCount: number;
+  machineIntervalSynced: boolean;
+  cycleEndClamped: boolean;
+  clamped: boolean;
+} | null {
   const index = elements.findIndex((element) => element.key === key);
-  if (index < 0) return null;
+  if (index < 0 || !Number.isFinite(requestedEndMs)) return null;
   const current = elements[index];
   if (!isCycleAction(current)) return null;
 
-  const peers = elements
-    .filter((element) => isCycleAction(element)
-      && element.cycle_id === current.cycle_id)
-    .sort((a, b) => a.start_ms - b.start_ms || a.seq - b.seq);
   const oldEndMs = endMs(current);
-  const next = peers.find((element) => element.key !== key && element.start_ms >= oldEndMs);
-  const nextEndMs = next ? endMs(next) : null;
-  const sharedBoundary = Boolean(next && next.start_ms === oldEndMs);
+  const machineIntervalAligned = machineIntervalMatchesAction(current);
   const minDuration = Math.max(gridMs, Math.ceil(minimumDurationMs / gridMs) * gridMs);
-  const minEndMs = current.start_ms + minDuration;
-  const maxEndMs = sharedBoundary && nextEndMs != null
-    ? nextEndMs - minDuration
-    : Number.POSITIVE_INFINITY;
-  const boundedEndMs = Math.max(minEndMs, Math.min(Math.round(requestedEndMs), maxEndMs));
-  const durationMs = Math.max(gridMs, Math.round((boundedEndMs - current.start_ms) / gridMs) * gridMs);
-  const actualEndMs = current.start_ms + durationMs;
+  const requestedDurationMs = Math.max(
+    minDuration,
+    Math.round((requestedEndMs - current.start_ms) / gridMs) * gridMs,
+  );
+  const requestedActualEndMs = current.start_ms + requestedDurationMs;
+  let deltaMs = requestedActualEndMs - oldEndMs;
+  let cycleEndClamped = false;
+  const following = elements.filter((element) => element.key !== key
+    && isCycleAction(element)
+    && element.cycle_id === current.cycle_id
+    && element.start_ms >= oldEndMs);
+
+  if (deltaMs > 0 && typeof cycleEndMs === 'number' && Number.isFinite(cycleEndMs)) {
+    const latestFollowingEndMs = following.reduce(
+      (latest, element) => Math.max(latest, endMs(element)),
+      oldEndMs,
+    );
+    const availableMs = Math.max(0, cycleEndMs - latestFollowingEndMs);
+    const maximumDeltaMs = Math.floor(availableMs / gridMs) * gridMs;
+    if (deltaMs > maximumDeltaMs) {
+      deltaMs = maximumDeltaMs;
+      cycleEndClamped = true;
+    }
+  }
+
+  const actualEndMs = oldEndMs + deltaMs;
+  const durationMs = actualEndMs - current.start_ms;
+  const followingKeys = new Set(following.map((element) => element.key));
   const nextElements = elements.map((element) => {
     if (element.key === key) {
-      return { ...element, dur_s: durationToGrid(durationMs / 1000, gridMs) };
-    }
-    if (sharedBoundary && next && element.key === next.key && nextEndMs != null) {
       return {
         ...element,
-        start_ms: actualEndMs,
-        dur_s: durationToGrid((nextEndMs - actualEndMs) / 1000, gridMs),
+        dur_s: durationToGrid(durationMs / 1000, gridMs),
+        ...(machineIntervalAligned ? { machine_end_ms: actualEndMs } : {}),
       };
+    }
+    if (deltaMs !== 0 && followingKeys.has(element.key)) {
+      return { ...element, start_ms: element.start_ms + deltaMs };
     }
     return element;
   });
@@ -67,7 +139,9 @@ export function rollTimelineEnd<T extends TimelineEditElement>(
   return {
     elements: nextElements,
     actualEndMs,
-    rolledKey: sharedBoundary ? next?.key ?? null : null,
+    shiftedCount: deltaMs === 0 ? 0 : following.length,
+    machineIntervalSynced: machineIntervalAligned && deltaMs !== 0,
+    cycleEndClamped,
     clamped: actualEndMs !== Math.round(requestedEndMs),
   };
 }

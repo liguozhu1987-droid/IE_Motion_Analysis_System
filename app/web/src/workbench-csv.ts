@@ -17,6 +17,11 @@ export interface WorkbenchCsvElement {
   activity_kind?: 'cycle' | 'periodic';
   frequency_qty?: number;
   frequency_unit?: 'piece' | 'cycle';
+  machine_enabled?: boolean;
+  machine_desc?: string;
+  machine_start_ms?: number;
+  machine_end_ms?: number;
+  wait_mode?: 'must_attend' | 'free_to_leave';
 }
 
 export interface WorkbenchCsvCycle {
@@ -58,6 +63,7 @@ export function buildWorkbenchDraftCsv({
     '异常标记', '异常原因', '要素来源',
     '循环号',
     '作业类别', '周期频次',
+    '设备作业内容', '设备起点ms', '设备止点ms', '设备运行时长s', '等待时人员状态',
   ];
   const cyclesById = new Map(cycles.map((cycle) => [cycle.cycle_id, cycle]));
   const orderedElements = [...elements].sort((a, b) => a.start_ms - b.start_ms || a.seq - b.seq);
@@ -94,6 +100,24 @@ export function buildWorkbenchDraftCsv({
         element.activity_kind === 'periodic'
           ? `每 ${Number(element.frequency_qty ?? 1)} ${element.frequency_unit === 'cycle' ? '循环' : '件'}`
           : '每循环一次',
+        element.machine_enabled
+          ? element.machine_desc?.trim() || '未填写'
+          : '—',
+        element.machine_enabled && element.machine_start_ms != null
+          ? Math.round(element.machine_start_ms)
+          : '—',
+        element.machine_enabled && element.machine_end_ms != null
+          ? Math.round(element.machine_end_ms)
+          : '—',
+        element.machine_enabled
+          && element.machine_start_ms != null
+          && element.machine_end_ms != null
+          && element.machine_end_ms > element.machine_start_ms
+          ? Number(((element.machine_end_ms - element.machine_start_ms) / 1000).toFixed(3))
+          : '—',
+        element.wait_mode === 'must_attend'
+          ? '必须守候'
+          : element.wait_mode === 'free_to_leave' ? '可离岗' : '—',
       ];
     }),
   ];

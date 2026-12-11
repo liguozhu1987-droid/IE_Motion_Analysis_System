@@ -116,6 +116,12 @@ async function main() {
   if (member.stationAccess.status === 403) {
     check('任务成员关系不绕过工位 ACL', taskScopedStation.status === 403, taskScopedStation);
     check('无工位 ACL 的任务详情不回显工位', memberDetail.data?.stations?.length === 0, memberDetail);
+    const lineOptions = await request(
+      'GET',
+      `/stations/L01-ST01/compare/line-options?task_id=${encodeURIComponent(created.data.task_id)}`,
+      member.token,
+    );
+    check('无工位 ACL 的成员不能读取产线对比范围', lineOptions.status === 403, lineOptions);
     const lineSummary = await request(
       'GET',
       `/lines/${encodeURIComponent(station.data.line_id)}/analysis?task_id=${encodeURIComponent(created.data.task_id)}`,
@@ -216,12 +222,19 @@ async function main() {
   );
   const startAgain = await request('POST', `/tasks/${taskId}/start`, token, {});
   check('非法重复开始被拒绝', startAgain.status === 409, startAgain);
+  const baselineSelection = await request(
+    'POST',
+    `/tasks/${taskId}/stations/L01-ST01/analysis-version`,
+    token,
+    { bol_version: 1, element_source: 'manual' },
+  );
+  check('任务启动后不可更换工位分析基线', baselineSelection.status === 409, baselineSelection);
 
   const sourceElements = [
     { seq: 1, start_ms: 1200, dur_s: 2, hand: 'R', type: '持住', desc: '手持住扶壳体', va_class: 'NVA', rating: 1, allowance: 0.15 },
     { seq: 2, start_ms: 3200, dur_s: 2.8, hand: 'R', type: '移物', desc: '取前壳', va_class: 'VA', rating: 1, allowance: 0.15 },
     { seq: 3, start_ms: 6000, dur_s: 2.5, hand: 'R', type: '寻找', desc: '目视寻找料件', va_class: 'RNVA', rating: 1, allowance: 0.15 },
-    { seq: 4, start_ms: 8500, dur_s: 2, hand: 'L', type: '可避免延迟', desc: '等上件', va_class: 'NVA', rating: 1, allowance: 0.15 },
+    { seq: 4, start_ms: 8500, dur_s: 2, hand: 'L', type: '可避免延迟', desc: '等上件', va_class: 'NVA', rating: 1, allowance: 0.15, wait_mode: 'must_attend' },
   ];
   const manualVideoWrite = await request('POST', '/stations/L01-ST01/elements/submit', token, {
     task_id: created.data.task_id, cycle_count: 15, cv: 0.05, elements: sourceElements,
@@ -236,8 +249,17 @@ async function main() {
       && manualVideoRead.data.elements.every((element) => element.video_id === 'manual'),
     { write: manualVideoWrite, videoIds: manualVideoRead.data?.elements?.map((element) => element.video_id) });
 
+  const retest = await request(
+    'POST',
+    `/stations/L01-ST01/retest?task_id=${encodeURIComponent(created.data.task_id)}`,
+    token,
+    {},
+  );
+  check('已提交基线可开始独立复测修订', retest.status === 201 && Number(retest.data?.version) === 2, retest);
+
   const aiVideoWrite = await request('POST', '/stations/L01-ST01/elements/submit', token, {
     task_id: created.data.task_id,
+    bol_version: 2,
     cycle_count: 15,
     cv: 0.05,
     video_id: null,
@@ -245,7 +267,7 @@ async function main() {
   });
   const aiVideoRead = await request(
     'GET',
-    `/stations/L01-ST01/elements?task_id=${encodeURIComponent(created.data.task_id)}`,
+    `/stations/L01-ST01/elements?task_id=${encodeURIComponent(created.data.task_id)}&version=2`,
     token,
   );
   check('显式 NULL video_id 保留为空且不破坏真实 start_ms',
@@ -255,6 +277,20 @@ async function main() {
     { write: aiVideoWrite, elements: aiVideoRead.data?.elements?.map((element) => ({
       start_ms: element.start_ms, video_id: element.video_id, source: element.source,
     })) });
+  const retestOverwrite = await request('POST', '/stations/L01-ST01/elements/submit', token, {
+    task_id: created.data.task_id, bol_version: 2, cycle_count: 15, cv: 0.05, elements: sourceElements.slice(0, 2),
+  });
+  check('已提交复测修订不能重复覆盖', retestOverwrite.status === 409, retestOverwrite);
+  const sealedBaselineRead = await request(
+    'GET',
+    `/stations/L01-ST01/elements?task_id=${encodeURIComponent(created.data.task_id)}&version=1`,
+    token,
+  );
+  check('创建复测版本后基线数据仍完整且未被改写',
+    sealedBaselineRead.status === 200
+      && sealedBaselineRead.data?.elements?.length === 4
+      && sealedBaselineRead.data.elements.every((element) => element.source === 'manual'),
+    sealedBaselineRead);
   const deleteTaskWithData = await request('DELETE', `/tasks/${taskId}`, token);
   check('已有分解数据的任务拒绝删除', deleteTaskWithData.status === 409, deleteTaskWithData);
   const taskAfterDeleteDenied = await request('GET', `/tasks/${taskId}`, token);

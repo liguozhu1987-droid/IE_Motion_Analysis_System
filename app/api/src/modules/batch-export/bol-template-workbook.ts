@@ -1,6 +1,9 @@
 import ExcelJS from 'exceljs';
+import JSZip = require('jszip');
+import { readFile } from 'node:fs/promises';
 import { stripVaMarker } from '../../core/shared/util';
 import type { TimeBucket } from './time-buckets';
+import { addMachineDetailsWorksheet, type MachineDetailRow } from './machine-details';
 
 const OVERVIEW_SHEET = 'Overview BOL';
 const WCT_SHEET = 'Assembly WCT';
@@ -35,6 +38,7 @@ export interface BolWorkbookModel {
   status: string;
   customerLocation: string;
   stations: BolStation[];
+  machineDetails?: MachineDetailRow[];
 }
 
 function isFormula(value: ExcelJS.CellValue): boolean {
@@ -200,6 +204,36 @@ function writeSos(sheet: ExcelJS.Worksheet, stations: BolStation[]) {
   });
 }
 
+async function restoreTemplateChartParts(templatePath: string, workbookBuffer: Buffer): Promise<Buffer> {
+  const [templateArchive, workbookArchive] = await Promise.all([
+    JSZip.loadAsync(await readFile(templatePath)),
+    JSZip.loadAsync(workbookBuffer),
+  ]);
+  const chartParts = Object.keys(templateArchive.files)
+    .filter((name) => /^xl\/(?:charts|drawings|media)\//.test(name));
+  await Promise.all(chartParts.map(async (name) => {
+    const sourcePart = templateArchive.file(name);
+    if (sourcePart && !sourcePart.dir) {
+      workbookArchive.file(name, await sourcePart.async('nodebuffer'));
+    }
+  }));
+  const contentTypes = templateArchive.file('[Content_Types].xml');
+  const generatedContentTypes = workbookArchive.file('[Content_Types].xml');
+  if (contentTypes && generatedContentTypes) {
+    let mergedTypes = await contentTypes.async('string');
+    const generatedTypes = await generatedContentTypes.async('string');
+    const worksheetOverrides = generatedTypes.match(/<Override\b[^>]*PartName="\/xl\/worksheets\/sheet\d+\.xml"[^>]*\/>/g) ?? [];
+    for (const override of worksheetOverrides) {
+      const partName = /PartName="([^"]+)"/.exec(override)?.[1];
+      if (partName && !mergedTypes.includes(`PartName="${partName}"`)) {
+        mergedTypes = mergedTypes.replace('</Types>', `${override}</Types>`);
+      }
+    }
+    workbookArchive.file('[Content_Types].xml', mergedTypes);
+  }
+  return Buffer.from(await workbookArchive.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
+}
+
 export async function buildBolWorkbook(templatePath: string, model: BolWorkbookModel): Promise<Buffer> {
   if (!model.stations.length) throw new Error('BOL export requires at least one station');
   const workbook = new ExcelJS.Workbook();
@@ -215,5 +249,10 @@ export async function buildBolWorkbook(templatePath: string, model: BolWorkbookM
   writeOverview(overview, model);
   writeWct(wct, model.stations);
   writeSos(sos, model.stations);
-  return Buffer.from(await workbook.xlsx.writeBuffer());
+  if (model.machineDetails?.length) {
+    addMachineDetailsWorksheet(workbook, model.machineDetails);
+  }
+  workbook.calcProperties.fullCalcOnLoad = true;
+  const workbookBuffer = Buffer.from(await workbook.xlsx.writeBuffer());
+  return restoreTemplateChartParts(templatePath, workbookBuffer);
 }

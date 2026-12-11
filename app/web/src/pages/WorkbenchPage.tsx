@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError, videoFileUrl, videoFileReadable, ensureMediaToken, mediaTokenLeftSec, AUTH_REFRESHED_EVENT, refreshTokens, type CycleMetrics, type CycleObservation, type CycleTemplate, type Element, type Station, type StationVersion, type ValidationIssue, type WorkSegmentRecord, type SubmitPayload } from '../api';
 import { videoDerivatives, type DerivativeMeta } from '../video/derivatives';
 import { uploadVideo } from '../video/chunkedUpload';
@@ -12,13 +12,17 @@ import {
 import { carryLevel, extractObject, isNewCycleBreak, objectFieldName } from '../actionCarryover';
 import { buildWorkbenchDraftCsv } from '../workbench-csv';
 import { orderStationReuse } from '../workbench-reuse-order';
-import { calculateWorkbenchStandardBreakdown } from '../workbench-cycle-metrics';
-import { rollTimelineEnd, rippleDelete, rippleInsert, type RippleShift } from '../workbench-timeline-edit';
+import { calculateWorkbenchStandardBreakdown, calculateWorkbenchStationBreakdown } from '../workbench-cycle-metrics';
+import {
+  rippleResizeEnd, rippleDelete, rippleInsert, shiftMachineIntervalForStartChange,
+  shiftMachineIntervalsForMovedElements, syncMachineIntervalWithActionEdit, type RippleShift,
+} from '../workbench-timeline-edit';
 import { attachWorkbenchKeyboardHandlers, type WorkbenchKeyboardHandlers } from '../workbench-keyboard';
 import SelectMenu from '../components/SelectMenu';
 import TypeSelect from '../components/TypeSelect';
 import AutoBanner from '../components/AutoBanner';
 import AiCallBanner from '../components/AiCallBanner';
+import TaskLineBalancePanel from '../components/TaskLineBalancePanel';
 import Toolbox, { type ToolAction } from '../components/Toolbox';
 import { matchFieldOption } from '../typeFreq';
 
@@ -27,6 +31,7 @@ interface Draft {
   seq: number;
   start_ms: number;
   dur_s: number;
+  actor_kind?: 'person' | 'machine';
   hand: 'L' | 'R' | 'B';
   type: string;
   desc: string;
@@ -47,6 +52,11 @@ interface Draft {
   activity_kind?: 'cycle' | 'periodic';
   frequency_qty?: number;
   frequency_unit?: 'piece' | 'cycle';
+  machine_enabled?: boolean;
+  machine_desc?: string;
+  machine_start_ms?: number;
+  machine_end_ms?: number;
+  wait_mode?: 'must_attend' | 'free_to_leave';
   /**
    * 评定来源（工时专家会审 P0-1：根治"全默认到底"的虚假精确 ST）。
    * undefined=未评定（用默认 1.00/0.02 计算，界面显"未评定"）；'batch'=批量评定覆盖；'hand'=逐要素手工评定。
@@ -109,6 +119,7 @@ function draftFromElement(el: Element): Draft {
     seq: el.seq,
     start_ms: el.start_ms,
     dur_s: el.dur_s,
+    actor_kind: el.actor_kind ?? 'person',
     hand: el.hand as Draft['hand'],
     type: el.type,
     desc: el.desc,
@@ -125,6 +136,11 @@ function draftFromElement(el: Element): Draft {
     activity_kind: el.activity_kind ?? 'cycle',
     frequency_qty: Number(el.frequency_qty ?? 1),
     frequency_unit: el.frequency_unit ?? 'piece',
+    machine_enabled: Boolean(el.machine_desc || el.machine_start_ms != null || el.machine_end_ms != null),
+    machine_desc: el.machine_desc ?? '',
+    machine_start_ms: el.machine_start_ms ?? undefined,
+    machine_end_ms: el.machine_end_ms ?? undefined,
+    wait_mode: el.wait_mode ?? undefined,
     rated: 'hand',
   };
 }
@@ -424,10 +440,12 @@ const parseTimecode = (text: string): number | null => {
 };
 
 /** 起/止点时间码输入字段（受控文本：聚焦可自由编辑 mm:ss.mmm，失焦/回车解析回毫秒）。 */
-function TimecodeField({ label, value, onCommit, disabled }: {
-  label: string; value: number; onCommit: (ms: number) => void; disabled?: boolean;
+function TimecodeField({ label, value, onCommit, disabled, required }: {
+  label: string; value: number; onCommit: (ms: number) => void; disabled?: boolean; required?: boolean;
 }) {
   const [text, setText] = useState<string | null>(null);
+  const [invalid, setInvalid] = useState(false);
+  const errorId = useId();
   // 外部值变化（非编辑中）→ 刷新文本
   const editing = text !== null;
   const shown = editing ? text : fmtTime(value);
@@ -439,24 +457,34 @@ function TimecodeField({ label, value, onCommit, disabled }: {
         inputMode="decimal"
         className="mono"
         disabled={disabled}
+        required={required}
+        aria-invalid={invalid || undefined}
+        aria-describedby={invalid ? errorId : undefined}
         value={shown}
         title="时间码 mm:ss.mmm（如 03:45.021），也可直接输入毫秒数字"
         onFocus={() => setText(fmtTime(value))}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => { setText(e.target.value); setInvalid(false); }}
         onBlur={() => {
           const parsed = text === null ? null : parseTimecode(text);
           setText(null);
-          if (parsed !== null) onCommit(parsed);
+          if (parsed !== null) {
+            setInvalid(false);
+            onCommit(parsed);
+          } else if (text !== null && text.trim()) {
+            setInvalid(true);
+          }
         }}
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
             (e.target as HTMLInputElement).blur();
           } else if (e.key === 'Escape') {
             setText(null);
+            setInvalid(false);
             (e.target as HTMLInputElement).blur();
           }
         }}
       />
+      {invalid && <small id={errorId} className="wb-timecode-error" role="alert">时间码格式无效，未应用本次输入</small>}
     </label>
   );
 }
@@ -505,6 +533,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const [speed, setSpeed] = useState(1);
   const [showHelp, setShowHelp] = useState(false);
   const [panelTab, setPanelTab] = useState<'timeline' | 'list'>('timeline');
+  const [durationEdit, setDurationEdit] = useState<{ key: string; value: string } | null>(null);
   /* 时间线条默认展开：与属性检查器同屏并存（填属性、拖边界互不遮挡）；要更大画面时一键收起 */
   const [tlOpen, setTlOpen] = useState(true);
   /** 短暂提示（"已记录 #3 …"），2 秒后自动消失 */
@@ -545,6 +574,14 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     index: number;
     shifted: RippleShift<Draft>[];
   } | null>(null);
+  /** 循环复用撤销（单级）：恢复目标循环覆盖前的要素、选中项和模板关联。 */
+  const [lastCycleReuse, setLastCycleReuse] = useState<{
+    targetCycleId: string;
+    draft: Draft[];
+    selectedKey: string | null;
+    templateId: string | undefined;
+  } | null>(null);
+  const cycleReuseUndoTimerRef = useRef<number | null>(null);
   const [showReuse, setShowReuse] = useState(false);
   const [showStationReuse, setShowStationReuse] = useState(false);
   const [stationReuseSearch, setStationReuseSearch] = useState('');
@@ -707,6 +744,9 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const draggingRef = useRef(false);
   /** 右缘已增长但当时无容器可滚（时间线收起/在清单页签）→ 切回时间线时补跟随 */
   const tlPendingRef = useRef(false);
+  /** 循环复用时待定位的首个复制片段起点 */
+  const tlPendingFocusMsRef = useRef<number | null>(null);
+  const [tlFocusRequest, setTlFocusRequest] = useState(0);
   /** 最新草稿镜像：pointerup 等非渲染时机也能按当前数据计算右缘 */
   const draftRef = useRef<Draft[]>([]);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -744,7 +784,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
 
   const load = useCallback(async (opts?: { discardLocal?: boolean }) => {
     const [station, elementRes, versions, templates] = await Promise.all([
-      api.station(stationId),
+      api.station(stationId, taskId),
       api.elements(stationId, undefined, taskId),
       api.stationVersions(stationId, taskId),
       api.cycleTemplates(stationId, taskId),
@@ -1144,6 +1184,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         || (d.activity_kind ?? 'cycle') !== (el.activity_kind ?? 'cycle')
         || Number(d.frequency_qty ?? 1) !== Number(el.frequency_qty ?? 1)
         || (d.frequency_unit ?? 'piece') !== (el.frequency_unit ?? 'piece')
+        || (d.machine_enabled === true) !== Boolean(el.machine_desc || el.machine_start_ms != null || el.machine_end_ms != null)
+        || (d.machine_desc ?? '') !== (el.machine_desc ?? '')
+        || (d.machine_start_ms ?? null) !== (el.machine_start_ms ?? null)
+        || (d.machine_end_ms ?? null) !== (el.machine_end_ms ?? null)
+        || (d.wait_mode ?? null) !== (el.wait_mode ?? null)
         || (d.template_element_id ?? null) !== (el.template_element_id ?? null)
         || (d.source ?? 'manual') !== (el.source ?? 'manual')) return true;
     }
@@ -1220,10 +1265,54 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
      类型下拉按一级分组、二级直选；结构化描述字段由所选类型的描述格式动态生成 */
   const motionStd = useMotionStandard();
   const sdEntry: MotionEntry | null = selectedElement ? (motionStd.byType[selectedElement.type] ?? null) : null;
+  const fallbackTimeBuckets: Record<string, string> = {
+    走动: 'walk', 移物: 'walk', 移动: 'walk', 机器自动: 'machine',
+    等待: 'wait', 可避免延迟: 'wait', 不可避免延迟: 'wait', 休息: 'wait',
+  };
+  const timeBucketOf = (type: string): string =>
+    motionStd.byType[type]?.time_bucket ?? fallbackTimeBuckets[type] ?? 'manual';
+  const selectedTimeBucket = selectedElement ? timeBucketOf(selectedElement.type) : 'manual';
+  const timeBucketLabel: Record<string, string> = {
+    manual: 'Work Time', machine: 'Machine Time', walk: 'Walk Time', wait: 'Wait Time',
+  };
+  const selectedTimeCategoryLabel = selectedElement?.machine_enabled === true && selectedTimeBucket !== 'machine'
+    ? `${timeBucketLabel[selectedTimeBucket] ?? 'Work Time'} + Machine Time`
+    : timeBucketLabel[selectedTimeBucket] ?? 'Work Time';
   const customActionSelected = selectedElement?.type === '其他';
   const sdFields = customActionSelected
     ? parseFormat(CUSTOM_ACTION_FORMAT, sdCustomVerb || '自定义动作')
     : sdEntry?.format ? parseFormat(sdEntry.format, selectedElement?.type ?? '') : [];
+  const waitModeControl = selectedElement && selectedTimeBucket === 'wait' ? (
+    <fieldset className="wb-wait-set wb-sd-wait">
+      <legend>等待时人员状态 <b aria-hidden="true">*</b></legend>
+      <div className="wb-wait-options">
+        <label>
+          <input
+            type="radio"
+            name={`wait-mode-${selectedElement.key}`}
+            value="must_attend"
+            checked={selectedElement.wait_mode === 'must_attend'}
+            disabled={!canWrite}
+            required
+            onChange={() => update(selectedElement.key, { wait_mode: 'must_attend' })}
+          />
+          <span>必须守候</span>
+        </label>
+        <label>
+          <input
+            type="radio"
+            name={`wait-mode-${selectedElement.key}`}
+            value="free_to_leave"
+            checked={selectedElement.wait_mode !== 'must_attend'}
+            disabled={!canWrite}
+            required
+            onChange={() => update(selectedElement.key, { wait_mode: 'free_to_leave' })}
+          />
+          <span>可离岗</span>
+        </label>
+      </div>
+    </fieldset>
+  ) : null;
   /** 动作行程（部位档）：手伸向对象执行的动作显示手臂/上身档；目检/点检/检测显示眼/头/躯干档；
    *  转身/弯腰/走动/等待 等各有自己的行程单位（角度/程度/步数），返回 null 不显示本行。 */
   const reachOpts = selectedElement ? reachOptionsFor(selectedElement.type) : null;
@@ -1240,6 +1329,9 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     const idx = sorted.findIndex((d) => d.key === key);
     return idx > 0 ? sorted[idx - 1] : null;
   };
+  const previousMachineDesc = selectedElement
+    ? prevElementOf(selectedElement.key)?.machine_desc?.trim() ?? ''
+    : '';
   /** 取上一要素的对象值：优先从其描述文本解析（稳定，不依赖用户刚才编辑过谁）；失败回退当前字段草稿 */
   const resolveCarryObject = (prevEl: Draft | null): string | null => {
     if (!prevEl) return null;
@@ -1520,26 +1612,86 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       key: `new-${Date.now()}-${index}`,
       seq: 0,
       start_ms: target.start_ms + (element.start_ms - source.start_ms),
+      machine_start_ms: element.machine_start_ms == null
+        ? undefined : target.start_ms + (element.machine_start_ms - source.start_ms),
+      machine_end_ms: element.machine_end_ms == null
+        ? undefined : target.start_ms + (element.machine_end_ms - source.start_ms),
       cycle_id: targetCycleId,
     }));
     if (copied.some((element) => elEndMs(element) > target.end_ms)) {
       setError(`循环 ${source.cycle_no} 的动作超出循环 ${target.cycle_no} 范围；请调整循环止点后重试，未覆盖现有内容。`);
       return;
     }
-    setDraft(reindexByStart([
+    if (cycleReuseUndoTimerRef.current !== null) window.clearTimeout(cycleReuseUndoTimerRef.current);
+    setLastCycleReuse({
+      targetCycleId,
+      draft: draft.map((element) => ({ ...element })),
+      selectedKey: selected,
+      templateId: target.cycle_template_id,
+    });
+    cycleReuseUndoTimerRef.current = window.setTimeout(() => {
+      setLastCycleReuse(null);
+      cycleReuseUndoTimerRef.current = null;
+    }, 30_000);
+    const nextDraft = reindexByStart([
       ...draft.filter((element) => element.cycle_id !== targetCycleId && element.cycle_id !== sourceCycleId),
       ...sourceWithKeys,
       ...copied,
-    ]));
+    ]);
+    const firstCopied = copied.reduce((first, element) =>
+      element.start_ms < first.start_ms ? element : first);
+    setDraft(nextDraft);
+    setSelected(firstCopied.key);
+    seek(firstCopied.start_ms);
+    tlPendingRef.current = false;
+    tlEdgeRef.current = nextDraft
+      .filter((element) => element.activity_kind !== 'periodic')
+      .reduce((latest, element) => Math.max(latest, elEndMs(element)), 0);
+    tlPendingFocusMsRef.current = firstCopied.start_ms;
+    setTlFocusRequest((request) => request + 1);
     patchCycle(targetCycleId, { cycle_template_id: source.cycle_template_id });
     setSubmitted(false);
     setError(null);
+  };
+
+  const undoCycleReuse = () => {
+    if (!lastCycleReuse) return;
+    if (cycleReuseUndoTimerRef.current !== null) {
+      window.clearTimeout(cycleReuseUndoTimerRef.current);
+      cycleReuseUndoTimerRef.current = null;
+    }
+    setDraft(lastCycleReuse.draft);
+    setSelected(lastCycleReuse.selectedKey);
+    patchCycle(lastCycleReuse.targetCycleId, { cycle_template_id: lastCycleReuse.templateId });
+    setLastCycleReuse(null);
+    setSubmitted(false);
+    setError(null);
+    setFlash('已撤销循环复用，恢复覆盖前的动作要素。');
+    setTimeout(() => setFlash(null), 2500);
   };
 
   const update = (key: string, patch: Partial<Draft>) => {
     setDraft((prev) => prev.map((d) => {
       if (d.key !== key) return d;
       const next = { ...d, ...patch };
+      const actionTimeChanged = patch.start_ms !== undefined || patch.dur_s !== undefined;
+      const machineTimeExplicit = patch.machine_start_ms !== undefined || patch.machine_end_ms !== undefined;
+      if (actionTimeChanged && !machineTimeExplicit) {
+        const synced = syncMachineIntervalWithActionEdit(d, next);
+        if (synced !== next) {
+          next.machine_start_ms = synced.machine_start_ms;
+          next.machine_end_ms = synced.machine_end_ms;
+        } else if (patch.start_ms !== undefined && patch.start_ms !== d.start_ms) {
+          const shifted = shiftMachineIntervalForStartChange(d, patch.start_ms - d.start_ms);
+          next.machine_start_ms = shifted.machine_start_ms;
+          next.machine_end_ms = shifted.machine_end_ms;
+        }
+      }
+      if (patch.type !== undefined && timeBucketOf(patch.type) !== 'wait') {
+        next.wait_mode = undefined;
+      } else if (patch.type !== undefined && timeBucketOf(patch.type) === 'wait') {
+        next.wait_mode = next.wait_mode ?? 'free_to_leave';
+      }
       if (next.activity_kind === 'periodic') {
         next.cycle_id = undefined;
       } else if (patch.start_ms !== undefined || patch.dur_s !== undefined) {
@@ -1571,7 +1723,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     setStationReuseSearch('');
   };
 
-  /** 本地即时指标（要素/CT/VA 结构/异常）：免去为看基础数据而跳转分析页 */
+  /** 当前段即时指标；用于当前段的动作编辑和循环/时间线反馈。 */
   const stats = useMemo(() => {
     const breakdown = calculateWorkbenchStandardBreakdown(cycleObservations, draft, cycleTemplates);
     const { ct, va, rnva, nva, outliers } = breakdown;
@@ -1580,6 +1732,30 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       vaPct: ct > 0 ? Math.round((va / ct) * 1000) / 10 : 0,
     };
   }, [cycleObservations, cycleTemplates, draft]);
+  const stationStats = useMemo(() => {
+    if (!loaded) return calculateWorkbenchStationBreakdown([]);
+    const segments = loaded.segments.map((segment) => {
+      const isActive = segment.segment_id === activeSegmentId;
+      const cached = isActive ? undefined : segmentWorkspaceRef.current.get(segment.segment_id);
+      const stored = !isActive && !cached
+        ? readStoredDraft(stationId, taskId, segment.segment_id)
+        : null;
+      const storedCurrent = stored?.stationVersion === loaded.station.version ? stored : null;
+      const serverElements = segment.elements.map(draftFromElement);
+      const serverCycles = segment.cycles.map(cycleDraftFromObservation);
+      return {
+        include_in_ct: segment.include_in_ct,
+        elements: isActive
+          ? draft
+          : cached?.draft ?? storedCurrent?.elements ?? serverElements,
+        cycles: isActive
+          ? cycleObservations
+          : cached?.cycleObservations ?? storedCurrent?.cycle_observations ?? serverCycles,
+        templates: cycleTemplates,
+      };
+    });
+    return calculateWorkbenchStationBreakdown(segments);
+  }, [activeSegmentId, cycleObservations, cycleTemplates, draft, loaded, stationId, taskId]);
   const periodicAverageGoodQty = useMemo(() => {
     const samples = cycleObservations.filter((cycle) => cycle.include_in_stats
       && cycle.good_qty > 0
@@ -1634,16 +1810,34 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
 
   const totalMs = useMemo(() => {
     const end = draft.filter((element) => element.activity_kind !== 'periodic')
-      .reduce((acc, d) => Math.max(acc, elEndMs(d)), 0);
+      .reduce((acc, d) => Math.max(acc, elEndMs(d), d.machine_enabled ? d.machine_end_ms ?? 0 : 0), 0);
     return Math.max(end, playhead, 20000);
   }, [draft, playhead]);
 
   const widthPx = (totalMs / 1000) * PX_PER_SEC + 40;
 
-  /** 草稿右缘（全部要素的最大止点，ms）：自动跟随的观测对象（totalMs 含播放头/20s 下限，不适用） */
+  /** 草稿右缘（人员或设备区间的最大止点，ms）：自动跟随的观测对象（totalMs 含播放头/20s 下限，不适用） */
   const draftEndMs = useMemo(() => draft
     .filter((element) => element.activity_kind !== 'periodic')
-    .reduce((m, d) => Math.max(m, elEndMs(d)), 0), [draft]);
+    .reduce((m, d) => Math.max(m, elEndMs(d), d.machine_enabled ? d.machine_end_ms ?? 0 : 0), 0), [draft]);
+
+  const machineTimelineRows = useMemo(() => {
+    const intervals = draft
+      .filter((element) => element.machine_enabled === true
+        && Number.isFinite(element.machine_start_ms)
+        && Number.isFinite(element.machine_end_ms)
+        && Number(element.machine_end_ms) > Number(element.machine_start_ms))
+      .sort((a, b) => Number(a.machine_start_ms) - Number(b.machine_start_ms) || a.seq - b.seq);
+    const lanes: Draft[][] = [];
+    for (const element of intervals) {
+      const startMs = Number(element.machine_start_ms);
+      const laneIndex = lanes.findIndex((lane) =>
+        Number(lane[lane.length - 1].machine_end_ms) <= startMs);
+      if (laneIndex < 0) lanes.push([element]);
+      else lanes[laneIndex].push(element);
+    }
+    return lanes;
+  }, [draft]);
 
   useLayoutEffect(() => { draftRef.current = draft; }, [draft]);
 
@@ -1661,12 +1855,31 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     if (!wrap || draggingRef.current) return;
     const list = draftRef.current;
     if (list.length === 0) return;
-    const last = list.reduce((best, d) => (elEndMs(d) > elEndMs(best) ? d : best));
-    const endMs = elEndMs(last);
-    const segW = Math.max(10, durToGrid(last.dur_s) * PX_PER_SEC);
+    const rightEdge = (element: Draft) =>
+      Math.max(elEndMs(element), element.machine_enabled ? element.machine_end_ms ?? 0 : 0);
+    const last = list.reduce((best, d) => (rightEdge(d) > rightEdge(best) ? d : best));
+    const endMs = rightEdge(last);
+    const machineWidth = last.machine_enabled && last.machine_start_ms != null && last.machine_end_ms != null
+      ? ((last.machine_end_ms - last.machine_start_ms) / 1000) * PX_PER_SEC
+      : 0;
+    const segW = Math.max(10, durToGrid(last.dur_s) * PX_PER_SEC, machineWidth);
     const target = 44 + (endMs / 1000) * PX_PER_SEC + segW / 5;
     const visibleRight = wrap.scrollLeft + wrap.clientWidth;
     if (target > visibleRight) wrap.scrollLeft = Math.ceil(target - wrap.clientWidth);
+  }, []);
+
+  const focusTimelineAt = useCallback((ms: number) => {
+    const wrap = tlWrapRef.current;
+    if (!wrap) return;
+    const pointX = 44 + (ms / 1000) * PX_PER_SEC;
+    const margin = 24;
+    const visibleLeft = wrap.scrollLeft + 44;
+    const visibleRight = wrap.scrollLeft + wrap.clientWidth;
+    if (pointX < visibleLeft + margin) {
+      wrap.scrollLeft = Math.max(0, Math.floor(pointX - 44 - margin));
+    } else if (pointX > visibleRight - margin) {
+      wrap.scrollLeft = Math.ceil(pointX - wrap.clientWidth + margin);
+    }
   }, []);
 
   useEffect(() => {
@@ -1674,6 +1887,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     tlEdgeRef.current = draftEndMs;
     // 左边界拖拽的 10ms 时长网格舍入可能让右缘漂移几毫秒，不应因此改变用户视口。
     if (draftEndMs - prev < 10) return;
+    // Explicit focus requests (for example O-key trimming) take priority over following the new right edge.
+    if (tlPendingFocusMsRef.current !== null) return;
     // 容器未挂载（时间线收起/在「清单」页签）时记下待跟随，切回时间线再补一次
     if (tlWrapRef.current) followRightEdge();
     else tlPendingRef.current = true;
@@ -1684,6 +1899,13 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     tlPendingRef.current = false;
     requestAnimationFrame(followRightEdge);
   }, [tlOpen, panelTab, followRightEdge]);
+
+  useEffect(() => {
+    const focusMs = tlPendingFocusMsRef.current;
+    if (focusMs === null || !tlOpen || panelTab !== 'timeline') return;
+    tlPendingFocusMsRef.current = null;
+    requestAnimationFrame(() => focusTimelineAt(focusMs));
+  }, [tlFocusRequest, tlOpen, panelTab, focusTimelineAt]);
 
   /**
    * 视频画面实测适配（v3.15）：
@@ -2155,6 +2377,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       start_ms: startMs,
       /* v3.29：默认时长量化到 10ms 网格（与 DECIMAL(10,2) 存储一致，杜绝链接/落库舍入错位） */
       dur_s: durS,
+      actor_kind: 'person',
       hand: dupFrom ? dupFrom.hand : handMemo,
       type: '拿取',
       desc: '新要素',
@@ -2171,6 +2394,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     };
     if (dupFrom) {
       Object.assign(base, {
+        actor_kind: dupFrom.actor_kind ?? 'person',
         hand: dupFrom.hand, type: dupFrom.type, va_class: dupFrom.va_class,
         rating: dupFrom.rating, allowance: dupFrom.allowance,
         desc: dupFrom.desc, outlier_flag: 0, outlier_reason: '',
@@ -2187,7 +2411,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         return null;
       }
       shiftedCount = plan.shiftedCount;
-      const ordered = reindexByStart(plan.elements);
+      const ordered = reindexByStart(shiftMachineIntervalsForMovedElements(draft, plan.elements));
       draftRef.current = ordered;
       setDraft(ordered);
     } else {
@@ -2271,29 +2495,64 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   };
 
   const applyEndTrim = (key: string, requestedEndMs: number) => {
-    const result = rollTimelineEnd(draftRef.current, key, requestedEndMs, durToGrid(frameMs / 1000) * 1000);
+    const element = draftRef.current.find((item) => item.key === key);
+    const cycleEndMs = element?.cycle_id
+      ? cycleObservations.find((cycle) => cycle.cycle_id === element.cycle_id)?.end_ms
+      : undefined;
+    const result = rippleResizeEnd(
+      draftRef.current,
+      key,
+      requestedEndMs,
+      durToGrid(frameMs / 1000) * 1000,
+      cycleEndMs,
+    );
     if (!result) return null;
-    draftRef.current = result.elements;
-    setDraft(result.elements);
+    const shiftedElements = shiftMachineIntervalsForMovedElements(draftRef.current, result.elements);
+    draftRef.current = shiftedElements;
+    setDraft(shiftedElements);
     setCycleMetrics(null);
     setSubmitted(false);
     return result;
   };
 
+  const applyDurationTrim = (key: string, durationS: number) => {
+    const element = draftRef.current.find((item) => item.key === key);
+    if (!element || !Number.isFinite(durationS) || durationS <= 0) return null;
+    return applyEndTrim(key, element.start_ms + Math.round(durToGrid(durationS) * 1000));
+  };
+
+  const rippleSummary = (result: NonNullable<ReturnType<typeof applyEndTrim>>, previousEndMs: number) => {
+    const deltaMs = result.actualEndMs - previousEndMs;
+    const shifted = result.shiftedCount > 0
+      ? `，后续 ${result.shiftedCount} 个动作整体${deltaMs > 0 ? '后移' : '前移'}`
+      : '';
+    const limited = result.cycleEndClamped
+      ? '（已限制在循环止点内；如需继续扩展请先调整循环止点）'
+      : result.clamped
+        ? '（已按最小时长或 10ms 网格修正）'
+        : '';
+    return `${shifted}${limited}`;
+  };
+
   const setEndAtPlayhead = () => {
-    if (!selected) { setFlash('先在时间线上选中一个要素，再设止点'); setTimeout(() => setFlash(null), 2000); return; }
-    const el = draftRef.current.find((d) => d.key === selected);
-    if (!el) return;
+    const key = selected;
+    if (!key) { setFlash('先在时间线上选中一个要素，再设止点'); setTimeout(() => setFlash(null), 2000); return; }
+    const el = draftRef.current.find((d) => d.key === key);
+    if (!el) { setFlash('当前选中的动作已变化，请重新选择后再设止点'); setTimeout(() => setFlash(null), 2400); return; }
     const end = Math.max(0, Math.round(playhead));
-    const result = applyEndTrim(selected, end);
-    if (!result) return;
-    const next = result.rolledKey ? result.elements.find((item) => item.key === result.rolledKey) : null;
-    setFlash(result.clamped
-      ? `止点已限制在 ${fmtTime(result.actualEndMs)}，需为相邻动作保留至少一帧`
-      : next
-        ? `#${el.seq} 止点与 #${next.seq} 起点同步 → ${fmtTime(result.actualEndMs)}`
-        : `#${el.seq} 止点 → ${fmtTime(result.actualEndMs)}`);
-    setTimeout(() => setFlash(null), 2000);
+    const result = applyEndTrim(key, end);
+    if (!result) {
+      setFlash(`#${el.seq} 止点未调整：请确认这是当前循环内的视频动作`);
+      setTimeout(() => setFlash(null), 2400);
+      return;
+    }
+    // Ripple moves later actions; keep the edited row selected rather than shifting focus with them.
+    setSelected(key);
+    tlPendingFocusMsRef.current = result.actualEndMs;
+    setTlFocusRequest((request) => request + 1);
+    const machineSync = result.machineIntervalSynced ? '（设备区间已同步）' : '';
+    setFlash(`#${el.seq} 止点已设为 ${fmtTime(result.actualEndMs)}${machineSync}${rippleSummary(result, elEndMs(el))}`);
+    setTimeout(() => setFlash(null), 3000);
   };
 
   /**
@@ -2318,7 +2577,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       const requestedEnd = Math.round(Math.max(el.start_ms + frameMs, end + dir * step));
       const result = applyEndTrim(selected, requestedEnd);
       if (!result) return;
-      setFlash(`#${el.seq} 止点 ${dir < 0 ? '−' : '+'}${frames} 帧 → ${fmtTime(result.actualEndMs)}${result.rolledKey ? ' · 下一动作起点同步' : ''}${result.clamped ? '（已限制，保留下一动作最小时长）' : ''}`);
+      setFlash(`#${el.seq} 止点 ${dir < 0 ? '−' : '+'}${frames} 帧 → ${fmtTime(result.actualEndMs)}${rippleSummary(result, end)}`);
     }
     setTimeout(() => setFlash(null), 2000);
   };
@@ -2331,7 +2590,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     setSubmitted(false); // v3.45 草稿脏检查（P1-1）：删除复位 submitted
     const plan = rippleDelete(draft, key);
     if (!plan) return;
-    const ordered = reindexByStart(plan.elements);
+    const ordered = reindexByStart(shiftMachineIntervalsForMovedElements(draft, plan.elements));
     draftRef.current = ordered;
     setDraft(ordered);
     if (selected === key) setSelected(null);
@@ -2348,6 +2607,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       seq: draft.length + 1,
       start_ms: startMs,
       dur_s: 1,
+      actor_kind: 'person',
       hand: 'B',
       type: '其他',
       desc: '',
@@ -2375,7 +2635,12 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       const restored = prev.map((element) => {
         const move = shifted.find((entry) => entry.before.key === element.key);
         return move && element.start_ms === move.afterStartMs
-          ? { ...element, start_ms: move.before.start_ms }
+          ? {
+            ...element,
+            start_ms: move.before.start_ms,
+            machine_start_ms: move.before.machine_start_ms,
+            machine_end_ms: move.before.machine_end_ms,
+          }
           : element;
       });
       return reindexByStart([...restored, item]);
@@ -2506,7 +2771,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       if (k === '3') { setHandOfSelected('B'); return; }
       // 设起点 / 设止点（剪辑软件 I/O 惯例）：边界落到播放头，逐帧对准后一键修正
       if (k === 'i' || k === 'I') { setStartAtPlayhead(); return; }
-      if (k === 'o' || k === 'O') { setEndAtPlayhead(); return; }
+      if (k === 'o' || k === 'O') { e.preventDefault(); setEndAtPlayhead(); return; }
       // 边界微调（NLE Trim 惯例，v3.19）：, . [ ] 按帧拧选中要素的起/止点，Shift = ×10 帧。
       // 拖拽只适合粗调（40px/s 下 1 帧≈1.3px，鼠标不可能准）；精修走键盘，边看边拧不掉焦点。
       // Shift 变体（美式键盘 Shift+, = '<' 等）同样识别，frames 由 shiftKey 决定，与具体字符无关。
@@ -2590,11 +2855,14 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       }
       /* v3.29：时长按 10ms 网格量化——止点恒等于 nextStart + round(dur*1000) */
       let dur = durToGrid((nextEnd - nextStart) / 1000);
+      let rippleText = '';
       if (side === 'r') {
+        const previousEndMs = elEndMs(draftRef.current.find((item) => item.key === element.key) ?? element);
         const result = applyEndTrim(element.key, nextEnd);
         if (!result) return;
         nextEnd = result.actualEndMs;
         dur = durToGrid((nextEnd - nextStart) / 1000);
+        rippleText = rippleSummary(result, previousEndMs);
       } else {
         update(element.key, { start_ms: nextStart, dur_s: dur });
       }
@@ -2604,7 +2872,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         y: ev.clientY,
         text: side === 'l'
           ? `起点 ${nextStart}ms · 时长 ${dur}s`
-          : `止点 ${nextEnd}ms · 时长 ${dur}s`,
+          : `止点 ${nextEnd}ms · 时长 ${dur}s${rippleText}`,
       });
     };
     const onUp = () => {
@@ -2673,6 +2941,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         activity_kind: d.activity_kind ?? 'cycle',
         frequency_qty: Number(d.frequency_qty ?? 1),
         frequency_unit: d.frequency_unit ?? 'piece',
+        machine_enabled: d.machine_enabled === true,
+        machine_desc: d.machine_enabled ? d.machine_desc?.trim() ?? '' : null,
+        machine_start_ms: d.machine_enabled ? d.machine_start_ms ?? null : null,
+        machine_end_ms: d.machine_enabled ? d.machine_end_ms ?? null : null,
+        wait_mode: timeBucketOf(d.type) === 'wait' ? d.wait_mode ?? 'free_to_leave' : null,
       };
     });
     const serializeCycles = (items: CycleDraft[]) => items.map((cycle) => ({
@@ -2745,7 +3018,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
 
   const exportDraftCsv = () => {
     try {
-      const stationCode = loaded?.station.station_code ?? loaded?.station.station_id ?? stationId;
+      const stationCode = loaded?.station.station_code || '未设置工位编码';
       const csv = buildWorkbenchDraftCsv({
         stationCode,
         version: loaded?.station.version,
@@ -3198,6 +3471,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         /* v3.29：起点取整（与 INT 列一致）、时长网格化（与 DECIMAL(10,2) 一致） */
         start_ms: el.activity_kind === 'periodic' ? 0 : base + Math.round(Number(el.start_ms)),
         dur_s: durToGrid(Number(el.dur_s)),
+        actor_kind: el.actor_kind ?? 'person',
         hand: (el.hand as Draft['hand']) ?? 'R',
         type: el.type,
         desc: el.desc,
@@ -3294,7 +3568,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   /** 可复用的历史版本（曾经的循环/复测结构） */
   const prevVersions = loaded.versions.filter((v) => v.version < loaded.station.version && v.element_count > 0).sort((a, b) => b.version - a.version);
   const tt = loaded.station.tt;
-  const overTt = tt != null && stats.ct > tt;
+  const overTt = tt != null && stationStats.ct > tt;
   const frameNo = Math.round(playhead / frameMs);
   /** 交付条引导语：样本门槛由服务端规则集校验；此处仅提示未评定与双手分配。 */
   const abHint: { text: string; level: 'warn' | 'info'; title?: string } | null =
@@ -3347,7 +3621,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                 </option>
               ))}
             </select>
-            <span className="wb-segment-count" title={`${draft.length} 个动作 · ${cycleObservations.length} 个循环样本`}>
+            <span className="wb-segment-count" title={`当前段：${draft.length} 个动作 · ${cycleObservations.length} 个循环样本`}>
               {loaded.segments.length} 段 · {draft.length} 动作 · {cycleObservations.length} 样本
             </span>
             <details className="wb-segment-settings">
@@ -3406,16 +3680,34 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
           </div>
         )}
         <div className="wb-stats">
-          <div className="ws"><b>{draft.length}</b><span>要素</span></div>
-          <div className={`ws${overTt ? ' bad' : ''}`} title={unratedCount > 0 ? '含未评定要素，按默认 1.00/0.02 预估' : undefined}>
-            <b>{stats.ct.toFixed(2)}{unratedCount > 0 ? <i className="ct-star">*</i> : ''}<i>s</i></b><span>预览 CT{unratedCount > 0 ? ' · 含未评定' : ''}</span>
+          <div className="ws" title="所有作业段的动作要素数，包含不计入工位 CT 的作业段">
+            <b>{stationStats.elementCount}</b><span>要素</span>
           </div>
-          <div className="ws"><b>{tt ?? '—'}<i>{tt != null ? 's' : ''}</i></b><span>TT</span></div>
-          <div className="ws"><b>{stats.vaPct}<i>%</i></b><span>VA 占比</span></div>
-          {stats.outliers > 0 && <div className="ws warn"><b>{stats.outliers}</b><span>异常</span></div>}
+          <div className={`ws${overTt ? ' bad' : ''}`}
+            title={stationStats.unratedCount > 0
+              ? '汇总所有计入工位 CT 的作业段；未评定要素按默认 1.00/0.02 预估'
+              : '汇总所有计入工位 CT 的作业段'}>
+            <b>{stationStats.ct.toFixed(2)}{stationStats.unratedCount > 0 ? <i className="ct-star">*</i> : ''}<i>s</i></b>
+            <span>预览 CT{stationStats.unratedCount > 0 ? ' · 含未评定' : ''}</span>
+          </div>
+          <div className="ws" title="工位/产线目标节拍，由所有作业段共用，不按段重复相加">
+            <b>{tt ?? '—'}<i>{tt != null ? 's' : ''}</i></b><span>TT</span>
+          </div>
+          <div className="ws" title="所有计入工位 CT 的作业段 VA 标准工时合计 ÷ 汇总 CT">
+            <b>{stationStats.vaPct}<i>%</i></b><span>VA 占比</span>
+          </div>
+          {stationStats.outliers > 0 && <div className="ws warn"><b>{stationStats.outliers}</b><span>异常</span></div>}
         </div>
         <div className="wb-top-acts">
           <span className="wb-vfile mono" title={videoName ?? undefined}>{videoName ?? '未载入视频'}</span>
+          {taskId && (
+            <TaskLineBalancePanel
+              taskId={taskId}
+              lineId={loaded.station.line_id}
+              presentation="dialog"
+              triggerClassName="wb-top-btn"
+            />
+          )}
           {videoUrl && (
             <label className="wb-top-btn" title="更换当前作业段的视频（MP4/MOV/WebM 浏览器直接播放；AVI/MKV/FLV 等自动转码）">
               更换视频
@@ -3443,7 +3735,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       )}
 
       {/* 瞬时提示一律浮层（flash/撤销/校验结果）：不占文档流，加要素、出提示都不再改变监看区高度 */}
-      {flash && <div className="wb-toast wb-toast-flash">{flash}</div>}
+      {flash && <div className="wb-toast wb-toast-flash" role="status" aria-live="polite" aria-atomic="true">{flash}</div>}
       {lastDeleted && (
         <div className="wb-toast wb-toast-undo">
           已删除 #{lastDeleted.item.seq} {lastDeleted.item.desc}
@@ -3900,7 +4192,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   {sdFields.map((f) => {
                     const carryPending = carryHint?.key === selectedElement.key && f.name === objectFieldName(sdFields) && !!carryHint;
                     return (
-                    <label className={`wb-field${f.kind === 'distance' ? ' wb-sd-dist' : ''}${carryPending ? ' wb-sd-carry' : ''}`} key={f.name}>
+                    <Fragment key={f.name}>
+                    <label className={`wb-field${f.kind === 'distance' ? ' wb-sd-dist' : ''}${carryPending ? ' wb-sd-carry' : ''}`}>
                       <span>
                         {f.name}{f.prep ? <i className="wb-sd-prep-tag">{f.prep}</i> : ''}
                         {f.kind === 'distance' && <em className="wb-sd-opt" title="选填：量得出才填（mm）——行程以部位档为准，距离只是档内细化依据">选填</em>}
@@ -3916,15 +4209,25 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                       ) : (
                         <input
                           value={sdValues[f.name] ?? ''}
-                          onChange={(e) => { setSdValues((prev) => ({ ...prev, [f.name]: e.target.value })); if (carryPending) setCarryHint(null); }}
+                          onChange={(e) => {
+                            const value = e.target.value;
+                            setSdValues((prev) => ({ ...prev, [f.name]: value }));
+                            if (f.name === '设备动作' && selectedTimeBucket === 'wait' && selectedElement.machine_enabled) {
+                              update(selectedElement.key, { machine_desc: value });
+                            }
+                            if (carryPending) setCarryHint(null);
+                          }}
                           inputMode={f.kind === 'distance' ? 'decimal' : 'text'}
                           maxLength={20}
                         />
                       )}
                     </label>
+                    {f.name === '设备动作' && waitModeControl}
+                    </Fragment>
                     );
                   })}
                 </div>
+                {!sdFields.some((field) => field.name === '设备动作') && waitModeControl}
                 {sdFields.length === 0 && (() => {
                   // 一级分组入口若自身 format 为空（如尚未发布 MS1.5 的旧规则集），明确告诉用户
                   // 选二级可自动生成字段，避免"选了检查却没有检查内容输入框"的困惑（v3.64 用户反馈）。
@@ -3963,6 +4266,16 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                 </div>
               </div>
 
+              {sdEntry && sdEntry.sp && (
+                <div className="wb-boundary" title={`影响因素：${sdEntry.factors ?? '—'}`}>
+                  <span className="wb-bd-t">分界</span>
+                  <span className="wb-bd-item"><b>起</b>{sdEntry.sp}</span>
+                  <span className="wb-bd-arrow">→</span>
+                  <span className="wb-bd-item"><b>止</b>{sdEntry.ep}</span>
+                  {sdEntry.factors && <span className="wb-bd-f">因素：{sdEntry.factors}</span>}
+                </div>
+              )}
+
               <div className="wb-sec">
                 <div className="wb-sec-t">手别</div>
                 <div className="wb-seg">
@@ -3973,66 +4286,97 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                     </button>
                   ))}
                 </div>
-                {/* 分界标准（动作标准 MS 的起止点融合进软件提示）：打点边界=起止点的现场判据 */}
-                {sdEntry && sdEntry.sp && (
-                  <div className="wb-boundary" title={`影响因素：${sdEntry.factors ?? '—'}`}>
-                    <span className="wb-bd-t">分界</span>
-                    <span className="wb-bd-item"><b>起</b>{sdEntry.sp}</span>
-                    <span className="wb-bd-arrow">→</span>
-                    <span className="wb-bd-item"><b>止</b>{sdEntry.ep}</span>
-                    {sdEntry.factors && <span className="wb-bd-f">因素：{sdEntry.factors}</span>}
-                  </div>
+                {selectedElement.activity_kind !== 'periodic' && (
+                  <label className="wb-machine-toggle">
+                    <input
+                      type="checkbox"
+                      checked={selectedElement.machine_enabled === true}
+                      disabled={!canWrite}
+                      aria-expanded={selectedElement.machine_enabled === true}
+                      aria-controls={`machine-fields-${selectedElement.key}`}
+                      onChange={(event) => {
+                        const enabled = event.target.checked;
+                        update(selectedElement.key, {
+                          machine_enabled: enabled,
+                          machine_desc: enabled
+                            ? selectedElement.machine_desc?.trim() || previousMachineDesc || sdValues['设备动作']?.trim() || ''
+                            : undefined,
+                          machine_start_ms: enabled
+                            ? selectedElement.machine_start_ms ?? selectedElement.start_ms
+                            : undefined,
+                          machine_end_ms: enabled
+                            ? selectedElement.machine_end_ms ?? elEndMs(selectedElement)
+                            : undefined,
+                        });
+                        if (enabled && selectedTimeBucket === 'wait') {
+                          setSdValues((prev) => ({
+                            ...prev,
+                            设备动作: selectedElement.machine_desc?.trim()
+                              || previousMachineDesc
+                              || prev['设备动作']
+                              || '',
+                          }));
+                        }
+                      }}
+                    />
+                    <span>本动作同时有设备自主运行</span>
+                  </label>
                 )}
               </div>
 
-              <div className="wb-sec">
-                <div className="wb-sec-t">时间与工时</div>
-                <div className="wb-row2">
-                  <TimecodeField
-                    label="起点"
-                    value={selectedElement.start_ms}
-                    onCommit={(ms) => {
-                      const end = elEndMs(selectedElement);
-                      if (ms >= end) { setFlash(`起点需小于止点（${fmtTime(end)}）`); setTimeout(() => setFlash(null), 2400); return; }
-                      // 起点平移：时长不变，止点随起点右移
-                      update(selectedElement.key, { start_ms: ms });
-                    }}
-                  />
-                  <TimecodeField
-                    label="止点"
-                    value={elEndMs(selectedElement)}
-                    onCommit={(ms) => {
-                      if (ms <= selectedElement.start_ms) { setFlash(`止点需大于起点（${fmtTime(selectedElement.start_ms)}）`); setTimeout(() => setFlash(null), 2400); return; }
-                      // 止点独立可变：起点不动，时长改为「新止点 - 起点」并量化到 10ms 网格
-                      update(selectedElement.key, { dur_s: durToGrid((ms - selectedElement.start_ms) / 1000) });
-                    }}
-                  />
-                  <label className="wb-field">
-                    <span>时长 s</span>
-                    <input type="number" step="0.01" value={selectedElement.dur_s}
-                      onChange={(e) => update(selectedElement.key, { dur_s: Number(e.target.value) })}
-                      onBlur={(e) => { const v = Number(e.target.value); if (Number.isFinite(v) && v > 0) update(selectedElement.key, { dur_s: durToGrid(v) }); }} />
-                  </label>
-                  <label className={`wb-field${selectedElement.rated ? '' : ' unrated'}`}>
-                    <span>评比系数{selectedElement.rated === 'batch' && <em className="rt-tag batch">批量</em>}</span>
-                    <input type="number" step="0.01" value={selectedElement.rating}
-                      placeholder={selectedElement.rated ? undefined : '未评定'}
-                      onChange={(e) => update(selectedElement.key, { rating: Number(e.target.value), rated: 'hand' })} />
-                    {!selectedElement.rated && <em className="rt-tag unrated">未评定</em>}
-                  </label>
-                  <label className={`wb-field${selectedElement.rated ? '' : ' unrated'}`}>
-                    <span>宽放率{selectedElement.rated === 'batch' && <em className="rt-tag batch">批量</em>}</span>
-                    <input type="number" step="0.01" value={selectedElement.allowance}
-                      placeholder={selectedElement.rated ? undefined : '未评定'}
-                      onChange={(e) => update(selectedElement.key, { allowance: Number(e.target.value), rated: 'hand' })} />
-                    {!selectedElement.rated && <em className="rt-tag unrated">未评定</em>}
-                  </label>
+              {selectedElement.activity_kind !== 'periodic' && (
+                <div className="wb-sec">
+                  <div className="wb-sec-t">
+                    设备与等待
+                    <span className="wb-sec-t-sub">自动归类：{selectedTimeCategoryLabel}</span>
+                  </div>
+                  <div
+                    id={`machine-fields-${selectedElement.key}`}
+                    className="wb-machine-fields"
+                    hidden={selectedElement.machine_enabled !== true}
+                  >
+                      <label className="wb-field" hidden={selectedTimeBucket === 'wait'}>
+                        <span>设备作业内容 <b aria-hidden="true">*</b></span>
+                        <input
+                          value={selectedElement.machine_desc ?? ''}
+                          maxLength={120}
+                          disabled={!canWrite}
+                          required={selectedElement.machine_enabled === true}
+                          onChange={(event) => update(selectedElement.key, { machine_desc: event.target.value })}
+                          placeholder="描述设备自主完成的作业"
+                        />
+                      </label>
+                      <div className="wb-machine-time">
+                        <TimecodeField
+                          label="设备起点 *"
+                          value={selectedElement.machine_start_ms ?? selectedElement.start_ms}
+                          disabled={!canWrite}
+                          required={selectedElement.machine_enabled === true}
+                          onCommit={(ms) => update(selectedElement.key, { machine_start_ms: ms })}
+                        />
+                        <TimecodeField
+                          label="设备止点 *"
+                          value={selectedElement.machine_end_ms ?? elEndMs(selectedElement)}
+                          disabled={!canWrite}
+                          required={selectedElement.machine_enabled === true}
+                          onCommit={(ms) => update(selectedElement.key, { machine_end_ms: ms })}
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        className="wb-machine-copy"
+                        disabled={!canWrite}
+                        onClick={() => update(selectedElement.key, {
+                          machine_start_ms: selectedElement.start_ms,
+                          machine_end_ms: elEndMs(selectedElement),
+                        })}
+                      >
+                        复制人员动作起止时间
+                      </button>
+                      <p className="wb-machine-note">设备区间可与人员动作重叠；按原始实测时间记录，不套用人员评比或宽放。</p>
+                  </div>
                 </div>
-                <div className="wb-st">
-                  <span title="时长 × 评比 × (1+宽放)">标准工时{!selectedElement.rated && <em className="rt-tag unrated" title="按默认 1.00/0.02 预估，提交前请批量或逐要素评定">默认值预估</em>}</span>
-                  <b>{stdTime(selectedElement.dur_s, selectedElement.rating, selectedElement.allowance)}<i>s</i></b>
-                </div>
-              </div>
+              )}
 
               <div className="wb-sec">
                 <div className="wb-sec-t">标记<span className="wb-sec-t-sub">选类型即自动判定 VA 类别；手动改判须填理由（≥5字），提交自动备注 [VA改判] 标记</span></div>
@@ -4083,6 +4427,72 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                 </div>
               </div>
 
+              <div className="wb-sec">
+                <div className="wb-sec-t">时间与工时</div>
+                <div className="wb-row2">
+                  <TimecodeField
+                    label="起点"
+                    value={selectedElement.start_ms}
+                    onCommit={(ms) => {
+                      const end = elEndMs(selectedElement);
+                      if (ms >= end) { setFlash(`起点需小于止点（${fmtTime(end)}）`); setTimeout(() => setFlash(null), 2400); return; }
+                      // 起点平移：时长不变，止点随起点右移
+                      update(selectedElement.key, { start_ms: ms });
+                    }}
+                  />
+                  <TimecodeField
+                    label="止点"
+                    value={elEndMs(selectedElement)}
+                    onCommit={(ms) => {
+                      if (ms <= selectedElement.start_ms) { setFlash(`止点需大于起点（${fmtTime(selectedElement.start_ms)}）`); setTimeout(() => setFlash(null), 2400); return; }
+                      const previousEndMs = elEndMs(selectedElement);
+                      const result = applyEndTrim(selectedElement.key, ms);
+                      if (result) {
+                        setFlash(`#${selectedElement.seq} 止点 → ${fmtTime(result.actualEndMs)}${rippleSummary(result, previousEndMs)}`);
+                        setTimeout(() => setFlash(null), 2400);
+                      }
+                    }}
+                  />
+                  <label className="wb-field">
+                    <span>时长 s</span>
+                    <input type="number" step="0.01"
+                      value={durationEdit?.key === selectedElement.key ? durationEdit.value : String(selectedElement.dur_s)}
+                      onFocus={() => setDurationEdit({ key: selectedElement.key, value: String(selectedElement.dur_s) })}
+                      onChange={(e) => setDurationEdit({ key: selectedElement.key, value: e.target.value })}
+                      onBlur={(e) => {
+                        const value = Number(e.currentTarget.value);
+                        if (Number.isFinite(value) && value > 0) {
+                          const previousEndMs = elEndMs(selectedElement);
+                          const result = applyDurationTrim(selectedElement.key, value);
+                          if (result) {
+                            setFlash(`#${selectedElement.seq} 时长 → ${durToGrid((result.actualEndMs - selectedElement.start_ms) / 1000)}s${rippleSummary(result, previousEndMs)}`);
+                            setTimeout(() => setFlash(null), 2400);
+                          }
+                        }
+                        setDurationEdit(null);
+                      }} />
+                  </label>
+                  <label className={`wb-field${selectedElement.rated ? '' : ' unrated'}`}>
+                    <span>评比系数{selectedElement.rated === 'batch' && <em className="rt-tag batch">批量</em>}</span>
+                    <input type="number" step="0.01" value={selectedElement.rating}
+                      placeholder={selectedElement.rated ? undefined : '未评定'}
+                      onChange={(e) => update(selectedElement.key, { rating: Number(e.target.value), rated: 'hand' })} />
+                    {!selectedElement.rated && <em className="rt-tag unrated">未评定</em>}
+                  </label>
+                  <label className={`wb-field${selectedElement.rated ? '' : ' unrated'}`}>
+                    <span>宽放率{selectedElement.rated === 'batch' && <em className="rt-tag batch">批量</em>}</span>
+                    <input type="number" step="0.01" value={selectedElement.allowance}
+                      placeholder={selectedElement.rated ? undefined : '未评定'}
+                      onChange={(e) => update(selectedElement.key, { allowance: Number(e.target.value), rated: 'hand' })} />
+                    {!selectedElement.rated && <em className="rt-tag unrated">未评定</em>}
+                  </label>
+                </div>
+                <div className="wb-st">
+                  <span title="时长 × 评比 × (1+宽放)">标准工时{!selectedElement.rated && <em className="rt-tag unrated" title="按默认 1.00/0.02 预估，提交前请批量或逐要素评定">默认值预估</em>}</span>
+                  <b>{stdTime(selectedElement.dur_s, selectedElement.rating, selectedElement.allowance)}<i>s</i></b>
+                </div>
+              </div>
+
               </>
             ) : (
             <div className="wb-insp-idle">
@@ -4098,23 +4508,23 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
 
               {/* 工位速览：不选要素时右侧不是空白，而是当前草稿的整体画面 */}
               <div className="wb-sec" style={{ marginTop: 14 }}>
-                <div className="wb-sec-t">工位速览（草稿 {draft.length} 条）</div>
-                <div className="stack-bar" title="VA / RNVA / NVA 工时结构（按标准工时）">
-                  <span className="sb va" style={{ width: `${stats.vaPct}%` }} />
-                  <span className="sb rnva" style={{ width: `${stats.ct > 0 ? (stats.rnva / stats.ct) * 100 : 0}%` }} />
-                  <span className="sb nva" style={{ width: `${stats.ct > 0 ? (stats.nva / stats.ct) * 100 : 0}%` }} />
+                <div className="wb-sec-t">工位速览（全部 {loaded.segments.length} 段汇总）</div>
+                <div className="stack-bar" title="所有计入工位 CT 的作业段 VA / RNVA / NVA 标准工时结构">
+                  <span className="sb va" style={{ width: `${stationStats.vaPct}%` }} />
+                  <span className="sb rnva" style={{ width: `${stationStats.ct > 0 ? (stationStats.rnva / stationStats.ct) * 100 : 0}%` }} />
+                  <span className="sb nva" style={{ width: `${stationStats.ct > 0 ? (stationStats.nva / stationStats.ct) * 100 : 0}%` }} />
                 </div>
                 <div className="stack-legend">
-                  <span><i className="va" />VA {stats.va}s</span>
-                  <span><i className="rnva" />RNVA {stats.rnva}s</span>
-                  <span><i className="nva" />NVA {stats.nva}s</span>
+                  <span><i className="va" />VA {stationStats.va}s</span>
+                  <span><i className="rnva" />RNVA {stationStats.rnva}s</span>
+                  <span><i className="nva" />NVA {stationStats.nva}s</span>
                 </div>
                 <table className="wb-idle-tbl">
                   <tbody>
-                    <tr><td className="muted">预览 CT</td><td className="num">{stats.ct}s</td><td className="muted">VA 占比</td><td className="num">{stats.vaPct}%</td></tr>
-                    <tr><td className="muted">节拍 TT</td><td className="num">{loaded.station.tt ?? '—'}s</td><td className="muted">异常要素</td><td className={`num${stats.outliers ? ' t-red' : ''}`}>{stats.outliers}</td></tr>
-                    <tr><td className="muted">左手 L</td><td className="num">{handCount.L}</td><td className="muted">右手 R</td><td className="num">{handCount.R}</td></tr>
-                    <tr><td className="muted">双手 B</td><td className="num">{handCount.B}</td><td className="muted">去分析</td><td className="num"><a href={`#/analysis/${encodeURIComponent(loaded.station.station_id)}${taskQuery}`}>结果 →</a></td></tr>
+                    <tr><td className="muted">预览 CT</td><td className="num">{stationStats.ct}s</td><td className="muted">VA 占比</td><td className="num">{stationStats.vaPct}%</td></tr>
+                    <tr><td className="muted">节拍 TT</td><td className="num">{loaded.station.tt ?? '—'}s</td><td className="muted">异常要素</td><td className={`num${stationStats.outliers ? ' t-red' : ''}`}>{stationStats.outliers}</td></tr>
+                    <tr><td className="muted">左手 L</td><td className="num">{stationStats.handCount.L}</td><td className="muted">右手 R</td><td className="num">{stationStats.handCount.R}</td></tr>
+                    <tr><td className="muted">双手 B</td><td className="num">{stationStats.handCount.B}</td><td className="muted">去分析</td><td className="num"><a href={`#/analysis/${encodeURIComponent(loaded.station.station_id)}${taskQuery}`}>结果 →</a></td></tr>
                   </tbody>
                 </table>
               </div>
@@ -4168,7 +4578,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                 )}
               </div>
             )}
-            <div className="wb-legend">
+            <div className="wb-legend" title="当前作业段的 VA / RNVA / NVA 工时结构">
               <span><i className="va" />VA {stats.va}s</span>
               <span><i className="rnva" />RNVA {stats.rnva}s</span>
               <span><i className="nva" />NVA {stats.nva}s</span>
@@ -4283,6 +4693,45 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   </div>
                 </div>
               ))}
+              {machineTimelineRows.map((lane, laneIndex) => (
+                <div className="tl-row wb-machine-row" key={`machine-lane-${laneIndex}`}>
+                  <div className="tl-label">{laneIndex === 0 ? '设备' : `设备 ${laneIndex + 1}`}</div>
+                  <div className="tl-lane wb-machine-lane" aria-label={`设备自主运行轨道 ${laneIndex + 1}`}>
+                    {cycleObservations.map((cycle) => (
+                      <div
+                        key={`machine-cycle-range-${laneIndex}-${cycle.cycle_id}`}
+                        className={`wb-cycle-range ${cycle.status}`}
+                        style={{
+                          left: (cycle.start_ms / 1000) * PX_PER_SEC,
+                          width: Math.max(0, ((cycle.end_ms - cycle.start_ms) / 1000) * PX_PER_SEC),
+                        }}
+                      />
+                    ))}
+                    {lane.map((element) => {
+                      const startMs = Number(element.machine_start_ms);
+                      const endMs = Number(element.machine_end_ms);
+                      const duration = (endMs - startMs) / 1000;
+                      const label = `设备：${element.machine_desc?.trim() || '未填写'}，${fmtTimecode(startMs)}–${fmtTimecode(endMs)}，${duration.toFixed(3)} 秒；关联动作 #${element.seq} ${element.desc}`;
+                      return (
+                        <div
+                          key={`machine-${element.key}`}
+                          className="wb-machine-block"
+                          style={{
+                            left: (startMs / 1000) * PX_PER_SEC,
+                            width: Math.max(10, duration * PX_PER_SEC - 2),
+                          }}
+                          role="img"
+                          aria-label={label}
+                          title={label}
+                        >
+                          <span>{`设备 · ${element.machine_desc?.trim() || '未填写'}`}</span>
+                        </div>
+                      );
+                    })}
+                    <div className="playhead" style={{ left: (playhead / 1000) * PX_PER_SEC }} />
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         ) : (
@@ -4291,7 +4740,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               <thead>
                 <tr>
                   <th className="num">#</th><th>手别</th><th>类型</th><th>描述</th>
-                  <th className="num">起点</th><th className="num">止点</th><th className="num">时长 s</th><th className="num">ST s</th><th>VA</th><th>异常</th>
+                  <th className="num">起点</th><th className="num">止点</th><th className="num">时长 s</th><th className="num">ST s</th><th>VA</th><th>设备/等待</th><th>异常</th>
                   {canWrite && <th>操作</th>}
                 </tr>
               </thead>
@@ -4316,6 +4765,28 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                     <td className="num">{element.dur_s}</td>
                     <td className="num">{stdTime(element.dur_s, element.rating, element.allowance)}</td>
                     <td><span className={`tag ${element.va_class === 'VA' ? 't-teal' : element.va_class === 'RNVA' ? 't-amber' : 't-red'}`}>{element.va_class}</span></td>
+                    <td className="wb-machine-list-cell">
+                      {element.machine_enabled && (
+                        <span className="wb-machine-list-detail">
+                          <strong>{element.machine_desc?.trim() || '设备内容未填写'}</strong>
+                          <span>
+                            {element.machine_start_ms == null ? '—' : fmtTimecode(element.machine_start_ms)}
+                            {' – '}
+                            {element.machine_end_ms == null ? '—' : fmtTimecode(element.machine_end_ms)}
+                            {element.machine_start_ms != null && element.machine_end_ms != null
+                              && element.machine_end_ms > element.machine_start_ms
+                              ? ` · ${((element.machine_end_ms - element.machine_start_ms) / 1000).toFixed(3)}s`
+                              : ''}
+                          </span>
+                        </span>
+                      )}
+                      {timeBucketOf(element.type) === 'wait' && (
+                        <span className="wb-wait-list-detail">
+                          等待时人员：{element.wait_mode === 'must_attend' ? '必须守候' : '可离岗'}
+                        </span>
+                      )}
+                      {!element.machine_enabled && timeBucketOf(element.type) !== 'wait' && '—'}
+                    </td>
                     <td className="muted">{element.outlier_flag === 1 ? element.outlier_reason : '—'}</td>
                     {canWrite && (
                       <td className="wb-row-acts">
@@ -4330,7 +4801,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   </tr>
                 ))}
                 {draft.every((element) => element.activity_kind === 'periodic') && (
-                  <tr><td colSpan={10} className="empty">还没有要素：在监看区记录动作，或从工位清单导入 CSV。</td></tr>
+                  <tr><td colSpan={canWrite ? 12 : 11} className="empty">还没有要素：在监看区记录动作，或从工位清单导入 CSV。</td></tr>
                 )}
               </tbody>
             </table>
@@ -4400,10 +4871,10 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               <span className="tag t-gray">标准CT均值 {localCycleMetrics?.standard_ct_average ?? '—'}s</span>
               <span className="tag t-gray">CV {localCycleMetrics?.cv == null ? '—' : (localCycleMetrics.cv * 100).toFixed(1) + '%'}</span>
               {cycleMetrics && <span className="muted">（已通过服务端校验计算）</span>}
-              {cycleObservations.length > 1 && <span className="muted">向下滚动可查看后续循环</span>}
+              {cycleObservations.length > 1 && <span className="muted">向下滚动可查看更早循环</span>}
             </div>
             <div className="wb-cycle-list">
-              {cycleObservations.map((cycle) => {
+              {[...cycleObservations].reverse().map((cycle) => {
                 const moreOpen = Boolean(cycleMoreOpen[cycle.cycle_id]);
                 return (
                   <div className="wb-cycle-row" key={cycle.cycle_id}>
@@ -4452,10 +4923,27 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                           placeholder="变体/异常/未完成循环必填" />
                       </label>
                     )}
+                    <label className="wb-cycle-reuse-inline">复用本视频循环
+                      <SelectMenu ariaLabel={`循环 ${cycle.cycle_no} 复用本视频其他循环`}
+                        value=""
+                        options={[
+                          { value: '', label: cycleObservations.length > 1 ? '选择来源循环…' : '暂无其他循环' },
+                          ...cycleObservations.filter((item) => item.cycle_id !== cycle.cycle_id)
+                            .map((item) => ({ value: item.cycle_id, label: `循环 ${item.cycle_no}` })),
+                        ]}
+                        disabled={!canWrite || cycleObservations.length <= 1}
+                        onChange={(value) => { if (value) copyDraftCycle(value, cycle.cycle_id); }}
+                        triggerStyle={{ width: '100%' }} />
+                    </label>
+                    {lastCycleReuse?.targetCycleId === cycle.cycle_id && (
+                      <button type="button" className="btn sm ghost" onClick={undoCycleReuse}>
+                        撤销复用（30 秒内）
+                      </button>
+                    )}
                     <button type="button" className={`btn sm ghost wb-cycle-more-toggle${moreOpen ? ' on' : ''}`}
-                      title="展开/收起模板与跨循环复用操作"
+                      title="展开/收起模板保存与已保存模板应用等低频操作"
                       onClick={() => setCycleMoreOpen((prev) => ({ ...prev, [cycle.cycle_id]: !prev[cycle.cycle_id] }))}>
-                      {moreOpen ? '收起模板 ▴' : '模板/复用 ▾'}
+                      {moreOpen ? '收起' : '更多 ▾'}
                     </button>
                     {moreOpen && (
                       <div className="wb-cycle-extra">
@@ -4468,41 +4956,32 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                             })}
                             placeholder="例如：正常循环 A" />
                         </label>
-                        <label>复用已保存模板
-                          <SelectMenu ariaLabel={`循环 ${cycle.cycle_no} 复用已保存模板`}
-                            value={cycle.cycle_template_id ?? ''}
-                            options={[
-                              { value: '', label: '选择模板…' },
-                              ...cycleTemplates.map((template) => ({
-                                value: template.cycle_template_id,
-                                label: `${template.template_name} v${template.revision} · ${template.same_station ? '本工位' : template.same_task ? '本任务' : '同产线'}`,
-                              })),
-                            ]}
-                            disabled={!canWrite}
-                            onChange={(value) => patchCycle(cycle.cycle_id, {
-                              cycle_template_id: value || undefined,
-                              template_name: value ? '' : cycle.template_name,
-                            })}
-                            triggerStyle={{ width: '100%' }} />
-                        </label>
-                        <button type="button" className="btn sm ghost" disabled={!canWrite || !cycle.cycle_template_id}
-                          onClick={() => cycle.cycle_template_id && applyCycleTemplate(cycle.cycle_id, cycle.cycle_template_id)}>
-                          应用模板
-                        </button>
-                        {cycleObservations.length > 1 && (
-                          <label>复用本视频循环
-                            <SelectMenu ariaLabel={`循环 ${cycle.cycle_no} 复用本视频其他循环`}
-                              value=""
+                        <div className="wb-cycle-template-inline">
+                          <div className="wb-cycle-template-select">
+                            <span>应用已保存模板</span>
+                            <SelectMenu ariaLabel={`循环 ${cycle.cycle_no} 应用已保存模板`}
+                              value={cycle.cycle_template_id ?? ''}
                               options={[
-                                { value: '', label: '选择来源循环…' },
-                                ...cycleObservations.filter((item) => item.cycle_id !== cycle.cycle_id)
-                                  .map((item) => ({ value: item.cycle_id, label: `循环 ${item.cycle_no}` })),
+                                { value: '', label: cycleTemplates.length ? '选择模板…' : '暂无已保存模板' },
+                                ...cycleTemplates.map((template) => ({
+                                  value: template.cycle_template_id,
+                                  label: `${template.template_name} v${template.revision} · ${template.same_station ? '本工位' : template.same_task ? '本任务' : '同产线'}`,
+                                })),
                               ]}
-                              disabled={!canWrite}
-                              onChange={(value) => { if (value) copyDraftCycle(value, cycle.cycle_id); }}
+                              disabled={!canWrite || cycleTemplates.length === 0}
+                              onChange={(value) => patchCycle(cycle.cycle_id, {
+                                cycle_template_id: value || undefined,
+                                template_name: value ? '' : cycle.template_name,
+                              })}
                               triggerStyle={{ width: '100%' }} />
-                          </label>
-                        )}
+                          </div>
+                          <button type="button" className="btn sm ghost wb-cycle-template-apply"
+                            disabled={!canWrite || !cycle.cycle_template_id}
+                            title="将选定模板应用到此循环"
+                            onClick={() => cycle.cycle_template_id && applyCycleTemplate(cycle.cycle_id, cycle.cycle_template_id)}>
+                            应用模板
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -4907,7 +5386,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               <li><b>分解循环 1</b><span>按动作变化逐条记录：播放到动作边界按 <kbd>S</kbd> 分割，或用「新增要素」；选择动作类型、手别并填写描述。用时间线拖边界或 <kbd>I</kbd>/<kbd>O</kbd> 修正起止点。「新要素默认时长」只是新动作片段的初始长度，不是循环时长。</span></li>
               <li><b>标记循环 2</b><span>播放到下一遍作业的同一个起始事件，再点循环标记按钮。按钮会显示「结束循环 1，标记第 2 个起点」；系统自动以此处结束循环 1，并开始循环 2。循环 1 的动作草稿保留并按时间范围关联。</span></li>
               <li><b>复用循环 1</b><span>在循环 2 的设置行找到「复用本视频循环」，选择来源「循环 1」，即可把整组动作及相对时间复制到循环 2；若目标已有动作，确认后会替换。复制后核对动作边界和描述，只调整不同之处。只复用单项时，选中目标要素后用右侧「顺序复用下一项」或「复用此项」。</span></li>
-              <li><b>继续循环 3+</b><span>到下一遍的相同起点再次点击循环按钮，自动结束循环 2 并开始循环 3。然后在循环 3 行选择「复用本视频循环」的来源（如循环 1），检查并修正变体动作；后续循环照此重复。不要为异常或实际不同的动作强行复用。</span></li>
+              <li><b>继续循环 3+</b><span>到下一遍的相同起点再次点击循环按钮，自动结束循环 2 并开始循环 3。然后在循环 3 行选择「复用本视频循环」的来源（如循环 1），检查并修正变体动作；后续循环照此重复。复用后若选错来源，可在该循环行 30 秒内点「撤销复用」恢复覆盖前的动作要素。不要为异常或实际不同的动作强行复用。</span></li>
               <li><b>填产量与状态</b><span>每行「合格件数（件）」填写该段实际产出的合格件数；一循环生产 2 件就填 2。检查正常/变体/异常/未完成状态和「纳入实测 CT/CV」。异常、未完成默认排除；逐段标记后，纳入实测数按循环统计，不按件数统计。最后一循环默认到视频结尾，可在播放头结束末循环并修正止点。</span></li>
               <li><b>维护周期作业</b><span>点击底部交付栏「周期作业」→「新增周期作业」，填写描述、类型、单次时长、频次和单位（件/循环），并核对手别、评比、宽放及单件分摊。例：单次 ST 10 秒、每 10 件一次，分摊 1 秒/件。周期作业属于工位，不放进某个循环，也不计入循环实测时长；没有周期作业可不新增。</span></li>
               <li><b>保存并提交</b><span>草稿会自动保存在当前浏览器；离开前可点「保存草稿」。确认循环边界、件数、动作及周期作业后点「提交分解」。未填写周期作业只会提醒，不阻止提交；样本不足时按页面提示由有权限的负责人填写原因。</span></li>

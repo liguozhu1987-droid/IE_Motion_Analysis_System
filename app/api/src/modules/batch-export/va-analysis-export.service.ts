@@ -7,6 +7,7 @@ import { Line } from '../../entities/line.entity';
 import { Station } from '../../entities/station.entity';
 import { TaskStation } from '../../entities/task-station.entity';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
+import { DecompositionSegment } from '../../entities/decomposition-segment.entity';
 import { TasksService } from '../decomposition-tasks/tasks.service';
 import { RulesService } from '../../core/rules/rules.service';
 import {
@@ -14,6 +15,7 @@ import {
   elementsWithPeriodicUnitTime,
   type CycleActionSampleStats,
 } from '../elements/cycle-metrics';
+import { aggregateStationSegments } from '../elements/segment-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 import { makeBucketResolver } from './time-buckets';
 import { collectAdoptedMeasures } from './adopted-measures';
@@ -22,6 +24,7 @@ import {
   type VaTemplateAction,
   type VaTemplateNote,
 } from './va-template-workbook';
+import { machineDetailFromElement, type MachineDetailRow } from './machine-details';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -113,6 +116,15 @@ export class VaAnalysisExportService {
       where: { tenant_id: user.tenantId, task_id: task.task_id, station_id: In(stationIds) },
       order: { cycle_no: 'ASC' },
     });
+    const segmentRows = await this.ds.getRepository(DecompositionSegment).find({
+      where: {
+        tenant_id: user.tenantId,
+        task_id: task.task_id,
+        station_id: In(stationIds),
+        is_active: 1,
+      },
+      order: { segment_no: 'ASC' },
+    });
     const templateActions = await loadCycleTemplateActions(this.ds, cycleRows);
     const cyclesByStation = new Map<string, CycleObservation[]>();
     for (const cycle of cycleRows) {
@@ -122,19 +134,43 @@ export class VaAnalysisExportService {
       stationCycles.push(cycle);
       cyclesByStation.set(stationId, stationCycles);
     }
+    const segmentsByStation = new Map<string, DecompositionSegment[]>();
+    for (const segment of segmentRows) {
+      const stationId = String(segment.station_id);
+      if (Number(segment.bol_version) !== versionByStation.get(stationId)) continue;
+      const stationSegments = segmentsByStation.get(stationId) ?? [];
+      stationSegments.push(segment);
+      segmentsByStation.set(stationId, stationSegments);
+    }
 
     const actionByElementId = new Map<string, VaTemplateAction & { stationId: string }>();
     const actionBySeq = new Map<string, VaTemplateAction & { stationId: string }>();
     const actionBySampleId = new Map<string, VaTemplateAction & { stationId: string }>();
     const actions: (VaTemplateAction & { stationId: string })[] = [];
+    const machineDetails: MachineDetailRow[] = [];
     for (const link of selectedLinks) {
       const stationId = String(link.station_id);
       const station = stationById.get(stationId)!;
       const stationElements = manualElements.filter((element) => String(element.station_id) === stationId);
       const stationCycles = cyclesByStation.get(stationId) ?? [];
+      const stationSegments = segmentsByStation.get(stationId) ?? [];
+      const cycleNoById = new Map(stationCycles.map((cycle) => [String(cycle.cycle_id), Number(cycle.cycle_no)]));
+      for (const element of stationElements) {
+        const detail = machineDetailFromElement({
+          stationCode: String(link.station_code_snapshot || station.station_code),
+          stationName: String(link.station_name_snapshot || station.name),
+          cycleNo: cycleNoById.get(String(element.cycle_id)) ?? null,
+          element,
+        });
+        if (detail) machineDetails.push(detail);
+      }
+      const segmented = aggregateStationSegments(
+        stationCycles, stationElements, templateActions, stationSegments,
+      );
       const analyzedElements: (Element & Partial<CycleActionSampleStats & { analysis_dur_s: number }>)[] = stationCycles.length
-        ? aggregateCycleElements(stationElements, stationCycles, templateActions).actions
-        : elementsWithPeriodicUnitTime(stationElements, stationCycles);
+        ? segmented?.actions ?? aggregateCycleElements(stationElements, stationCycles, templateActions).actions
+        : segmented?.actions
+          ?? elementsWithPeriodicUnitTime(stationElements, stationCycles);
       for (const element of analyzedElements) {
         const action: VaTemplateAction & { stationId: string } = {
           stationId,
@@ -154,10 +190,7 @@ export class VaAnalysisExportService {
         for (const sampleId of element.sample_element_ids ?? [String(element.element_id)]) {
           actionBySampleId.set(String(sampleId), action);
         }
-      }
-      for (const element of stationElements) {
-        const action = actionBySampleId.get(String(element.element_id));
-        if (action) actionBySeq.set(`${stationId}:${Number(element.bol_version)}:${Number(element.seq)}`, action);
+        actionBySeq.set(`${stationId}:${Number(element.bol_version)}:${action.seq}`, action);
       }
     }
     for (const [sampleId, action] of actionBySampleId) actionByElementId.set(sampleId, action);
@@ -194,6 +227,7 @@ export class VaAnalysisExportService {
       exportedAt: new Date(),
       actions,
       notes,
+      machineDetails,
     });
     return {
       buffer: workbook,

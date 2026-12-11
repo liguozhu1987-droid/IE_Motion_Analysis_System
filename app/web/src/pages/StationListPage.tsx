@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { api, ApiError, type Station } from '../api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, ApiError, type LineLite, type Station } from '../api';
 import { useAuth } from '../auth';
 import CreateStationWizard from '../components/CreateStationWizard';
 import ShareDialog from '../components/ShareDialog';
@@ -45,6 +45,17 @@ export default function StationListPage({ stations, lineId, onLineChange, create
   const [editTarget, setEditTarget] = useState<Station | null>(null);
   const [shareTarget, setShareTarget] = useState<Station | null>(null);
   const [showLineShare, setShowLineShare] = useState(false);
+  const [lineRecords, setLineRecords] = useState<LineLite[]>([]);
+
+  const loadLines = useCallback(async () => {
+    try {
+      setLineRecords(await api.lines());
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : (err as Error).message);
+    }
+  }, []);
+
+  useEffect(() => { void loadLines(); }, [loadLines]);
 
   const canWrite = can('station:write');
 
@@ -59,19 +70,43 @@ export default function StationListPage({ stations, lineId, onLineChange, create
   const nameCount = new Map<string, number>();
   for (const s of scopeStations) nameCount.set(s.name, (nameCount.get(s.name) ?? 0) + 1);
   const [deleteTarget, setDeleteTarget] = useState<Station | null>(null);
+  const [deleteLineTarget, setDeleteLineTarget] = useState<string | null>(null);
   const confirmDelete = async (s: Station) => {
     setDeleteTarget(null);
     setBusy(true); setError(null);
     try {
       const r = await api.deleteStation(s.station_id);
-      setMsg(`已删除工位 ${s.name}（${s.station_code ?? s.station_id}）· 级联删除要素 ${r.cascaded.elements} 条、改善 ${r.cascaded.improvements} 条`);
+      setMsg(
+        `已删除工位 ${s.name}（${s.station_code ?? s.station_id}）· `
+        + `级联删除要素 ${r.cascaded.elements} 条、改善 ${r.cascaded.improvements} 条、`
+        + `任务关联 ${r.cascaded.taskAssociations} 条`,
+      );
       window.dispatchEvent(new CustomEvent('stations:changed'));
+      await loadLines();
 
     } catch (err) {
       setError(err instanceof ApiError ? err.message : (err as Error).message);
     } finally {
       setBusy(false);
       (document.activeElement as HTMLElement | null)?.blur?.();
+    }
+  };
+
+  const confirmDeleteLine = async () => {
+    if (!deleteLineTarget) return;
+    const target = deleteLineTarget;
+    setDeleteLineTarget(null);
+    setBusy(true);
+    setError(null);
+    try {
+      await api.deleteLine(target);
+      setMsg(`已删除产线 ${target}`);
+      window.dispatchEvent(new CustomEvent('stations:changed'));
+      await loadLines();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : (err as Error).message);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -82,15 +117,15 @@ export default function StationListPage({ stations, lineId, onLineChange, create
 
   /** 产线下拉切换时若当前线不在视角内，自动落到第一条可用线（避免假空态） */
   useEffect(() => {
-    const inScope = stations.filter((s) => {
-      if (scope === 'all') return true;
+    const scopeLines = scope === 'all'
+      ? lineRecords.map((line) => line.line_id)
+      : [...new Set(stations.filter((s) => {
       const mine = s.owner_user_id === myId;
       return scope === 'mine' ? mine : !mine;
-    });
-    const scopeLines = [...new Set(inScope.map((s) => s.line_id))].sort();
+      }).map((s) => s.line_id))].sort();
     const lineOk = scopeLines.includes(lineId);
     if (!lineOk && scopeLines.length > 0) onLineChange(scopeLines[0]);
-  }, [scope, lineId, stations]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [scope, lineId, stations, lineRecords]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** 建号/导入成功后广播，外壳与对象树据此刷新工位集合 */
   const emitStationsChanged = () => window.dispatchEvent(new CustomEvent('stations:changed'));
@@ -104,11 +139,12 @@ export default function StationListPage({ stations, lineId, onLineChange, create
     setHighlightId(saved.station_id);
     if (targetLine !== lineId) onLineChange(targetLine);
     emitStationsChanged();
+    await loadLines();
     setTimeout(() => highlightRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 120);
   };
 
   const lineStations = scopeStations.filter((s) => s.line_id === lineId);
-  const lines = [...new Set(scopeStations.map((s) => s.line_id))].sort();
+  const lines = lineRecords.map((line) => line.line_id).sort();
   return (
     <div>
       <div className="page-head">
@@ -131,6 +167,9 @@ export default function StationListPage({ stations, lineId, onLineChange, create
           <button className="btn sm" onClick={() => setShowLineShare(true)} title="把名下某产线的工位批量共享给同事">整线共享</button>
         )}
         {canWrite && <button className="btn primary" onClick={() => setShowCreate(true)}>+ 新建工位</button>}
+        {isAdmin && lineId && lineStations.length === 0 && (
+          <button className="btn danger sm" onClick={() => setDeleteLineTarget(lineId)}>删除产线</button>
+        )}
       </div>
 
       {/* v3.42 个人工作台视角：我的 / 共享给我 / 全部（全部仅 admin 可见） */}
@@ -169,11 +208,27 @@ export default function StationListPage({ stations, lineId, onLineChange, create
             <ul style={{ margin: '8px 0 16px', paddingLeft: 20 }}>
               <li>全部版本的动作要素</li>
               <li>改善任务与 AI 建议 / 浪费识别记录</li>
+              <li>任务关联、作业段、分析集和产线平衡规划明细</li>
               <li>协作者共享授权</li>
             </ul>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button className="btn" onClick={() => setDeleteTarget(null)}>取消</button>
               <button className="btn danger" onClick={() => void confirmDelete(deleteTarget)}>确认删除</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteLineTarget && (
+        <div className="modal-mask" onClick={() => setDeleteLineTarget(null)}>
+          <div className="modal" style={{ maxWidth: 460 }} onClick={(event) => event.stopPropagation()}>
+            <h3 style={{ marginTop: 0 }}>确认删除产线？</h3>
+            <p>
+              即将删除产线 <b>{deleteLineTarget}</b>。该操作不可恢复，仅允许在产线下没有工位时执行。
+            </p>
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button className="btn" onClick={() => setDeleteLineTarget(null)}>取消</button>
+              <button className="btn danger" onClick={() => void confirmDeleteLine()}>确认删除</button>
             </div>
           </div>
         </div>

@@ -5,7 +5,7 @@ import { AuthUser } from '../../auth/auth-user.interface';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
 import { TaskStation } from '../../entities/task-station.entity';
 import { Station } from '../../entities/station.entity';
-import { assertTaskOperable, BLOCKED_SCOPE, NO_SCOPE, TaskScope, TaskScopeSource, findReadableTask, readableTasks, scopeOf } from './task-scope';
+import { assertTaskOperable, BLOCKED_SCOPE, canReadTaskStationData, NO_SCOPE, TaskScope, TaskScopeSource, findReadableTask, readableTasks, scopeOf } from './task-scope';
 import { currentTaskScope, currentTaskUser, markTaskScope } from './task-scope-context';
 import { currentTenantId } from '../../tenant/tenant-context';
 import { hasFullAccess } from '../../rbac/full-access';
@@ -132,6 +132,10 @@ export class TaskScopeService {
     const scope = await this.resolveStation(user, stationId, explicit);
     markTaskScope(scope);
     return scope;
+  }
+
+  async canReadStationData(user: AuthUser, taskId: string): Promise<boolean> {
+    return canReadTaskStationData(this.ds, taskId, user);
   }
 
   /** 产线级上下文（产线分析 / 对比；产线归属多个生效任务时要求显式指定） */

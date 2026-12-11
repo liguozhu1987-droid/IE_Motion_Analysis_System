@@ -1,9 +1,10 @@
-import { Body, Controller, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Param, Post, Query } from '@nestjs/common';
 import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { CurrentUser } from '../../rbac/current-user.decorator';
 import { AuthUser } from '../../auth/auth-user.interface';
 import { AiInsightService } from './ai-insight.service';
 import { StationsService } from '../stations/stations.service';
+import { TasksService } from '../decomposition-tasks/tasks.service';
 
 /**
  * AI 洞察接口（v3.53）。
@@ -42,5 +43,23 @@ export class AiInsightController {
     await this.stations.assertReadableInTask(id, user, body.task_id);
     const source = body?.source === 'manual' || body?.source === 'ai_assisted' ? body.source : undefined;
     return this.insight.interpretDiff(id, body?.v1, body?.v2, body?.task_id, source);
+  }
+}
+
+@Controller('tasks/:taskId/line-balance')
+export class TaskLineBalanceInsightController {
+  constructor(
+    private readonly insight: AiInsightService,
+    private readonly tasks: TasksService,
+  ) {}
+
+  @Post('suggestions')
+  @RequirePermission('suggestion:generate')
+  async generate(@Param('taskId') taskId: string, @CurrentUser() user: AuthUser) {
+    const task = await this.tasks.detail(taskId, user);
+    if (task.can_operate_task !== true) {
+      throw new ForbiddenException('只有任务负责人、参与者或管理员可以生成任务级 AI 建议。');
+    }
+    return this.insight.generateLineBalanceSuggestions(taskId, task.line_id);
   }
 }

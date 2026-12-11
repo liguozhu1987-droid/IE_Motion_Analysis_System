@@ -50,7 +50,7 @@ async function request(method, route, token, body) {
   return { status: response.status, data, response };
 }
 
-function makeSegment(segmentId, segmentNo, segmentName, desc, actionKey) {
+function makeSegment(segmentId, segmentNo, segmentName, desc, actionKey, actionsPerCycle = 1) {
   const cycles = Array.from({ length: 3 }, (_, index) => {
     const cycleId = require('node:crypto').randomUUID();
     return {
@@ -64,23 +64,32 @@ function makeSegment(segmentId, segmentNo, segmentName, desc, actionKey) {
       include_in_stats: true,
     };
   });
-  const elements = cycles.map((cycle, index) => ({
-    seq: index + 1,
-    start_ms: cycle.start_ms,
-    dur_s: 1,
-    hand: 'R',
-    type: '移物',
-    desc,
-    va_class: 'VA',
-    rating: 1,
-    allowance: 0.15,
-    outlier_flag: 0,
-    outlier_reason: '',
-    source: 'manual',
-    cycle_id: cycle.cycle_id,
-    cycle_action_key: actionKey,
-    segment_id: segmentId,
-  }));
+  const durationsMs = actionsPerCycle === 2 ? [950, 50] : [1000];
+  let seq = 0;
+  const elements = cycles.flatMap((cycle) => {
+    let offsetMs = 0;
+    return durationsMs.map((durationMs, actionIndex) => {
+      const element = {
+        seq: ++seq,
+        start_ms: cycle.start_ms + offsetMs,
+        dur_s: durationMs / 1000,
+        hand: 'R',
+        type: '移物',
+        desc: actionIndex === 0 ? desc : `${desc} 第${actionIndex + 1}步`,
+        va_class: 'VA',
+        rating: 1,
+        allowance: 0.15,
+        outlier_flag: 0,
+        outlier_reason: '',
+        source: 'manual',
+        cycle_id: cycle.cycle_id,
+        cycle_action_key: `${actionKey}-step-${actionIndex + 1}`,
+        segment_id: segmentId,
+      };
+      offsetMs += durationMs;
+      return element;
+    });
+  });
   return {
     segment_id: segmentId,
     segment_no: segmentNo,
@@ -123,8 +132,25 @@ async function selectSegment(page, segmentId) {
 async function clickTimelineBlock(page, index) {
   const blocks = await page.$$('.tl-lane .block');
   if (!blocks[index]) throw new Error(`时间线不存在第 ${index + 1} 个动作片段`);
-  await blocks[index].click();
+  const alreadySelected = await blocks[index].evaluate((block) => block.classList.contains('selected'));
+  if (!alreadySelected) {
+    const point = await blocks[index].evaluate((block) => {
+      const rect = block.getBoundingClientRect();
+      const y = rect.top + rect.height / 2;
+      const ratios = [0.5, 0.75, 0.9, 0.3];
+      const x = ratios
+        .map((ratio) => rect.left + rect.width * ratio)
+        .find((candidate) => {
+          const hit = document.elementFromPoint(candidate, y);
+          return hit === block || block.contains(hit);
+        });
+      return x === undefined ? null : { x, y };
+    });
+    if (!point) throw new Error(`时间线第 ${index + 1} 个动作片段被其他界面元素遮挡`);
+    await page.mouse.click(point.x, point.y);
+  }
   await Promise.all(blocks.map((block) => block.dispose()));
+  await page.waitForSelector('.wb-desc', { timeout: 5000 });
 }
 
 async function clickButtonByText(page, text) {
@@ -145,6 +171,22 @@ async function clickButtonByText(page, text) {
     await Promise.all(buttons.map((button) => button.dispose()));
   }
   throw new Error(`找不到可用按钮：${text}`);
+}
+
+async function clickMenuOptionByText(page, text) {
+  const options = await page.$$('.sm-option');
+  try {
+    for (const option of options) {
+      const label = await option.evaluate((element) => element.textContent?.trim());
+      if (label === text) {
+        await option.click();
+        return;
+      }
+    }
+  } finally {
+    await Promise.all(options.map((option) => option.dispose()));
+  }
+  throw new Error(`找不到下拉选项：${text}`);
 }
 
 async function attachGeneratedVideo(page, color) {
@@ -199,8 +241,10 @@ async function attachGeneratedVideo(page, color) {
 
 async function editSegmentDraft(page, desc) {
   const count = await page.$$eval('.tl-lane .block', (blocks) => blocks.length);
-  assert.equal(count, 3, `期望当前作业段有 3 个循环动作片段，实际 ${count}`);
-  for (let index = 0; index < count; index += 1) {
+  assert.ok(count >= 3 && count % 3 === 0, `期望每循环有相同数量的动作片段，实际 ${count}`);
+  const actionsPerCycle = count / 3;
+  for (let cycleIndex = 0; cycleIndex < 3; cycleIndex += 1) {
+    const index = cycleIndex * actionsPerCycle;
     await clickTimelineBlock(page, index);
     await page.$eval('.wb-desc', (input) => input.focus());
     await page.keyboard.down('Control');
@@ -239,7 +283,7 @@ async function main() {
     cv: 0,
     segments: [
       makeSegment(firstId, 1, '左侧焊接', '移物 左侧焊接帘布', 'left-action'),
-      makeSegment(secondId, 2, '右侧焊接', '移物 右侧焊接帘布', 'right-action'),
+      makeSegment(secondId, 2, '右侧焊接', '移物 右侧焊接帘布', 'right-action', 2),
     ],
   };
   const validation = await request(
@@ -256,12 +300,12 @@ async function main() {
     'GET', `/stations/${station.station_id}/elements?task_id=${encodeURIComponent(taskId)}`, token,
   );
   assert.equal(saved.status, 200, `读取已提交作业段失败: ${JSON.stringify(saved.data)}`);
-  check('服务端保存两段及各自的 3 个循环/动作观测',
+  check('服务端保存两段及各自的 3 个循环（动作观测 3/6 个）',
     saved.data.segments.length === 2
       && saved.data.segments[0].cycles.length === 3
       && saved.data.segments[0].elements.length === 3
       && saved.data.segments[1].cycles.length === 3
-      && saved.data.segments[1].elements.length === 3);
+      && saved.data.segments[1].elements.length === 6);
 
   const browser = await puppeteer.launch({
     executablePath: CHROME,
@@ -347,6 +391,146 @@ async function main() {
     const restoredSecondDraft = await page.$eval('.wb-desc', (input) => input.value);
     check('刷新后恢复第二段本机草稿', restoredSecondDraft === secondDraft);
 
+    await page.click('.wb-cycle-panel > summary');
+    await page.waitForFunction(() => document.querySelector('.wb-cycle-panel')?.open === true);
+    await page.click('.wb-cycle-row .wb-cycle-more-toggle');
+    await page.waitForSelector('.wb-cycle-extra');
+    check('非全屏循环模板操作按钮可点击',
+      await page.$('.wb-cycle-extra') !== null);
+
+    await page.click('button[aria-label="循环 1 状态"]');
+    await page.waitForSelector('.sm-menu');
+    const normalMenuInBody = await page.$eval(
+      '.sm-menu',
+      (menu) => menu.parentElement === document.body,
+    );
+    check('非全屏循环状态菜单可交互', normalMenuInBody);
+    await page.click('.sm-option');
+
+    await page.evaluate(() => {
+      window.__fullscreenError = null;
+      document.addEventListener('fullscreenerror', () => { window.__fullscreenError = 'fullscreenerror'; });
+    });
+    const fullscreenButtonState = await page.$eval('button[aria-label="全屏切换"]', (button) => {
+      const rect = button.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      return {
+        disabled: button.disabled,
+        fullscreenEnabled: document.fullscreenEnabled,
+        hitButton: hit === button || button.contains(hit),
+        hitTag: hit?.tagName,
+        hitClass: typeof hit?.className === 'string' ? hit.className : '',
+      };
+    });
+    if (!fullscreenButtonState.fullscreenEnabled || !fullscreenButtonState.hitButton) {
+      throw new Error(`全屏控制不可用: ${JSON.stringify(fullscreenButtonState)}`);
+    }
+    await page.click('button[aria-label="全屏切换"]');
+    try {
+      await page.waitForFunction(() => document.fullscreenElement?.classList.contains('wb'), { timeout: 5000 });
+    } catch (error) {
+      const state = await page.evaluate(() => ({
+        fullscreenEnabled: document.fullscreenEnabled,
+        fullscreenElement: document.fullscreenElement?.outerHTML.slice(0, 200) ?? null,
+        fullscreenError: window.__fullscreenError,
+        buttonText: document.querySelector('button[aria-label="全屏切换"]')?.outerHTML,
+      }));
+      throw new Error(`工作台未进入全屏: ${JSON.stringify(state)}; ${error.message}`);
+    }
+    await page.click('button[aria-label="循环 1 状态"]');
+    await page.waitForSelector('.sm-menu', { timeout: 5000 });
+    const fullscreenCycleMenuState = await page.$eval('.sm-menu', (menu) => ({
+      inFullscreen: Boolean(document.fullscreenElement?.contains(menu)),
+      parentClass: typeof menu.parentElement?.className === 'string' ? menu.parentElement.className : '',
+      triggerExpanded: document.querySelector('button[aria-label="循环 1 状态"]')?.getAttribute('aria-expanded'),
+    }));
+    check('全屏循环状态菜单位于工作台内', fullscreenCycleMenuState.inFullscreen,
+      JSON.stringify(fullscreenCycleMenuState));
+    await page.click('.sm-option');
+    check('全屏循环状态菜单仍可打开并选择', await page.$('.sm-menu') === null);
+
+    await page.click('.wb-cycle-row .wb-cycle-more-toggle');
+    await page.waitForFunction(() =>
+      document.querySelector('.wb-cycle-row .wb-cycle-more-toggle')?.textContent?.includes('模板/复用'),
+    );
+    check('全屏循环普通按钮可点击',
+      await page.$eval('.wb-cycle-row .wb-cycle-more-toggle', (button) =>
+        button.textContent.includes('模板/复用')));
+
+    await page.click('.wb-tsel-btn');
+    await page.waitForSelector('.wb-tsel-menu');
+    const typeMenuInFullscreen = await page.$eval(
+      '.wb-tsel-menu',
+      (menu) => Boolean(document.fullscreenElement?.contains(menu)),
+    );
+    check('全屏动作类型菜单挂载于工作台内', typeMenuInFullscreen);
+    await page.click('.wb-tsel-menu [role="option"][aria-selected="true"]');
+    await page.waitForFunction(() => document.querySelector('.wb-tsel-menu') === null);
+
+    await page.click('button[aria-label="全屏切换"]');
+    await page.waitForFunction(() => document.fullscreenElement === null);
+
+    await page.setViewport({ width: 900, height: 900, deviceScaleFactor: 1 });
+    const timelineScroll = await page.$eval('.wb-tl', (wrap) => {
+      wrap.scrollLeft = wrap.scrollWidth;
+      return { left: wrap.scrollLeft, max: wrap.scrollWidth - wrap.clientWidth };
+    });
+    check('循环复用回归可覆盖时间线右侧视口', timelineScroll.max > 0,
+      JSON.stringify(timelineScroll));
+    const cycleRows = await page.$$('.wb-cycle-row');
+    assert.equal(cycleRows.length, 3, `期望 3 个循环行，实际 ${cycleRows.length}`);
+    const targetRow = cycleRows[2];
+    try {
+      const moreButton = await targetRow.$('.wb-cycle-more-toggle');
+      await moreButton.click();
+      await page.waitForFunction(() =>
+        document.querySelectorAll('.wb-cycle-row')[2]?.querySelector('.wb-cycle-extra'),
+      );
+    } finally {
+      await Promise.all(cycleRows.map((row) => row.dispose()));
+    }
+    await page.click('button[aria-label="循环 3 复用本视频其他循环"]');
+    await page.waitForSelector('.sm-menu');
+    page.once('dialog', (dialog) => { void dialog.accept(); });
+    await clickMenuOptionByText(page, '循环 1');
+    try {
+      await page.waitForFunction(
+        (expected) => document.querySelector('.tl-lane .block.selected')
+          ?.textContent?.includes(expected),
+        { timeout: 5000 },
+        secondDraft,
+      );
+    } catch (error) {
+      const state = await page.evaluate(() => ({
+        selected: [...document.querySelectorAll('.tl-lane .block.selected')]
+          .map((block) => ({ text: block.textContent, left: block.style.left })),
+        inspector: document.querySelector('.wb-panel-sel')?.textContent,
+        errors: [...document.querySelectorAll('[role="alert"]')].map((element) => element.textContent),
+        menu: Boolean(document.querySelector('.sm-menu')),
+      }));
+      throw new Error(`循环复用后没有选中首个复制片段: ${JSON.stringify(state)}; ${error.message}`);
+    }
+    const selectedCopy = await page.$eval('.wb-tl', (wrap) => {
+      const block = wrap.querySelector('.tl-lane .block.selected');
+      if (!block) return null;
+      const blockRect = block.getBoundingClientRect();
+      const wrapRect = wrap.getBoundingClientRect();
+      return {
+        text: block.textContent ?? '',
+        left: block.style.left,
+        visible: blockRect.right > wrapRect.left && blockRect.left < wrapRect.right,
+        scrollLeft: wrap.scrollLeft,
+      };
+    });
+    check('复用循环后选中并显示首个复制片段',
+      Boolean(selectedCopy
+        && selectedCopy.text.includes(secondDraft)
+        && selectedCopy.left === '120px'
+        && selectedCopy.visible
+        && selectedCopy.scrollLeft < timelineScroll.left),
+      JSON.stringify(selectedCopy));
+    await page.setViewport({ width: 1440, height: 900, deviceScaleFactor: 1 });
+
     await clickButtonByText(page, '校验');
     await page.waitForFunction(
       () => document.body.innerText.includes('校验通过'),
@@ -375,6 +559,16 @@ async function main() {
       && stationSegments[1].metrics.sample_count === 3
       && stationAnalysis.data.segment_metrics.composite_sample_count === null
       && stationAnalysis.data.segment_metrics.standard_ct_average === 2.3);
+  const analysisActions = stationAnalysis.data.elements ?? [];
+  const analysisDetail = stationAnalysis.data.detail ?? [];
+  check('动作分析序号跨段连续并保留段内序号',
+    analysisActions.length === 3
+      && analysisActions.map((action) => action.seq).join(',') === '1,2,3'
+      && analysisActions.map((action) => action.segment_seq).join(',') === '1,1,2'
+      && analysisActions.map((action) => action.segment_name).join(',')
+        === '左侧焊接,右侧焊接,右侧焊接'
+      && analysisDetail.map((action) => action.seq).join(',') === '1,2,3'
+      && analysisDetail.map((action) => action.segment_seq).join(',') === '1,1,2');
 
   const lineAnalysis = await request(
     'GET',
@@ -397,14 +591,19 @@ async function main() {
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(Buffer.from(await exportResponse.arrayBuffer()));
   const summary = workbook.getWorksheet('06_作业段汇总');
+  const actionSheet = workbook.getWorksheet('02_动作分解');
   const observations = workbook.getWorksheet('05_循环观测明细');
   check('批量导出含分段汇总和循环明细',
-    Boolean(summary && observations)
+    Boolean(summary && actionSheet && observations)
       && summary.getCell(5, 4).value === '左侧焊接'
       && summary.getCell(6, 4).value === '右侧焊接'
       && Number(summary.getCell(5, 8).value) === 3
       && Number(summary.getCell(6, 8).value) === 3
       && observations.rowCount >= 10);
+  check('批量导出动作序号按作业段顺序连续',
+    [5, 6, 7].map((row) => Number(actionSheet.getCell(row, 2).value)).join(',') === '1,2,3'
+      && String(actionSheet.getCell(5, 11).value).includes('左侧焊接')
+      && String(actionSheet.getCell(6, 11).value).includes('右侧焊接'));
 
   const legacyTaskId = await createTask(
     token, station.line_id, station.station_id, `单段兼容回归-${suffix}`,

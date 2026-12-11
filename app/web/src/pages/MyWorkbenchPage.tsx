@@ -137,8 +137,18 @@ export default function MyWorkbenchPage({ lines }: Props) {
 
   const lineNames = useMemo(() => new Map(lines.map((line) => [line.line_id, line.line_name])), [lines]);
   const totalPages = Math.max(1, Math.ceil((result?.total ?? 0) / PAGE_SIZE));
-  const todos = (result?.items ?? []).flatMap((task) =>
-    task.todo_items.map((todo) => ({ task, todo }))).slice(0, 5);
+  const recentTodoWindowMs = 2 * 24 * 60 * 60 * 1000;
+  const recentTodoTasks = (result?.items ?? [])
+    .filter((task) => {
+      const createdAt = Date.parse(String(task.created_at ?? ''));
+      return Number.isFinite(createdAt) && createdAt >= Date.now() - recentTodoWindowMs;
+    })
+    .sort((a, b) => Date.parse(String(b.created_at)) - Date.parse(String(a.created_at)));
+  const todos = recentTodoTasks
+    .flatMap((task) => task.todo_items.map((todo) => ({ task, todo })))
+    .filter((item, index, all) => all.findIndex((candidate) =>
+      candidate.task.task_id === item.task.task_id) === index)
+    .slice(0, 2);
 
   const submitSearch = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -292,10 +302,10 @@ export default function MyWorkbenchPage({ lines }: Props) {
           <>
             <div className="my-workbench-todo-list">
               <div className="my-workbench-section-title">
-                <h2>优先处理</h2><span className="muted">最多显示当前页前 5 项</span>
+                <h2>优先处理</h2><span className="muted">最近 2 天 · 最多 2 项</span>
               </div>
               {todos.length === 0 ? (
-                <div className="task-empty">当前页没有待办，可打开任务查看进展。</div>
+                <div className="task-empty">最近 2 天没有待处理任务，可在下方任务列表查看完整进展。</div>
               ) : todos.map(({ task, todo }) => (
                 <article className="my-workbench-todo" key={`${task.task_id}:${todo.kind}`}>
                   <div>

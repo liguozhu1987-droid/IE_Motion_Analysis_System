@@ -1,5 +1,12 @@
+import {
+  formatPromptSegmentLabel,
+  groupPromptElements,
+  hasPromptSegmentMetadata,
+  type PromptSegmentElement,
+} from '../elements/segment-prompt';
+
 /**
- * P3-9 浪费识别系统提示词（prompt_version='WV10'，问题粒度、单循环分析与严格 JSON 输出）。
+ * P3-9 浪费识别系统提示词（prompt_version='WV11'，分段边界、单循环分析与严格 JSON 输出）。
  *
  * 语料基础：平台既有 6 类浪费触发器（waste_triggers WT01-WT12）+ ECRS 四动作。
  * 硬约束（铁律②继承）：输出严格 JSON；禁止输出任何秒数/百分比/优先级数字——
@@ -19,6 +26,7 @@ export const WASTE_SYSTEM_PROMPT = `你是资深 IE 改善专家。基于工位�
 
 【循环样本与问题粒度】
 - 若输入标明本次只含一个完整循环，则只分析该循环；不要推断、拼接或补入其他循环的动作序列。
+- 【多作业段边界】要素表按作业段分组；seq 是本次请求唯一引用序号，段内序号只表示段内顺序。每条 finding/issue 的 element_seqs 必须全部属于同一作业段，禁止跨段合并；动作名称或描述相似不能证明属于同一作业段、根因或改善动作。
 - 全要素覆盖是为了逐项检查，不代表必须把要素聚成少数几条问题。findings/issues 不得只因浪费类型、动作名称或动词相同就合并；合并必须证明这些 seq 具有同一对象/位置/触发条件、同一根因和同一可执行改善动作。
 - 每条问题关联 seq 数通常不超过本次结构化策略给出的建议值；该值只控制问题粒度偏好，不能覆盖共同根因要求。本次策略列出的拆分维度若不同，应拆成独立问题；不同来源/目的地的搬运不得混成一条泛化“动作浪费/搬运”。
 - 例：转身 180° 与转身 90° 应分别识别，除非输入能证明它们是同一重复动作并由同一布局原因导致；工作台↔WIP 与物料箱↔工作台是不同搬运路线，应分别说明路线、浪费焦点和改善动作。
@@ -209,13 +217,13 @@ export function parseStrictWasteJson(text: string): WasteLlmPayload | null {
 }
 
 /** 紧凑要素负载 */
-export interface WasteCompactElement {
-  seq: number; type: string; va_class: string; dur_s: number; hand: string; desc: string;
+export interface WasteCompactElement extends PromptSegmentElement {
+  type: string; va_class: string; dur_s: number; hand: string; desc: string;
 }
 
 /** 操作异常点线索（outlier_flag=1）：仅作识别线索，不进 CT、禁引用、禁计入任何计算 */
-export interface WasteOutlierHint {
-  seq: number; type: string; desc: string; reason: string;
+export interface WasteOutlierHint extends PromptSegmentElement {
+  type: string; desc: string; reason: string;
 }
 
 export interface WasteUserPayload {
@@ -255,9 +263,21 @@ export function buildWasteUserPrompt(payload: WasteUserPayload): string {
   const srcLabel = payload.decomposition_source === 'manual' ? '手工分解' : 'AI 自动分解';
   lines.push(`工位 ${payload.station_id}（CT=${payload.ct}s / TT=${payload.tt}s，要素由 ${srcLabel}写入）`);
   lines.push('');
-  lines.push('【要素表】seq | 类型 | VA | 时长s | 手 | 描述');
-  for (const e of payload.elements) {
-    lines.push(`${e.seq} | ${e.type} | ${e.va_class} | ${e.dur_s} | ${e.hand} | ${e.desc}`);
+  if (hasPromptSegmentMetadata(payload.elements)) {
+    lines.push('【分段要素表】全局 seq 用于引用；段内序号只用于识别本段内部顺序。');
+    for (const segment of groupPromptElements(payload.elements)) {
+      lines.push(`【${formatPromptSegmentLabel(segment)}】`);
+      lines.push('全局 seq | 段内序号 | 类型 | VA | 时长s | 手 | 描述');
+      for (const e of segment.elements) {
+        lines.push(`${e.seq} | ${e.segment_seq ?? e.seq} | ${e.type} | ${e.va_class} | ${e.dur_s} | ${e.hand} | ${e.desc}`);
+      }
+    }
+    lines.push('一条 finding/issue 只能引用一个作业段内的 seq；禁止把不同作业段的动作合成同一问题。');
+  } else {
+    lines.push('【要素表】seq | 类型 | VA | 时长s | 手 | 描述');
+    for (const e of payload.elements) {
+      lines.push(`${e.seq} | ${e.type} | ${e.va_class} | ${e.dur_s} | ${e.hand} | ${e.desc}`);
+    }
   }
   if (payload.cycle_selection) {
     lines.push('');
@@ -277,9 +297,11 @@ export function buildWasteUserPrompt(payload: WasteUserPayload): string {
   if (payload.outliers && payload.outliers.length > 0) {
     lines.push('');
     lines.push('【操作异常点】以下要素已标记异常：不计入 CT、不得在 element_seqs 中引用，仅作识别线索。');
-    lines.push('seq | 类型 | 描述 | 异常原因');
+    const segmentedOutliers = hasPromptSegmentMetadata(payload.outliers);
+    lines.push(segmentedOutliers ? '作业段 | seq | 类型 | 描述 | 异常原因' : 'seq | 类型 | 描述 | 异常原因');
     for (const o of payload.outliers) {
-      lines.push(`${o.seq} | ${o.type} | ${o.desc} | ${o.reason}`);
+      const segment = segmentedOutliers ? `${formatPromptSegmentLabel(o)} | ` : '';
+      lines.push(`${segment}${o.seq} | ${o.type} | ${o.desc} | ${o.reason}`);
     }
   }
   // v3.51：知识库经验（人工录入 + 已确认条目沉淀）——只作启发，不得照抄

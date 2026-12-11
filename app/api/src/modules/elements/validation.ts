@@ -18,12 +18,15 @@ export interface ValidationResult {
 
 export interface ValidateInput {
   elements: any[];
+  cycles?: Array<{ cycle_id: string; start_ms: number; end_ms: number }>;
   cycle_count?: number | string | null;
   cv?: number | string | null;
   min_cycles?: number;
   cv_threshold?: number;
   high_cv_min_cycles?: number;
 }
+
+export type TypeBucketResolver = (type: string) => string;
 
 /** 类型 → 描述格式模板（如「拿取 +对象于 +位置 +距离」）；用于判定该类型是否要求「对象」字段。
  *  由调用方从 motion_standard 规则集注入（单一来源），缺省时退化为「仅查空」的旧口径。 */
@@ -49,7 +52,12 @@ function isBareVerb(type: string, desc: string): boolean {
  * 返回 errors（拦截）与 warnings（黄条提示，不拦截）。
  * @param defaults 类型→默认 VA 映射，由 RulesService.getActive('va_rules') 注入（单一来源）
  */
-export function validateSubmission(input: ValidateInput, defaults: Record<string, string>, typeFormats?: TypeFormats): ValidationResult {
+export function validateSubmission(
+  input: ValidateInput,
+  defaults: Record<string, string>,
+  typeFormats?: TypeFormats,
+  typeBucketOf?: TypeBucketResolver,
+): ValidationResult {
   const errors: ValidationIssue[] = [];
   const warnings: ValidationIssue[] = [];
   const { elements, cycle_count: cycleCount, cv } = input;
@@ -71,7 +79,10 @@ export function validateSubmission(input: ValidateInput, defaults: Record<string
       errors.push({ code: 'V1', element_seq: seq, message: `${label}：起点 start_ms 必须 ≥0` });
     }
     if (!(Number(el.dur_s) > 0)) errors.push({ code: 'V1', element_seq: seq, message: `${label}：时长必须 >0 秒` });
-    if (!HANDS.includes(el.hand)) errors.push({ code: 'V1', element_seq: seq, message: `${label}：手别必须是 L/R/B` });
+    const actorKind = el.actor_kind === 'machine' ? 'machine' : 'person';
+    if (actorKind === 'person' && !HANDS.includes(el.hand)) {
+      errors.push({ code: 'V1', element_seq: seq, message: `${label}：手别必须是 L/R/B` });
+    }
     if (!ELEMENT_TYPES.includes(el.type)) errors.push({ code: 'V1', element_seq: seq, message: `${label}：要素类型不在动作词表（经典动素+公司动作标准）内` });
     if (!String(el.desc ?? '').trim()) errors.push({ code: 'V1', element_seq: seq, message: `${label}：描述不能为空` });
     // v3.56 描述完整性（用户反馈：多处「拿取」只有类型动词、无操作对象/内容漏填入库）：
@@ -91,18 +102,41 @@ export function validateSubmission(input: ValidateInput, defaults: Record<string
         });
       }
     }
-    if (!VA_CLASSES.includes(el.va_class)) errors.push({ code: 'V1', element_seq: seq, message: `${label}：VA类别必须是 VA/RNVA/NVA` });
+    if (actorKind === 'machine') {
+      if (el.type !== '机器自动') {
+        errors.push({ code: 'V1', element_seq: seq, message: `${label}：设备作业主体仅允许类型“机器自动”` });
+      }
+      if (el.activity_kind === 'periodic') {
+        errors.push({ code: 'V1', element_seq: seq, message: `${label}：独立设备作业必须关联到视频观察循环，不能作为周期作业` });
+      }
+      if (el.va_class !== 'NVA') {
+        errors.push({ code: 'V1', element_seq: seq, message: `${label}：设备作业主体的 VA 类别必须是 NVA` });
+      }
+      if (el.machine_enabled === true || el.machine_desc != null || el.machine_start_ms != null || el.machine_end_ms != null) {
+        errors.push({ code: 'V1', element_seq: seq, message: `${label}：独立设备作业不应再填写辅助设备区间，请使用动作起止时间` });
+      }
+      if (el.wait_mode) {
+        errors.push({ code: 'V1', element_seq: seq, message: `${label}：设备作业不能填写等待时人员状态` });
+      }
+      if (el.rating != null || el.allowance != null) {
+        errors.push({ code: 'V1', element_seq: seq, message: `${label}：独立设备作业不使用人员评比或宽放` });
+      }
+    } else if (!VA_CLASSES.includes(el.va_class)) {
+      errors.push({ code: 'V1', element_seq: seq, message: `${label}：VA类别必须是 VA/RNVA/NVA` });
+    }
     if (Number(el.outlier_flag) === 1 && !String(el.outlier_reason ?? '').trim()) {
       errors.push({ code: 'V1', element_seq: seq, message: `${label}：标记为异常要素时必须填写异常原因` });
     }
-    const rating = Number(el.rating);
-    if (!Number.isFinite(rating) || rating <= 0) errors.push({ code: 'V1', element_seq: seq, message: `${label}：评比系数须为大于 0 的有效数值` });
-    const allowance = Number(el.allowance);
-    if (!Number.isFinite(allowance) || allowance < 0) errors.push({ code: 'V1', element_seq: seq, message: `${label}：宽放率须为大于等于 0 的有效数值` });
+    if (actorKind === 'person') {
+      const rating = Number(el.rating);
+      if (!Number.isFinite(rating) || rating <= 0) errors.push({ code: 'V1', element_seq: seq, message: `${label}：评比系数须为大于 0 的有效数值` });
+      const allowance = Number(el.allowance);
+      if (!Number.isFinite(allowance) || allowance < 0) errors.push({ code: 'V1', element_seq: seq, message: `${label}：宽放率须为大于等于 0 的有效数值` });
+    }
 
     // VA 类别与类型默认值不一致时，必须带人工裁决标记（规则默认值不允许静默覆盖）
     const def = defaults[el.type];
-    if (VA_CLASSES.includes(el.va_class) && def && el.va_class !== def && !VA_MARKER_RE.test(String(el.desc ?? ''))) {
+    if (actorKind === 'person' && VA_CLASSES.includes(el.va_class) && def && el.va_class !== def && !VA_MARKER_RE.test(String(el.desc ?? ''))) {
       errors.push({
         code: 'V1',
         element_seq: seq,
@@ -110,12 +144,54 @@ export function validateSubmission(input: ValidateInput, defaults: Record<string
       });
     }
     if (Number(el.dur_s) < 0.1) warnings.push({ code: 'W1', message: `${label}：时长<0.1s，微动作建议60fps复核` });
+
+    const hasMachineFields = [el.machine_desc, el.machine_start_ms, el.machine_end_ms]
+      .some((value) => value !== undefined && value !== null && String(value).trim() !== '');
+    const machineEnabled = el.machine_enabled === true
+      || (el.machine_enabled === undefined && hasMachineFields);
+    if (el.machine_enabled === false && hasMachineFields) {
+      errors.push({ code: 'V1', element_seq: seq, message: `${label}：设备运行未启用时不能提交设备作业数据` });
+    }
+    if (actorKind === 'person' && machineEnabled) {
+      if (el.activity_kind === 'periodic') {
+        errors.push({ code: 'V1', element_seq: seq, message: `${label}：设备运行区间必须关联到视频观察循环，周期作业暂不支持` });
+      }
+      if (!String(el.machine_desc ?? '').trim()) {
+        errors.push({ code: 'V1', element_seq: seq, message: `${label}：启用设备运行时必须填写设备作业内容` });
+      }
+      const machineStart = Number(el.machine_start_ms);
+      const machineEnd = Number(el.machine_end_ms);
+      if (!Number.isInteger(machineStart) || machineStart < 0
+        || !Number.isInteger(machineEnd) || machineEnd <= machineStart) {
+        errors.push({ code: 'V1', element_seq: seq, message: `${label}：设备运行起止时间无效，止点必须晚于起点` });
+      } else {
+        const cycle = input.cycles?.find((item) => item.cycle_id === el.cycle_id);
+        if (!cycle
+          || machineStart < Number(cycle.start_ms)
+          || machineEnd > Number(cycle.end_ms)) {
+          errors.push({ code: 'V1', element_seq: seq, message: `${label}：设备运行区间必须完整落在所属观察循环内` });
+        }
+      }
+    } else if (actorKind === 'person' && hasMachineFields && el.machine_enabled !== false) {
+      errors.push({ code: 'V1', element_seq: seq, message: `${label}：设备运行数据不完整` });
+    }
+
+    const timeBucket = typeBucketOf?.(String(el.type ?? ''))
+      ?? (['等待', '可避免延迟', '不可避免延迟', '休息'].includes(String(el.type ?? '')) ? 'wait' : 'manual');
+    const waitMode = String(el.wait_mode ?? '');
+    if (actorKind === 'machine') {
+      // 设备作业独立计时，不使用人员等待状态。
+    } else if (timeBucket === 'wait' && !['must_attend', 'free_to_leave'].includes(waitMode)) {
+      errors.push({ code: 'V1', element_seq: seq, message: `${label}：等待动作必须注明人员“必须守候”或“可离岗”` });
+    } else if (timeBucket !== 'wait' && waitMode) {
+      errors.push({ code: 'V1', element_seq: seq, message: `${label}：非等待动作不能填写等待时的人员状态` });
+    }
   });
 
   // V2 同一只手的时间轴不得重叠（双手并行合法，不做跨手校验）
   for (const hand of HANDS) {
     const list = elements
-      .filter((el) => el.hand === hand && el.activity_kind !== 'periodic')
+      .filter((el) => (el.actor_kind ?? 'person') === 'person' && el.hand === hand && el.activity_kind !== 'periodic')
       .sort((a, b) => Number(a.start_ms) - Number(b.start_ms));
     for (let i = 0; i < list.length - 1; i += 1) {
       const cur = list[i];

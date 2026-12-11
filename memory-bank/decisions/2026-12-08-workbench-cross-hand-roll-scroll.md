@@ -6,6 +6,8 @@ source: 用户验收反馈；handoff/03-开发记录.md；app/web/src/workbench-
 supersedes: 2026-12-08-workbench-cycle-roll-ripple.md
 ---
 
+> 止点 / 时长编辑时只移动紧邻动作边界的规则已由 [后续动作波纹位移决策](./2026-12-09-workbench-ripple-resize.md) 更新；本文跨手顺序与视口跟随约定仍适用。
+
 # 分解工作台跨手 Roll 与起点拖拽视口行为
 
 ## 目标

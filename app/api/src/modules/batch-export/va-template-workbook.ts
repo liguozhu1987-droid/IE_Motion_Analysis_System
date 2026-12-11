@@ -2,6 +2,7 @@ import ExcelJS from 'exceljs';
 import { stripVaMarker } from '../../core/shared/util';
 import type { ExportAction } from './adopted-measures';
 import type { TimeBucket } from './time-buckets';
+import { addMachineDetailsWorksheet, type MachineDetailRow } from './machine-details';
 
 const DATA_START_ROW = 6;
 const FORMULA_LAST_ROW = 10001;
@@ -25,6 +26,7 @@ export interface VaTemplateWorkbookModel {
   exportedAt: Date;
   actions: VaTemplateAction[];
   notes: VaTemplateNote[];
+  machineDetails?: MachineDetailRow[];
 }
 
 export function routeFromDescription(description: string): string {
@@ -171,6 +173,9 @@ export async function buildVaTemplateWorkbook(
   setFormula(ws, 'L4', 'IF(SUM($G$4:$I$4)=0,"",$I$4/SUM($G$4:$I$4))', denominator ? nva / denominator : '');
   setFormula(ws, 'M4', 'IF(SUM($G$4:$I$4)=0,"",$H$4/SUM($G$4:$I$4))', denominator ? rnva / denominator : '');
 
+  if (model.machineDetails?.length) {
+    addMachineDetailsWorksheet(workbook, model.machineDetails);
+  }
   workbook.calcProperties.fullCalcOnLoad = true;
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }

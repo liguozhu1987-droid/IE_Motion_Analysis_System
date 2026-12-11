@@ -9,13 +9,19 @@ import { Line } from '../../entities/line.entity';
 import { Station } from '../../entities/station.entity';
 import { TaskStation } from '../../entities/task-station.entity';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
+import { DecompositionSegment } from '../../entities/decomposition-segment.entity';
 import { computeStd } from '../elements/validation';
-import { aggregateCycleElements, elementsWithPeriodicUnitTime } from '../elements/cycle-metrics';
+import {
+  aggregateCycleElements,
+  elementsWithPeriodicUnitTime,
+} from '../elements/cycle-metrics';
+import { aggregateStationSegments } from '../elements/segment-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 import { TasksService } from '../decomposition-tasks/tasks.service';
 import { RulesService } from '../../core/rules/rules.service';
 import { buildBolWorkbook, type BolAction, type BolStation } from './bol-template-workbook';
 import { makeBucketResolver } from './time-buckets';
+import { machineDetailFromElement, type MachineDetailRow } from './machine-details';
 
 const MAX_STATIONS = 200;
 const MAX_ACTIONS = 496;
@@ -107,6 +113,15 @@ export class BolCurrentExportService {
       where: { tenant_id: user.tenantId, task_id: task.task_id, station_id: In(stationIds) },
       order: { cycle_no: 'ASC' },
     });
+    const segmentRows = await this.ds.getRepository(DecompositionSegment).find({
+      where: {
+        tenant_id: user.tenantId,
+        task_id: task.task_id,
+        station_id: In(stationIds),
+        is_active: 1,
+      },
+      order: { segment_no: 'ASC' },
+    });
     const templateActions = await loadCycleTemplateActions(this.ds, cycleRows);
     const stationOrder = new Map(selectedLinks.map((link, index) => [String(link.station_id), index]));
     const currentManualElements = elements
@@ -125,19 +140,52 @@ export class BolCurrentExportService {
       stationCycles.push(cycle);
       cyclesByStation.set(stationId, stationCycles);
     }
+    const segmentsByStation = new Map<string, DecompositionSegment[]>();
+    for (const segment of segmentRows) {
+      const stationId = String(segment.station_id);
+      if (Number(segment.bol_version) !== versionByStation.get(stationId)) continue;
+      const stationSegments = segmentsByStation.get(stationId) ?? [];
+      stationSegments.push(segment);
+      segmentsByStation.set(stationId, stationSegments);
+    }
 
     const actionsByStation = new Map<string, BolAction[]>();
+    const machineDetails: MachineDetailRow[] = [];
     for (const stationId of stationIds) {
       const stationElements = currentManualElements.filter((element) =>
         String(element.station_id) === stationId);
       const stationCycles = cyclesByStation.get(stationId) ?? [];
+      const stationSegments = segmentsByStation.get(stationId) ?? [];
+      const link = linkByStation.get(stationId)!;
+      const station = stationById.get(stationId)!;
+      const cycleNoById = new Map(stationCycles.map((cycle) => [String(cycle.cycle_id), Number(cycle.cycle_no)]));
+      for (const element of stationElements) {
+        const detail = machineDetailFromElement({
+          stationCode: String(link.station_code_snapshot || station.station_code),
+          stationName: String(link.station_name_snapshot || station.name),
+          cycleNo: cycleNoById.get(String(element.cycle_id)) ?? null,
+          element,
+        });
+        if (detail) machineDetails.push(detail);
+      }
       const actions: BolAction[] = [];
-      if (stationCycles.length) {
-        const aggregation = aggregateCycleElements(
-          stationElements.map((element) => ({ ...element, std_time: standardTime(element) })),
-          stationCycles,
-          templateActions,
-        );
+      const metricElements = stationElements.map((element) => ({
+        ...element,
+        std_time: standardTime(element),
+      }));
+      const segmented = aggregateStationSegments(
+        stationCycles, metricElements, templateActions, stationSegments,
+      );
+      if (segmented) {
+        for (const element of segmented.actions) {
+          actions.push({
+            description: `${element.is_cycle_variation ? '【循环变体】' : ''}${String(element.desc ?? '')}`,
+            timeBucket: resolveBucket(String(element.type ?? '')),
+            standardTime: Number(element.std_time),
+          });
+        }
+      } else if (stationCycles.length) {
+        const aggregation = aggregateCycleElements(metricElements, stationCycles, templateActions);
         for (const element of aggregation.actions) {
           actions.push({
             description: `${element.is_cycle_variation ? '【循环变体】' : ''}${String(element.desc ?? '')}`,
@@ -146,7 +194,7 @@ export class BolCurrentExportService {
           });
         }
       } else {
-        for (const element of elementsWithPeriodicUnitTime(stationElements, stationCycles)) {
+        for (const element of elementsWithPeriodicUnitTime(metricElements, stationCycles)) {
           actions.push({
             description: String(element.desc ?? ''),
             timeBucket: resolveBucket(String(element.type ?? '')),
@@ -169,7 +217,7 @@ export class BolCurrentExportService {
     const projectNumber = String(task.project_no_snapshot || line?.product_project || '').trim();
     const cmcRows = projectNumber && !['待补充', '-'].includes(projectNumber)
       ? await this.ds.query(
-        `SELECT TOP 1 program_number, program_description, customer, program_phase, topline_status, irs_location
+        `SELECT TOP 1 program_number, program_description, customer, topline_status, irs_location
          FROM CMC.dbo.cbco_records
          WHERE program_number = @0
          ORDER BY year DESC, id DESC`,
@@ -178,7 +226,6 @@ export class BolCurrentExportService {
         program_number: string | null;
         program_description: string | null;
         customer: string | null;
-        program_phase: string | null;
         topline_status: string | null;
         irs_location: string | null;
       }>
@@ -198,9 +245,10 @@ export class BolCurrentExportService {
       programType: String(cmcProject?.topline_status ?? ''),
       customer: String(cmcProject?.customer ?? ''),
       programId: String(cmcProject?.program_number ?? ''),
-      status: String(cmcProject?.program_phase ?? ''),
+      status: String(cmcProject?.topline_status ?? ''),
       customerLocation: String(cmcProject?.irs_location ?? ''),
       stations,
+      machineDetails,
     });
     return {
       buffer,

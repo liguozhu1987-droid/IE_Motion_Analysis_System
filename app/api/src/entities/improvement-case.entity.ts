@@ -89,6 +89,11 @@ export class ImprovementCase {
   /** 复测前后 CT（系统回填） */
   @Column({ type: 'decimal', precision: 10, scale: 2, nullable: true }) before_ct: number | null;
   @Column({ type: 'decimal', precision: 10, scale: 2, nullable: true }) after_ct: number | null;
+  /** 产线改善对比中的人工确认后版号与要素映射快照；不代表 Case 节省可累加到工位净 ΔCT */
+  @Column({ type: 'int', nullable: true }) after_bol_version: number | null;
+  @Column({ type: 'text', nullable: true }) element_mapping_json: string | null;
+  @Column({ length: 32, nullable: true }) attribution_confirmed_by: string | null;
+  @Column({ type: 'datetime', nullable: true }) attribution_confirmed_at: Date | null;
   /** actual_save_s - est_save_s */
   @Column({ type: 'decimal', precision: 10, scale: 2, nullable: true }) effect_gap: number | null;
   /** actual_save_s / est_save_s */

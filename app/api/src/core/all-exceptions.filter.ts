@@ -12,6 +12,18 @@ const STATUS_TITLE: Record<number, string> = {
   429: '请求过于频繁',
 };
 
+function missingLineBalancePlanTable(exception: unknown): string | null {
+  if (!(exception instanceof Error)) return null;
+  const databaseError = exception as Error & { driverError?: { message?: unknown } };
+  const messages = [databaseError.message, databaseError.driverError?.message]
+    .filter((message): message is string => typeof message === 'string');
+  for (const message of messages) {
+    const match = /Invalid object name ['"]((?:dbo\.)?t_line_balance_plan(?:_op|_item|_dependency)?)['"]/i.exec(message);
+    if (match) return match[1];
+  }
+  return null;
+}
+
 /** 全局异常过滤器：统一错误体 { title, status, detail, request_id }（与 MVP 口径一致） */
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
@@ -26,6 +38,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
     let title = '服务器内部错误';
     let detail = '';
+    let planningSchemaUnavailable = false;
     const payload: Record<string, unknown> = {};
 
     if (exception instanceof HttpException) {
@@ -48,11 +61,22 @@ export class AllExceptionsFilter implements ExceptionFilter {
         if (typeof b.hint === 'string') payload.hint = b.hint;
       }
     } else if (exception instanceof Error) {
-      detail = exception.message;
-      this.log.error(`[${requestId}] ${exception.stack}`);
+      const missingTable = missingLineBalancePlanTable(exception);
+      if (missingTable) {
+        status = HttpStatus.SERVICE_UNAVAILABLE;
+        title = '产线平衡规划暂不可用';
+        detail = `当前 API 连接的数据库缺少规划表 ${missingTable}。请确认数据库目标，并按项目迁移流程升级数据库后重试。`;
+        planningSchemaUnavailable = true;
+      } else {
+        detail = exception.message;
+        this.log.error(`[${requestId}] ${exception.stack}`);
+      }
     }
 
-    if (status >= 500) this.log.error(`[${requestId}] ${(exception as Error)?.message}`);
+    if (status >= 500) {
+      if (planningSchemaUnavailable) this.log.warn(`[${requestId}] 产线平衡规划表未部署`);
+      else this.log.error(`[${requestId}] ${(exception as Error)?.message}`);
+    }
     res.status(status).json({ title, status, detail, ...payload, request_id: requestId });
   }
 }

@@ -1,9 +1,10 @@
-import { Controller, Get, Param, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
 import { CompareService } from './compare.service';
 import { StationsService } from '../stations/stations.service';
 import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { CurrentUser } from '../../rbac/current-user.decorator';
 import { AuthUser } from '../../auth/auth-user.interface';
+import { LineScenarioRequestDto } from './line-scenario.dto';
 
 /**
  * 对比接口（MVP routes.js /api/stations/:id/compare、/compare/report 平移）。
@@ -30,5 +31,26 @@ export class CompareController {
   async report(@Param('id') id: string, @CurrentUser() user: AuthUser, @Query('v1') v1?: string, @Query('v2') v2?: string, @Query('task_id') taskId?: string, @Query('source') source?: string) {
     await this.stations.assertReadableInTask(id, user, taskId);
     return this.compare.buildCompareReport(id, { v1, v2, task_id: taskId, source });
+  }
+
+  @Get('line-options')
+  @RequirePermission('compare:read')
+  async lineOptions(@Param('id') id: string, @CurrentUser() user: AuthUser, @Query('task_id') taskId?: string) {
+    if (!taskId) throw new BadRequestException('产线场景比较必须指定 task_id');
+    await this.stations.assertReadableInTask(id, user, taskId);
+    return this.compare.lineScenarioOptions(id, taskId, user);
+  }
+
+  @Post('line-scenario')
+  @RequirePermission('compare:read')
+  async lineScenario(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthUser,
+    @Query('task_id') taskId: string | undefined,
+    @Body() input: LineScenarioRequestDto,
+  ) {
+    if (!taskId) throw new BadRequestException('产线场景比较必须指定 task_id');
+    await this.stations.assertReadableInTask(id, user, taskId);
+    return this.compare.buildLineScenario(id, taskId, input, user);
   }
 }

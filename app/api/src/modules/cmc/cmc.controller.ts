@@ -117,11 +117,11 @@ export class CmcController {
   async lineProjects(@Param('lineId') lineId: string) {
     if (!/^\d+$/.test(lineId)) throw new BadRequestException('CMC 产线 ID 须为数字');
     const rows = (await this.ds.query(
-      `SELECT t.program_number, t.program_description, t.customer, t.program_phase, t.product_group,
+      `SELECT t.program_number, t.program_description, t.customer, t.program_phase, t.product_group, t.typ_of_roof,
               t.ct_standard, t.allocation_ratio
        FROM (
          SELECT a.program_number, a.ct_standard, a.allocation_ratio,
-                c.program_description, c.customer, c.program_phase, c.product_group,
+                c.program_description, c.customer, c.program_phase, c.product_group, c.typ_of_roof,
                 ROW_NUMBER() OVER (PARTITION BY a.program_number ORDER BY c.year DESC, c.id DESC) AS rn
          FROM CMC.dbo.project_line_allocations a
          LEFT JOIN CMC.dbo.cbco_records c ON c.program_number = a.program_number
@@ -136,6 +136,7 @@ export class CmcController {
       customer: r.customer ?? null,
       phase: r.program_phase ?? null,
       product_group: r.product_group ?? null,
+      typ_of_roof: r.typ_of_roof ?? null,
       ct_standard: r.ct_standard ?? null,
       allocation_ratio: r.allocation_ratio ?? null,
     }));

@@ -53,19 +53,19 @@ function makeModel(withFocus = true, task = null, resolver = undefined) {
     el({ id: 'S2-E1', seq: 1, st: 3.10, type: '检查', va: 'RNVA', desc: '目检外观' }),
     el({ id: 'S2-E2', seq: 2, st: 1.40, type: '走动', va: 'NVA', desc: '走动取料' }),
   ];
-  const mk = (id, name, list, ct, buckets, focusIds) => ({
-    stationId: id, stationName: name, version: 1,
+  const mk = (id, code, name, list, ct, buckets, focusIds) => ({
+    stationId: id, stationCode: code, stationName: name, version: 1,
     elements: list, classified: list, active: list.filter((x) => Number(x.outlier_flag) === 0),
     metrics: { ct, tt: 60, element_count: list.filter((x) => !x.outlier_flag).length,
       va: 2.3, rnva: 1.2, nva: 1.3, va_pct: 47.9, nva_pct: 27.1, outlier_count: 1, outlier_s: 9.99 },
-    wastes: [], buckets, focusIds: new Set(focusIds), isBottleneck: id === 'L01-ST01',
+    wastes: [], buckets, focusIds: new Set(focusIds), isBottleneck: id === '65d49b6d85eb4661b1f73de3c88ed09c',
     fallbackPct: 0,
   });
   const stations = [
-    mk('L01-ST01', '前保险杠预装', e1, 4.80,
+    mk('65d49b6d85eb4661b1f73de3c88ed09c', 'L01-ST01', '前保险杠预装', e1, 4.80,
       { manual: 2.30, machine: 1.20, walk: 0.80, wait: 0.50 }, ['S1-E2', 'S1-E4']),
     // focusIds 必须与 04 表行一一对应：本例焦点只落在 ST01
-    mk('L01-ST02', '后保险杠预装', e2, 4.50,
+    mk('station-internal-id-2', 'L01-ST02', '后保险杠预装', e2, 4.50,
       { manual: 3.10, machine: 0, walk: 1.40, wait: 0 }, []),
   ];
   stations[1].unobservedTemplateActions = [{
@@ -76,9 +76,9 @@ function makeModel(withFocus = true, task = null, resolver = undefined) {
     missing_cycle_numbers: [1, 2, 3], outlier_cycle_numbers: [],
   }];
   const focus = [
-    { elementId: 'S1-E2', stationId: 'L01-ST01', seq: 2, desc: '设备自动压合', vaLabel: '必要非增值(RNVA)',
+    { elementId: 'S1-E2', stationId: '65d49b6d85eb4661b1f73de3c88ed09c', seq: 2, desc: '设备自动压合', vaLabel: '必要非增值(RNVA)',
       stdTime: 1.20, waste: '等待', ecrs: '重排', measure: '重叠内外时间（人机并行）', compressible: 0.6, potential: 0.6, ctPct: 25 },
-    { elementId: 'S1-E4', stationId: 'L01-ST01', seq: 4, desc: '等待设备复位', vaLabel: '非增值(NVA)',
+    { elementId: 'S1-E4', stationId: '65d49b6d85eb4661b1f73de3c88ed09c', seq: 4, desc: '等待设备复位', vaLabel: '非增值(NVA)',
       stdTime: 0.50, waste: '等待', ecrs: '取消', measure: '快换/SMED 缩短换型等待', compressible: 0.25, potential: 0.25, ctPct: 10.4 },
   ];
   return {
@@ -152,6 +152,58 @@ async function main() {
   });
 
   const sheet = (name) => wb.getWorksheet(name);
+
+  const withMachineDetails = makeModel(true);
+  withMachineDetails.machineDetails = [{
+    stationCode: 'L01-ST01',
+    stationName: '测试工位',
+    cycleNo: 1,
+    seq: 2,
+    personType: '等待',
+    personDescription: '等待设备完成',
+    waitMode: 'free_to_leave',
+    machineDescription: '设备压合',
+    machineStartMs: 1100,
+    machineEndMs: 2350,
+  }];
+  const machineWb = new ExcelJS.Workbook();
+  await machineWb.xlsx.load(await buildWorkbook(withMachineDetails));
+  ok('设备并行明细作为独立页签输出，不改变 CT/四桶汇总', () => {
+    assert.deepEqual(machineWb.worksheets.map((item) => item.name), [
+      ...SHEETS.slice(0, 7), '07_设备并行明细', SHEETS[7],
+    ]);
+    const details = machineWb.getWorksheet('07_设备并行明细');
+    assert.equal(details.getCell('A6').value, 'L01-ST01');
+    assert.equal(details.getCell('C6').value, 1);
+    assert.equal(details.getCell('F6').value, '等待设备完成');
+    assert.equal(details.getCell('G6').value, '可离岗');
+    assert.equal(details.getCell('H6').value, '设备压合');
+    assert.equal(details.getCell('I6').value, 1.1);
+    assert.equal(details.getCell('J6').value, 2.35);
+    assert.equal(details.getCell('K6').value, 1.25);
+    assert.equal(details.getCell('E3').value, 1.25);
+    assert.equal(
+      machineWb.getWorksheet('01_工位汇总').getCell(5, 5).value,
+      wb.getWorksheet('01_工位汇总').getCell(5, 5).value,
+    );
+    assert.equal(
+      machineWb.getWorksheet('03_增值非增值分析').getCell(5, 6).value,
+      wb.getWorksheet('03_增值非增值分析').getCell(5, 6).value,
+    );
+  });
+
+  ok('可见工位编码列输出 station_code，不泄漏内部 station_id', () => {
+    const internalId = '65d49b6d85eb4661b1f73de3c88ed09c';
+    for (const ws of wb.worksheets) {
+      ws.eachRow((row) => row.eachCell((cell) => {
+        assert.ok(!String(cell.value ?? '').includes(internalId), `内部 ID 出现在 ${ws.name}`);
+      }));
+    }
+    for (const name of ['01_工位汇总', '02_动作分解', '03_增值非增值分析', '04_动作分析']) {
+      assert.equal(sheet(name).getCell(5, 1).value, 'L01-ST01', `${name} 工位编码`);
+    }
+    assert.equal(sheet('02_动作分解').getCell(12, 1).value, 'L01-ST02', '未观测模板动作工位编码');
+  });
 
   ok('01 表 14 列、合计行 ΣCT 与封面一致', () => {
     const ws = sheet('01_工位汇总');
@@ -374,6 +426,8 @@ async function main() {
     assert.ok(text.includes('3 件合格产量'));
     assert.ok(text.includes('单件实测CT 10s'));
     assert.ok(text.includes('装配变化描述'));
+    assert.ok(text.includes('工位 L01-ST01 循环样本'));
+    assert.ok(!text.includes('65d49b6d85eb4661b1f73de3c88ed09c'));
     assert.ok(text.includes('modified Z-score'));
     assert.ok(text.includes('异常动作时间区间并集'));
   });
@@ -389,15 +443,15 @@ async function main() {
 
   const observationModel = makeModel(false);
   observationModel.stations[0].cycleObservations = [
-    { elementId: 'S1-E1', stationId: 'L01-ST01', segmentNo: 1, segmentName: '左侧焊接', cycleNo: 1, cycleStartS: 0, cycleEndS: 10,
+    { elementId: 'S1-E1', stationId: '65d49b6d85eb4661b1f73de3c88ed09c', segmentNo: 1, segmentName: '左侧焊接', cycleNo: 1, cycleStartS: 0, cycleEndS: 10,
       cycleDurationS: 10, cycleStatus: '正常', includedInStats: true, goodQty: 1, cycleReason: null,
       seq: 1, actionStartS: 0.5, actionDurS: 2.3, hand: 'R', type: '装配', desc: '装配外壳于工装',
       outlierLabel: '', outlierReason: null },
-    { elementId: 'S1-E2', stationId: 'L01-ST01', segmentNo: 1, segmentName: '左侧焊接', cycleNo: 1, cycleStartS: 0, cycleEndS: 10,
+    { elementId: 'S1-E2', stationId: '65d49b6d85eb4661b1f73de3c88ed09c', segmentNo: 1, segmentName: '左侧焊接', cycleNo: 1, cycleStartS: 0, cycleEndS: 10,
       cycleDurationS: 10, cycleStatus: '正常', includedInStats: true, goodQty: 1, cycleReason: null,
       seq: 2, actionStartS: 3.1, actionDurS: 1.2, hand: 'R', type: '机器自动', desc: '设备自动压合',
       outlierLabel: '人工异常', outlierReason: '读数异常' },
-    { elementId: 'S1-E3', stationId: 'L01-ST01', segmentNo: 2, segmentName: '右侧焊接', cycleNo: 2, cycleStartS: 10, cycleEndS: 25,
+    { elementId: 'S1-E3', stationId: '65d49b6d85eb4661b1f73de3c88ed09c', segmentNo: 2, segmentName: '右侧焊接', cycleNo: 2, cycleStartS: 10, cycleEndS: 25,
       cycleDurationS: 15, cycleStatus: '异常(abnormal)', includedInStats: false, goodQty: 1,
       cycleReason: '换料停顿', seq: 3, actionStartS: 12, actionDurS: 4, hand: 'R', type: '移物',
       desc: '移物料架至工位', outlierLabel: '非标准循环(abnormal)', outlierReason: '换料停顿' },
@@ -410,6 +464,7 @@ async function main() {
     assert.ok(ws, '缺少 05_循环观测明细');
     assert.equal(ws.getRow(4).values.length - 1, 18);
     assert.equal(ws.getCell(5, 1).value, 'L01-ST01');
+    assert.notEqual(ws.getCell(5, 1).value, observationModel.stations[0].stationId);
     assert.equal(Number(ws.getCell(5, 3).value), 0);
     assert.equal(Number(ws.getCell(5, 4).value), 10);
     assert.equal(Number(ws.getCell(5, 5).value), 10);
@@ -428,10 +483,10 @@ async function main() {
 
   const segmentModel = makeModel(false);
   segmentModel.stations[0].workSegments = [
-    { stationId: 'L01-ST01', segmentId: 'seg-left', segmentNo: 1, segmentName: '左侧焊接',
+    { stationId: '65d49b6d85eb4661b1f73de3c88ed09c', segmentId: 'seg-left', segmentNo: 1, segmentName: '左侧焊接',
       segmentKind: 'per_batch', includeInCt: true, actionCount: 8, sampleCount: 10, totalGoodQty: 10,
       averageBatchCt: 80, observedCtAverage: 8, standardCtAverage: 7.5, cv: 0.1 },
-    { stationId: 'L01-ST01', segmentId: 'seg-right', segmentNo: 2, segmentName: '右侧焊接',
+    { stationId: '65d49b6d85eb4661b1f73de3c88ed09c', segmentId: 'seg-right', segmentNo: 2, segmentName: '右侧焊接',
       segmentKind: 'per_batch', includeInCt: true, actionCount: 6, sampleCount: 10, totalGoodQty: 10,
       averageBatchCt: 60, observedCtAverage: 6, standardCtAverage: 5.5, cv: 0.2 },
   ];
@@ -440,6 +495,7 @@ async function main() {
   await segmentWb.xlsx.load(segmentBuffer);
   ok('06 表保留多段动作数和各段独立样本口径', () => {
     const ws = segmentWb.getWorksheet('06_作业段汇总');
+    assert.equal(ws.getCell(5, 1).value, 'L01-ST01');
     assert.equal(ws.getCell(5, 4).value, '左侧焊接');
     assert.equal(ws.getCell(5, 7).value, 8);
     assert.equal(ws.getCell(5, 8).value, 10);
@@ -457,6 +513,7 @@ async function main() {
     assert.equal(stdCycleWb.worksheets[0].name, '标准循环');
     const ws = stdCycleWb.getWorksheet('标准循环');
     assert.equal(ws.getRow(4).values.length - 1, 17);
+    assert.equal(ws.getCell(5, 1).value, 'L01-ST01');
     assert.equal(ws.getCell(5, 7).value, '装配外壳于工装');
     let hasOutlier = false;
     ws.eachRow({ includeEmpty: false }, (row, rowNumber) => {

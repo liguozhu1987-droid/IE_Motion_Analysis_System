@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, ApiError, type Improvement, type LineAnalysis, type Station, type TaskDetail, type TaskMember, type TaskMemberCandidate, type TaskStationCandidate, type TaskStationLink } from '../api';
+import { api, ApiError, type Improvement, type LineAnalysis, type LineBalancePlanBundle, type Station, type TaskDetail, type TaskMember, type TaskMemberCandidate, type TaskStationCandidate, type TaskStationLink } from '../api';
 import { useAuth } from '../auth';
 import BatchExportDialog from '../components/BatchExportDialog';
 import CreateStationWizard from '../components/CreateStationWizard';
 import VaAnalysisExportDialog from '../components/VaAnalysisExportDialog';
+import TaskLineBalancePanel from '../components/TaskLineBalancePanel';
+import LineBalancePlanCharts from '../components/LineBalancePlanCharts';
 import SelectMenu from '../components/SelectMenu';
 import { setCurrentTaskId } from '../taskContext';
 
@@ -33,6 +35,11 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
   const canReadImprovements = can('suggestion:generate');
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [lineAnalysis, setLineAnalysis] = useState<LineAnalysis | null>(null);
+  const [lineAnalysisLoading, setLineAnalysisLoading] = useState(false);
+  const [lineAnalysisError, setLineAnalysisError] = useState<string | null>(null);
+  const [publishedPlan, setPublishedPlan] = useState<LineBalancePlanBundle | null>(null);
+  const [planningLoading, setPlanningLoading] = useState(false);
+  const [planningError, setPlanningError] = useState<string | null>(null);
   const [progress, setProgress] = useState<Record<string, Progress>>({});
   const [trackedImprovements, setTrackedImprovements] = useState<Improvement[]>([]);
   const [improvementsLoading, setImprovementsLoading] = useState(false);
@@ -116,8 +123,15 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
     return () => { alive = false; };
   }, [taskId, detail?.can_manage_task, canWrite]);
   useEffect(() => {
-    if (!detail) { setLineAnalysis(null); return; }
+    if (!detail) {
+      setLineAnalysis(null);
+      setLineAnalysisLoading(false);
+      setLineAnalysisError(null);
+      return;
+    }
     let alive = true;
+    setLineAnalysisLoading(true);
+    setLineAnalysisError(null);
     api.lineAnalysis(detail.line_id, taskId)
       .then((result) => { if (alive) setLineAnalysis(result); })
       .catch((err: Error) => {
@@ -126,8 +140,44 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
           setLineAnalysis(null);
           return;
         }
-        setError(`任务分析汇总加载失败：${err.message}`);
-      });
+        setLineAnalysisError(err.message);
+      })
+      .finally(() => { if (alive) setLineAnalysisLoading(false); });
+    return () => { alive = false; };
+  }, [detail, taskId]);
+
+  useEffect(() => {
+    if (!detail) {
+      setPublishedPlan(null);
+      setPlanningError(null);
+      return;
+    }
+    let alive = true;
+    setPlanningLoading(true);
+    setPlanningError(null);
+    api.lineBalancePlans(taskId)
+      .then(async (result) => {
+        const latestPublished = result.items
+          .filter((plan) => plan.status === 'published')
+          .sort((a, b) => String(b.published_at ?? '').localeCompare(String(a.published_at ?? '')))[0];
+        if (!latestPublished) {
+          if (alive) {
+            setPublishedPlan(null);
+          }
+          return;
+        }
+        const plan = await api.lineBalancePlan(taskId, latestPublished.plan_id);
+        if (alive) {
+          setPublishedPlan(plan);
+        }
+      })
+      .catch((cause: unknown) => {
+        if (alive) {
+          setPublishedPlan(null);
+          setPlanningError(cause instanceof ApiError ? cause.message : cause instanceof Error ? cause.message : String(cause));
+        }
+      })
+      .finally(() => { if (alive) setPlanningLoading(false); });
     return () => { alive = false; };
   }, [detail, taskId]);
 
@@ -387,6 +437,9 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
         </div>
         <div className="task-head-actions">
           <a className="btn ghost sm" href="#/tasks">返回任务列表</a>
+          {can('compare:read') && detail.stations.some((station) => station.membership_status === 'active') && (
+            <a className="btn primary sm" href={`#/task-compare/${encodeURIComponent(taskId)}`}>产线改善对比</a>
+          )}
           <button className="btn sm" onClick={() => setShowExport(true)}>系统多表分析导出</button>
           <button className="btn sm" onClick={() => setShowStandardCycleExport(true)}>标准循环导出</button>
           {canReadImprovements && (
@@ -534,7 +587,7 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
                             {revision.bol_version === link.bol_version
                               ? ' · 当前分析依据'
                               : revision.element_source !== 'mixed'
-                                && canOperateTask && ['draft', 'active'].includes(detail.status)
+                                && canOperateTask && detail.status === 'draft'
                                 ? <button
                                     type="button"
                                     className="task-revision-select"
@@ -576,6 +629,49 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
             })}
           </div>
         )}
+      </section>
+
+      <section className="task-card task-line-balance-views">
+        <div className="task-list-head">
+          <div>
+            <h2>产线平衡视图</h2>
+            <p className="muted">有已发布规划时显示人员、工位规划图；旧版实际人员/工位图暂时隐藏。</p>
+          </div>
+          <div className="task-head-actions">
+            <a className="btn sm" href={`#/line-balance-plan/${encodeURIComponent(taskId)}`}>打开规划方案</a>
+          </div>
+        </div>
+        {planningError ? (
+          <div className="task-error-inline" role="alert">规划方案加载失败：{planningError}</div>
+        ) : planningLoading && !publishedPlan ? (
+          <p className="muted" role="status">正在检查已发布规划…</p>
+        ) : publishedPlan ? (
+          <div className="task-planning-view">
+            <p className="muted">
+              当前默认规划：{publishedPlan.plan.plan_name} · v{publishedPlan.plan.version_no}
+              {!publishedPlan.source_is_current && ' · 注意：来源动作分解已变化，此方案基于旧快照'}
+            </p>
+            <LineBalancePlanCharts
+              analysis={publishedPlan.analysis}
+              items={publishedPlan.items}
+              stations={publishedPlan.stations}
+              headingLevel={3}
+            />
+          </div>
+        ) : (
+          <div className="task-empty">
+            尚无已发布的产线平衡规划方案。旧版实际人员/工位线平衡图暂不显示；方案发布后将在此展示规划图。
+          </div>
+        )}
+        <TaskLineBalancePanel
+          taskId={taskId}
+          lineId={detail.line_id}
+          taskLinks={detail.stations}
+          initialAnalysis={lineAnalysis}
+          analysisLoading={lineAnalysisLoading}
+          analysisError={lineAnalysisError}
+          showActualCharts={false}
+        />
       </section>
 
       <section className="task-card">

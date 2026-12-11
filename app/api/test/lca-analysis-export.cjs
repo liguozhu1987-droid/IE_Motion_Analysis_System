@@ -266,6 +266,7 @@ async function serviceContract() {
   const repositories = {
     TaskStation: { find: async () => links },
     CycleObservation: { find: async () => [] },
+    DecompositionSegment: { find: async () => [] },
     Station: { find: async () => [
       { station_id: 'station-1', station_code: 'S01', name: '测试工位' },
     ] },

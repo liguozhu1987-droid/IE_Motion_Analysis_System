@@ -2,13 +2,13 @@
  * P3-9 浪费识别校验引擎（独立实现，不 import ai-suggest——边界铁律：
  * 两条 AI 线各自维护校验规则，避免一改全改的耦合）。
  *
- * WV10：多循环只送单一标准循环（基准动作 + 周期作业，时长=样本平均），不再送各循环变体，减少重复输入 Token 与误合并。
+ * WV11：提示词显式携带作业段边界，跨段引用拒绝；多循环仍只送单一标准循环以减少误合并。
  *
  * 输入：LLM 原始条目（数字字段已剥除——铁律②）。
  * 输出：浪费点 + 问题清单条目（数字全部服务端算）。
  *
  * W1 结构与枚举：W1.1 Schema / W1.2 waste_type 动态白名单 / W1.3 seq 引用防幻觉
- *                / W1.4 文本长度 / W1.5 去重
+ *                / W1.4 文本长度 / W1.5 去重 / W1.7 跨作业段引用拒绝
  * W2 业务边界：  W2.1 VA 禁 Eliminate（改善建议不得取消增值动作）
  *                / W2.2 ECRS 枚举 / W2.3 suggestion 长度
  * W3 交叉一致：  W3.1 单要素引用 ≤2 条 / W3.2 批量上界 / W3.3 evidence 非空
@@ -22,14 +22,18 @@ import {
   type WasteEcrsAction,
   type WasteValidationDisposition,
 } from '../../core/rules/ai-waste-validation-policy';
+import { promptSegmentKey } from '../elements/segment-prompt';
 
-export const WASTE_PROMPT_VERSION = 'WV10';
+export const WASTE_PROMPT_VERSION = 'WV11';
 export const WASTE_NEEDS_CONFIRMATION = '待现场确认';
 
 /** 动态白名单入参 */
 export interface WasteCheckContext {
   /** 当前版本 active 要素（seq → element 映射的来源） */
-  elements: { seq: number; type: string; va_class: string; dur_s: number; std_time: number; desc: string }[];
+  elements: {
+    seq: number; type: string; va_class: string; dur_s: number; std_time: number; desc: string;
+    segment_id?: string | null; segment_no?: number | null; segment_name?: string | null;
+  }[];
   ct: number;
   wasteWhitelist: string[];
   /** WV4：要求严格契约、完整分析与全部正常要素覆盖 */
@@ -283,7 +287,7 @@ export function checkWastePayload(
       measure_status: '待现场确认，不拟定措施',
     });
   };
-  const bySeq = new Map<number, { seq: number; va_class: string; std_time: number }>(
+  const bySeq = new Map<number, WasteCheckContext['elements'][number]>(
     ctx.elements.map((e) => [e.seq, e]),
   );
   const outlierSeqs = new Set((ctx.outliers ?? []).map((item) => Number(item.seq)));
@@ -333,6 +337,10 @@ export function checkWastePayload(
         ? `浪费点「${wt}」引用异常点 seq：${anomalies.join(',')}`
         : `浪费点「${wt}」引用不存在或不属于当前来源线的 seq：${invalidSeqs.join(',')}`);
       if (strict) continue;
+    }
+    if (new Set(seqs.map((seq) => promptSegmentKey(bySeq.get(seq)!))).size > 1) {
+      block('W1', 'W1.7', `浪费点「${wt}」跨作业段引用，序号 ${seqs.join(',')} 必须拆分为段内条目`, itemTrace);
+      continue;
     }
     // W1.4 evidence 长度
     const evidence = String(f.evidence).trim().slice(0, 250);
@@ -434,6 +442,10 @@ export function checkWastePayload(
         ? `问题「${wt}」引用异常点 seq：${anomalies.join(',')}`
         : `问题「${wt}」引用不存在或不属于当前来源线的 seq：${invalidSeqs.join(',')}`);
       if (strict) continue;
+    }
+    if (new Set(seqs.map((seq) => promptSegmentKey(bySeq.get(seq)!))).size > 1) {
+      block('W1', 'W1.7', `问题「${wt}」跨作业段引用，序号 ${seqs.join(',')} 必须拆分为段内条目`, itemTrace);
+      continue;
     }
     // W1.4 文本：problem/suggestion ≥8 字 ≤200
     const problem = String(it.problem).trim().slice(0, 250);

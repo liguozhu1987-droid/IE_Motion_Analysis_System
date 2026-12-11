@@ -69,7 +69,62 @@ const stationResult = aggregateStationSegments(
 assert.equal(stationResult.actions.length, 14);
 assert.equal(stationResult.standard_ct_average, 14);
 assert.deepEqual(stationResult.segments.map((segment) => segment.metrics.sample_count), [10, 10]);
+assert.deepEqual(stationResult.actions.map((action) => action.seq), Array.from({ length: 14 }, (_, index) => index + 1));
+assert.deepEqual(stationResult.actions.map((action) => action.segment_seq), [
+  1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6,
+]);
+assert.deepEqual(stationResult.segments.flatMap((segment) => segment.actions.map((action) => action.seq)),
+  Array.from({ length: 14 }, (_, index) => index + 1));
+assert.deepEqual(stationResult.segments.flatMap((segment) => segment.actions.map((action) => action.segment_seq)),
+  [1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6]);
 assert.equal(aggregateStationSegments([], [], [], []), null);
+
+const variedLeft = makeSegment('varied-left', 1, '左段', 'VL', 1);
+const variedRight = makeSegment('varied-right', 2, '右段', 'VR', 1);
+const variedCycles = [
+  ...variedLeft.cycles.slice(0, 3),
+  variedRight.cycles[0],
+];
+const variedElements = [
+  ...variedLeft.elements.slice(0, 3),
+  {
+    ...variedLeft.elements[2],
+    element_id: 'varied-left-extra',
+    cycle_action_key: 'VL-extra',
+    seq: 2,
+    start_ms: variedLeft.cycles[2].start_ms + 500,
+    desc: '第三循环新增动作',
+  },
+  variedRight.elements[0],
+];
+const variedStation = aggregateStationSegments(variedCycles, variedElements, [], [
+  {
+    segment_id: 'varied-left',
+    segment_no: 1,
+    segment_name: '左段',
+    segment_kind: 'per_piece',
+    include_in_ct: true,
+  },
+  {
+    segment_id: 'varied-right',
+    segment_no: 2,
+    segment_name: '右段',
+    segment_kind: 'per_piece',
+    include_in_ct: true,
+  },
+]);
+assert.deepEqual(variedStation.actions.map((action) => action.seq), [1, 2, 3]);
+assert.deepEqual(variedStation.actions.map((action) => action.segment_seq), [1, 2, 1]);
+const additionalVariation = variedStation.variations.find((variation) => variation.kind === 'additional');
+assert.equal(additionalVariation.analysis_seq, 2);
+assert.equal(additionalVariation.sample_seq, 2);
+assert.equal(additionalVariation.segment_no, 1);
+assert.equal(
+  variedStation.segments[0].action_aggregation.variations.find(
+    (variation) => variation.kind === 'additional',
+  ).analysis_seq,
+  2,
+);
 
 const excluded = aggregateWorkSegments([
   { ...makeSegment('included', 1, '主作业', 'A', 1) },

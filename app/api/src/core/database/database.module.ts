@@ -44,6 +44,10 @@ import { AiWasteKb } from '../../modules/ai-waste/entities/ai-waste-kb.entity';
 import { AiWasteAnalysisSet } from '../../modules/ai-waste/entities/ai-waste-analysis-set.entity';
 import { AiWasteAnalysisItem } from '../../modules/ai-waste/entities/ai-waste-analysis-item.entity';
 import { SystemFeedback } from '../../modules/system-feedback/system-feedback.entity';
+import { LineBalancePlan } from '../../entities/line-balance-plan.entity';
+import { LineBalancePlanOp } from '../../entities/line-balance-plan-op.entity';
+import { LineBalancePlanItem } from '../../entities/line-balance-plan-item.entity';
+import { LineBalancePlanDependency } from '../../entities/line-balance-plan-dependency.entity';
 
 /**
  * 全部实体必须显式列出而非 glob 路径：
@@ -60,7 +64,7 @@ export const ENTITIES = [
   SsoUser, SsoUserMap,
   AiCustomDict, AiFeedbackPattern, AiLlmProfile, AiSetting, AiSuggestionBatch, AiSuggestion,
   AiWasteBatch, AiWasteFinding, AiWasteIssue, AiWasteKb, AiWasteAnalysisSet, AiWasteAnalysisItem,
-  SystemFeedback,
+  SystemFeedback, LineBalancePlan, LineBalancePlanOp, LineBalancePlanItem, LineBalancePlanDependency,
 ] as const;
 
 /** 双数据源：DB_TYPE=mssql（SQL Server 生产）/ sqlite（开发演示）。

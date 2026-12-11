@@ -141,7 +141,8 @@ main.container-wide { padding: 6px 10px 8px; }
 /* ---- 主区：监看区（左，宽度=画面比例实测）｜属性检查器（右，常驻内部滚动）---- */
 .wb-main {
   position: relative; /* v3.19：检查器折叠时的悬浮展开按钮挂此定位 */
-  flex: 1 1 auto; min-height: 0; min-width: 0;
+  flex: 1 1 0; /* 检查器内容在内部滚动，不参与主区高度分配 */
+  min-height: 0; min-width: 0;
   display: grid; gap: 12px; align-items: stretch;
   /* 左列宽 = JS 按视频宽高比实测（--wb-stage-w）；让出的宽度全部归检查器（表单更宽） */
   /* v3.15.2: 检查器最小宽度从 344 降至 280（紧凑模式，表单仍可用），视频确保 ≥55% 主区宽度 */
@@ -372,6 +373,24 @@ main.container-wide { padding: 6px 10px 8px; }
 .wb-tsel-foot kbd { margin: 0 1px; }
 .wb-sec { padding: 8px 0 2px; border-top: 1px dashed var(--line); }
 .wb-insp-head + .wb-sec { border-top: none; padding-top: 2px; }
+.wb-machine-toggle { display: flex; align-items: center; gap: 7px; color: var(--ink); font-size: 12px; cursor: pointer; }
+.wb-machine-toggle input, .wb-wait-options input { accent-color: var(--blue); }
+.wb-timecode-error { color: var(--red); font-size: 10px; line-height: 1.3; }
+.wb-machine-fields { display: grid; gap: 7px; margin-top: 7px; }
+.wb-machine-fields[hidden] { display: none; }
+.wb-machine-time { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.wb-machine-copy {
+  justify-self: start; padding: 4px 8px; color: var(--blue); background: var(--blue-bg);
+  border: 1px solid var(--blue-line); border-radius: 6px; cursor: pointer;
+  font: inherit; font-size: 11px;
+}
+.wb-machine-copy:disabled { opacity: .55; cursor: not-allowed; }
+.wb-machine-note { margin: 0; color: var(--ink3); font-size: 10.5px; line-height: 1.4; }
+.wb-wait-set { margin: 8px 0 2px; padding: 0; border: 0; }
+.wb-sd-wait { flex: 1 1 100%; margin-top: 0; }
+.wb-wait-set legend { margin-bottom: 5px; color: var(--ink3); font-size: 11px; }
+.wb-wait-options { display: flex; flex-wrap: wrap; gap: 6px 12px; }
+.wb-wait-options label { display: inline-flex; align-items: center; gap: 5px; color: var(--ink); font-size: 11.5px; cursor: pointer; }
 .wb-reuse-tools { display: flex; align-items: stretch; gap: 6px; min-width: 0; margin: 0 0 8px; }
 .wb-reuse-next {
   flex: 1; min-width: 0; display: grid; grid-template-columns: auto minmax(0, 1fr);
@@ -593,8 +612,7 @@ button.wb-sec-t-sub:hover { text-decoration: underline; }
 .wb-tl::-webkit-scrollbar-track { background: transparent; }
 /* 横向滚动条是浮层（overlay）：给内容留 9px 底距，最后一条轨道不被压住 */
 .wb-tl .timeline { padding-bottom: 9px; }
-/* 清单视图看的是行数，不是轨道：切到清单时让时间线条高一些（一屏约 5 行） */
-.wb-tlstrip-body.is-list { height: clamp(184px, 23vh, 250px); }
+/* 时间线/清单共享同一操作区高度；清单行数通过区域内滚动查看，避免切换时挤压播放器。 */
 .wb-tl .tl-ruler { height: 16px; }
 .wb-tl .tl-row { height: 28px; }
 .wb-tl .tl-label { width: 40px; flex: 0 0 40px; font-size: 11px; }
@@ -602,6 +620,19 @@ button.wb-sec-t-sub:hover { text-decoration: underline; }
 .wb-tl .block { top: 3px; bottom: 3px; border-radius: 0; font-size: 10.5px; }
 .wb-tl .blk-seq { opacity: 0.5; font-variant-numeric: tabular-nums; margin-right: 2px; }
 .wb-tl .playhead { width: 2px; }
+.wb-tl .wb-machine-row .tl-label { color: var(--amber); font-weight: 700; }
+.wb-tl .wb-machine-lane { background: var(--bg); }
+.wb-tl .wb-machine-block {
+  position: absolute; z-index: 2; top: 4px; bottom: 4px; overflow: hidden;
+  padding: 2px 5px; border: 1px solid var(--amber); border-radius: 4px;
+  background: var(--amber-bg); color: var(--ink); font-size: 10px; line-height: 16px;
+  white-space: nowrap; text-overflow: ellipsis; cursor: default;
+}
+.wb-machine-list-cell { min-width: 190px; }
+.wb-machine-list-detail { display: grid; gap: 2px; }
+.wb-machine-list-detail strong { color: var(--ink); font-weight: 600; }
+.wb-machine-list-detail span, .wb-wait-list-detail { color: var(--ink3); font-size: 11px; }
+.wb-wait-list-detail { display: block; }
 
 .wb-list { flex: 1 1 auto; min-height: 0; overflow: auto; }
 .wb-list table { font-size: 12px; }
@@ -901,10 +932,10 @@ input[type="radio"], input[type="checkbox"] { width: auto; flex: 0 0 auto; }
 .wb-cycle-guide-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; padding: 0 9px 8px; }
 .wb-cycle-guide-grid b { color: var(--blue); }
 .wb-cycle-list { display: grid; gap: 6px; }
-/* 每个循环一行主信息：编号/起点/止点/合格件数/状态/纳入实测，模板与跨循环复用收进折叠区 */
+/* 高频的同视频循环复用直接放在循环行；模板操作保留在低频区。 */
 .wb-cycle-row {
   display: grid;
-  grid-template-columns: auto minmax(84px, 104px) minmax(84px, 104px) minmax(76px, 94px) minmax(112px, 138px) auto minmax(150px, 1fr) auto;
+  grid-template-columns: auto minmax(84px, 104px) minmax(84px, 104px) minmax(76px, 94px) minmax(112px, 138px) auto minmax(100px, 1fr) minmax(220px, 1.4fr) auto;
   align-items: end; gap: 6px 8px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px;
   background: var(--bg);
 }
@@ -919,14 +950,18 @@ input[type="radio"], input[type="checkbox"] { width: auto; flex: 0 0 auto; }
 .wb-cycle-check { grid-column: 6; grid-row: 1; display: flex !important; align-self: center; align-items: center; gap: 5px !important; white-space: nowrap; }
 .wb-cycle-check input { width: auto; }
 .wb-cycle-reason { grid-column: 7; }
-.wb-cycle-more-toggle { grid-column: 8; grid-row: 1; align-self: end; justify-self: end; white-space: nowrap; }
+.wb-cycle-reuse-inline { grid-column: 8; display: grid; gap: 2px; min-width: 0; color: var(--ink3); font-size: 11px; }
+.wb-cycle-template-inline { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 6px; min-width: 0; }
+.wb-cycle-template-select { display: grid; gap: 2px; min-width: 0; color: var(--ink3); font-size: 11px; }
+.wb-cycle-template-apply { align-self: end; white-space: nowrap; }
+.wb-cycle-more-toggle { grid-column: 9; grid-row: 1; align-self: end; justify-self: end; white-space: nowrap; }
 .wb-cycle-more-toggle.on { border-color: var(--blue-line); color: var(--blue); }
 .wb-cycle-extra {
   grid-column: 1 / -1;
-  display: grid; grid-template-columns: minmax(140px, 1.1fr) minmax(200px, 1.6fr) auto minmax(150px, 1.1fr);
+  display: grid; grid-template-columns: minmax(160px, 1fr) minmax(180px, 1fr);
   align-items: end; gap: 6px 8px; padding-top: 6px; border-top: 1px dashed var(--line);
 }
-.wb-cycle-extra > label { grid-row: 1; }
+.wb-cycle-extra > label, .wb-cycle-extra > .wb-cycle-template-inline { grid-row: 1; }
 .wb-cycle-override { max-width: 600px; }
 .wb-periodic-list { display: grid; gap: 8px; overflow-x: auto; }
 .wb-periodic-row {
@@ -965,8 +1000,9 @@ input[type="radio"], input[type="checkbox"] { width: auto; flex: 0 0 auto; }
   .wb-cycle-no, .wb-cycle-field, .wb-cycle-check, .wb-cycle-reason, .wb-cycle-more-toggle {
     grid-column: auto; grid-row: auto; justify-self: stretch;
   }
+  .wb-cycle-reuse-inline { grid-column: 1 / -1; }
   .wb-cycle-extra { grid-template-columns: repeat(2, minmax(140px, 1fr)); }
-  .wb-cycle-extra > label { grid-row: auto; }
+  .wb-cycle-extra > label, .wb-cycle-extra > .wb-cycle-template-inline { grid-row: auto; }
 }
 
 /* ================= v3.13 三堂会审落地：批量评定 / 引导文案 / 帧率提示 / 粒度示范 / 版本 Diff ================= */

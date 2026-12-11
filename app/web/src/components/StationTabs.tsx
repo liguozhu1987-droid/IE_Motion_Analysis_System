@@ -3,10 +3,11 @@ interface Props {
   taskId?: string;
   source?: 'manual' | 'ai_assisted';
   active: 'workbench' | 'analysis' | 'compare' | 'ai-suggestions' | 'ai-segment' | 'ai-waste' | 'cases';
+  currentPage?: Props['active'];
 }
 
 /** 工位工作区页签：分解 / AI分解 / 分析 / 对比 / AI建议 / 浪费识别（替代顶栏跳转，保持上下文） */
-export default function StationTabs({ stationId, taskId, source, active }: Props) {
+export default function StationTabs({ stationId, taskId, source, active, currentPage }: Props) {
   /** 按工作流分组：分解 → 分析/识别 → 建议/闭环 → 前后对比 */
   const groups: { key: Props['active']; label: string; perm: string; title: string }[][] = [
     [
@@ -37,7 +38,9 @@ export default function StationTabs({ stationId, taskId, source, active }: Props
                 ...(source && (t.key === 'ai-waste' || t.key === 'ai-suggestions') ? { source } : {}),
               }).toString()}`
               : ''}`}
-              className={active === t.key ? 'on' : ''} title={t.title}>
+              className={active === t.key ? 'on' : ''}
+              aria-current={currentPage === t.key ? 'page' : undefined}
+              title={t.title}>
               {t.label}
             </a>
           ))}

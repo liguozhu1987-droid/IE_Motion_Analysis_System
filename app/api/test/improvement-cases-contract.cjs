@@ -111,6 +111,36 @@ function dbQuery(sql, ...params) {
   }
 }
 
+function insertRetestVersion(taskId, elementId, stdTime) {
+  if (process.env.ISOLATED_HARNESS !== '1' || process.env.DB_TYPE !== 'sqlite' || !process.env.DB_PATH) {
+    throw new Error('复测版本夹具只允许在隔离 SQLite 环境中写入');
+  }
+  const db = new DatabaseSync(process.env.DB_PATH);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    const source = db.prepare(
+      'SELECT tenant_id, station_id, seq, hand, type, [desc], va_class, rating, allowance FROM t_element WHERE element_id = ?',
+    ).get(elementId);
+    if (!source) throw new Error(`未找到 Case 前版要素 ${elementId}`);
+    const afterElementId = `${taskId}-L01-ST01-V2-3`;
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO t_element (
+        element_id, tenant_id, task_id, station_id, seq, start_ms, dur_s, hand, type, [desc],
+        va_class, outlier_flag, source, rating, allowance, std_time, bol_version, activity_kind,
+        frequency_qty, frequency_unit, created_at
+      ) VALUES (?, ?, ?, ?, ?, 6000, ?, ?, ?, ?, ?, 0, 'manual', ?, ?, ?, 2, 'cycle', 1, 'piece', ?)
+    `).run(
+      afterElementId, source.tenant_id, taskId, source.station_id, source.seq, stdTime,
+      source.hand, source.type, '磁吸治具扶住壳体', source.va_class,
+      source.rating, source.allowance, stdTime, now,
+    );
+    return afterElementId;
+  } finally {
+    db.close();
+  }
+}
+
 async function main() {
   const admin = await login('admin');
   ok('admin 登录', admin.status === 200 && typeof admin.data?.accessToken === 'string', admin);
@@ -147,6 +177,31 @@ async function main() {
     },
   });
   ok('写入任务锁定版本要素', submitted.status === 201, submitted);
+
+  const scenarioOptions = await call('GET', `/stations/L01-ST01/compare/line-options?task_id=${encodeURIComponent(taskId)}`, { token });
+  ok('产线场景选项可读', scenarioOptions.status === 200 && scenarioOptions.data?.stations?.length === 1, scenarioOptions);
+  const scenarioRequest = {
+    source: scenarioOptions.data.source,
+    selections: scenarioOptions.data.stations.map((station) => ({
+      station_id: station.station_id,
+      after_version: station.baseline_version,
+    })),
+  };
+  const scenarioFirst = await call('POST', `/stations/L01-ST01/compare/line-scenario?task_id=${encodeURIComponent(taskId)}`, {
+    token,
+    body: scenarioRequest,
+  });
+  const scenarioSecond = await call('POST', `/stations/L01-ST01/compare/line-scenario?task_id=${encodeURIComponent(taskId)}`, {
+    token,
+    body: scenarioRequest,
+  });
+  ok('相同产线场景复进入复用缓存结果',
+    scenarioFirst.status === 201
+      && scenarioSecond.status === 201
+      && scenarioFirst.data?.generated_at === scenarioSecond.data?.generated_at, {
+      first: scenarioFirst.data?.generated_at,
+      second: scenarioSecond.data?.generated_at,
+    });
 
   const taskQuery = `task_id=${encodeURIComponent(taskId)}`;
   const suggestionId = insertAiSuggestion(taskId);
@@ -256,6 +311,12 @@ async function main() {
   });
   ok('采纳成功', accept.status === 200 && accept.data?.status === 'accepted', accept);
   ok('采纳生成执行任务 imp_id', typeof accept.data?.imp_id === 'string' && accept.data.imp_id.length > 0, accept.data?.imp_id);
+  const acceptedImprovement = dbQuery(
+    'SELECT owner FROM t_improvement WHERE case_id = ?',
+    first.case_id,
+  )[0];
+  ok('采纳生成的改善任务默认责任人为当前用户',
+    acceptedImprovement?.owner === 'admin', acceptedImprovement);
 
   const actuals = await call('PATCH', `/improvement-cases/${first.case_id}/actuals`, {
     token,
@@ -275,8 +336,62 @@ async function main() {
       && trackedImprovement?.actual_measure === '增加磁吸治具'
       && trackedImprovement?.actual_save_s === 1.5, trackedImprovement);
 
-  const verify = await call('POST', `/improvement-cases/${first.case_id}/verify`, { token, body: {} });
-  ok('效果验证记录', verify.status === 200 && typeof verify.data?.verified_at === 'string', verify);
+  const beforeElementId = first.element_ids[0];
+  const afterElementId = insertRetestVersion(taskId, beforeElementId, 1.8);
+  const incompleteMapping = await call('PATCH', `/improvement-cases/${first.case_id}/attribution`, {
+    token,
+    body: {
+      after_bol_version: 2,
+      mappings: [{
+        before_element_ids: [],
+        after_element_ids: [afterElementId],
+        change_type: 'added',
+        reason: '测试未覆盖前版要素',
+      }],
+    },
+  });
+  ok('人工映射必须覆盖 Case 的全部前版要素',
+    incompleteMapping.status === 400 && String(incompleteMapping.data?.detail ?? incompleteMapping.data?.message ?? '').includes('尚未处理'), incompleteMapping);
+
+  const duplicateMapping = await call('PATCH', `/improvement-cases/${first.case_id}/attribution`, {
+    token,
+    body: {
+      after_bol_version: 2,
+      mappings: [
+        { before_element_ids: [beforeElementId], after_element_ids: [afterElementId], change_type: 'modified', reason: '' },
+        { before_element_ids: [beforeElementId], after_element_ids: [], change_type: 'removed', reason: '重复前版要素' },
+      ],
+    },
+  });
+  ok('人工映射禁止重复归因同一前版要素',
+    duplicateMapping.status === 400 && String(duplicateMapping.data?.detail ?? duplicateMapping.data?.message ?? '').includes('重复归因'), duplicateMapping);
+
+  const attribution = await call('PATCH', `/improvement-cases/${first.case_id}/attribution`, {
+    token,
+    body: {
+      after_bol_version: 2,
+      mappings: [{
+        before_element_ids: [beforeElementId],
+        after_element_ids: [afterElementId],
+        change_type: 'modified',
+        reason: '磁吸治具替代人工持续扶住',
+      }],
+    },
+  });
+  ok('人工映射保存复测版本和确认快照',
+    attribution.status === 200
+      && attribution.data?.after_bol_version === 2
+      && attribution.data?.element_mappings?.[0]?.change_type === 'modified'
+      && typeof attribution.data?.attribution_confirmed_at === 'string', attribution);
+
+  const verify = await call('POST', `/improvement-cases/${first.case_id}/verify-comparison`, { token, body: {} });
+  ok('对比验证按后版映射要素标准工时回写 Case after_ct',
+    verify.status === 200
+      && verify.data?.after_ct === 1.8
+      && verify.data?.actual_save_s === 1.5
+      && typeof verify.data?.verified_at === 'string', verify);
+  ok('对比验证不改写措施实际节省',
+    verify.data?.actual_save_s === 1.5 && verify.data?.effect_gap === -1, verify);
 
   const idem = await call('POST', `/stations/L01-ST01/cases/from-rule?source=manual&${taskQuery}`, { token });
   ok('重复提升幂等（created=0, skipped>0）',
@@ -298,6 +413,16 @@ async function main() {
     token: viewer.data?.accessToken,
   });
   ok('无 suggestion:generate 角色 403', forbidden.status === 403, forbidden);
+
+  const deleteStation = await call('DELETE', '/stations/L01-ST01', { token });
+  ok('管理员可删除示例工位并清理任务关联',
+    deleteStation.status === 200
+      && deleteStation.data?.cascaded?.taskAssociations >= 1
+      && deleteStation.data?.cascaded?.elements >= 1, deleteStation);
+  ok('删除工位后任务关联和要素已清理',
+    dbQuery('SELECT COUNT(*) AS count FROM t_task_station WHERE station_id = ?', 'L01-ST01')[0]?.count === 0
+      && dbQuery('SELECT COUNT(*) AS count FROM t_element WHERE station_id = ?', 'L01-ST01')[0]?.count === 0,
+    dbQuery('SELECT COUNT(*) AS count FROM t_task_station WHERE station_id = ?', 'L01-ST01'));
 }
 
 main()

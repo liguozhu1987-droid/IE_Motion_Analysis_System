@@ -23,6 +23,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { MotionEntry, MotionGroup } from '../motionStandard';
 import { bumpFreq, freqScore, identifyVerb, loadFreq, matchType, topFreqTypes, visibleHit } from '../typeFreq';
+import { getOverlayPortalTarget } from './portalTarget';
 
 interface Props {
   value: string;
@@ -181,6 +182,7 @@ export default function TypeSelect({ value, groups, classicOptions, byType, onCh
     const onResize = () => place();
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', onResize);
+    document.addEventListener('fullscreenchange', onResize);
     const onDown = (e: MouseEvent) => {
       const t = e.target as Node;
       if (!btnRef.current?.contains(t) && !menuRef.current?.contains(t)) setOpen(false);
@@ -189,6 +191,7 @@ export default function TypeSelect({ value, groups, classicOptions, byType, onCh
     return () => {
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', onResize);
+      document.removeEventListener('fullscreenchange', onResize);
       document.removeEventListener('mousedown', onDown);
     };
   }, [open, place]);
@@ -398,7 +401,7 @@ export default function TypeSelect({ value, groups, classicOptions, byType, onCh
           )}
           <div className="wb-tsel-foot">输入即筛选 · <kbd>↑</kbd><kbd>↓</kbd> 选择 · <kbd>↵</kbd> 选定/录入 · <kbd>Esc</kbd> 关闭</div>
         </div>,
-        document.body,
+        getOverlayPortalTarget(btnRef.current),
       )}
     </div>
   );

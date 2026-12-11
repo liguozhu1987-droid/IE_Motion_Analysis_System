@@ -34,6 +34,7 @@ import { BatchExportModule } from './modules/batch-export/batch-export.module';
 import { TasksModule } from './modules/decomposition-tasks/tasks.module';
 import { TaskScopeModule } from './core/task-scope/task-scope.module';
 import { SystemFeedbackModule } from './modules/system-feedback/system-feedback.module';
+import { LineBalancePlanningModule } from './modules/line-balance-planning/line-balance-planning.module';
 import { TaskScopeInterceptor } from './core/task-scope/task-scope.interceptor';
 import { AllExceptionsFilter } from './core/all-exceptions.filter';
 import { MetricsInterceptor } from './core/metrics.interceptor';
@@ -66,6 +67,7 @@ import { MetricsInterceptor } from './core/metrics.interceptor';
     AiInsightModule,  // v3.53 AI 洞察：诊断/解读纯文案（复用全局 LlmGatewayService + Analysis/Compare）
     BatchExportModule, // v3.61 批量导出（不改库 MVP）：多工位 6-sheet XLSX，四类时间/焦点/三级校验
     TasksModule,       // Phase 2 分解任务：任务号 DT-{YYYY}-{NNN} / 工位锁定版本 / 基线要素复制
+    LineBalancePlanningModule, // 独立的任务级产线平衡规划方案
     TaskScopeModule,   // Phase 3 Wave1：任务上下文统一解析（@Global，仅依赖 DataSource）
     SystemFeedbackModule,
   ],

@@ -230,6 +230,9 @@ export class StationsService {
   async assertReadableInTask(stationId: string, user: AuthUser, taskId?: string | null): Promise<Station> {
     if (!taskId) return this.assertReadable(stationId, user.userId, user.roles, user.dataScope);
     await this.taskScope.resolve(user, stationId, taskId);
+    if (!await this.taskScope.canReadStationData(user, taskId)) {
+      await this.assertReadable(stationId, user.userId, user.roles, user.dataScope);
+    }
     return this.get(stationId);
   }
 
@@ -307,6 +310,26 @@ export class StationsService {
     const s = await this.repo.findOne({ station_id: stationId });
     if (!s) throw new NotFoundException(`工位 ${stationId} 不存在`);
     return s;
+  }
+
+  async getInTask(stationId: string, taskId: string) {
+    const station = await this.get(stationId);
+    const link = await this.ds.getRepository('t_task_station').findOne({
+      where: {
+        tenant_id: currentTenantId() ?? 'DEFAULT',
+        task_id: taskId,
+        station_id: stationId,
+      },
+    } as any);
+    if (!link) throw new NotFoundException(`工位 ${stationId} 不属于任务 ${taskId}`);
+    return {
+      ...station,
+      station_code: link.station_code_snapshot || station.station_code,
+      name: link.station_name_snapshot || station.name,
+      version: Number(link.bol_version) || station.version,
+      ct: link.ct_snapshot ?? station.ct,
+      tt: link.tt_snapshot ?? station.tt,
+    };
   }
 
   private isStationUniqueViolation(error: any): boolean {
@@ -876,10 +899,15 @@ export class StationsService {
   async remove(stationId: string, actor?: { userId: string; roles: string[] }) {
     if (actor) await this.assertWritable(stationId, actor.userId, actor.roles);
     const s = await this.get(stationId);
-    const [elements, improvements] = await Promise.all([
+    const [elements, improvements, cases, taskAssociations, segments, analysisSets, planItems] = await Promise.all([
       /* [task-scope:compat] 工位生命周期操作：按 station_id 处理全部版本/任务要素，非任务范围枚举；删除工位/作废复测必须清干净，不能按任务过滤。 */
     this.ds.getRepository('t_element').countBy({ station_id: stationId } as any),
       this.ds.getRepository('t_improvement').countBy({ station_id: stationId } as any),
+      this.ds.getRepository('t_improvement_case').countBy({ station_id: stationId } as any),
+      this.ds.getRepository('t_task_station').countBy({ station_id: stationId } as any),
+      this.ds.getRepository('t_decomposition_segment').countBy({ station_id: stationId } as any),
+      this.ds.getRepository('t_ai_waste_analysis_set').countBy({ station_id: stationId } as any),
+      this.ds.getRepository('t_line_balance_plan_item').countBy({ station_id: stationId } as any),
     ]);
     await this.repo.transaction(async (m) => {
       const templates = await m.getRepository(CycleTemplate).find({ where: { station_id: stationId } });
@@ -910,6 +938,7 @@ export class StationsService {
       await m.getRepository('t_ai_waste_finding').delete({ station_id: stationId } as any);
       await m.getRepository('t_ai_waste_issue').delete({ station_id: stationId } as any);
       await m.getRepository('t_ai_waste_batch').delete({ station_id: stationId } as any);
+      await m.getRepository('t_ai_waste_analysis_set').delete({ station_id: stationId } as any);
       /* [task-scope:compat] 工位生命周期操作：按 station_id 处理全部版本/任务要素，非任务范围枚举；删除工位/作废复测必须清干净，不能按任务过滤。 */
     await m.getRepository('t_element').delete({ station_id: stationId } as any);
       await m.getRepository(CycleObservation).delete({ station_id: stationId });
@@ -917,12 +946,20 @@ export class StationsService {
         await m.getRepository(CycleTemplateElement).delete({ cycle_template_id: In(templateIds) });
         await m.getRepository(CycleTemplate).delete({ station_id: stationId });
       }
+      await m.getRepository('t_decomposition_segment').delete({ station_id: stationId } as any);
       await m.getRepository('t_improvement').delete({ station_id: stationId } as any);
+      await m.getRepository('t_improvement_case').delete({ station_id: stationId } as any);
+      await m.getRepository('t_task_station').delete({ station_id: stationId } as any);
+      await m.getRepository('t_line_balance_plan_item').delete({ station_id: stationId } as any);
       // v3.42 协作者授权随工位删除（铁律：引用 t_station 的子表先进级联）
       await m.getRepository('t_station_collaborator').delete({ station_id: stationId } as any);
       await m.getRepository('t_station').delete({ station_id: stationId } as any);
     });
-    return { station_id: stationId, deleted: true, cascaded: { elements, improvements } };
+    return {
+      station_id: stationId,
+      deleted: true,
+      cascaded: { elements, improvements, cases, taskAssociations, segments, analysisSets, planItems },
+    };
   }
 
   // ================= v3.42 共享与协作 =================

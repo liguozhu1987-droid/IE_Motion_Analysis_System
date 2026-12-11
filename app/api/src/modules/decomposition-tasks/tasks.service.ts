@@ -33,6 +33,7 @@ import { taskCompletionBlockers, taskTransition, TaskLifecycleAction } from './t
 import { computeCycleMetrics, periodicUnitStandardTime } from '../elements/cycle-metrics';
 import { aggregateStationSegments } from '../elements/segment-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
+import { assertTaskBaselineSelectionEditable } from '../elements/task-revision-guard';
 
 class TaskRepository extends BaseRepository<DecompositionTask> {
   protected entityTarget() { return DecompositionTask; }
@@ -415,7 +416,17 @@ export class TasksService {
   async detail(taskId: string, user: AuthUser) {
     const t = await this.assertTaskReadable(taskId, user);
     const allLinks = await this.links.find({ task_id: taskId, tenant_id: user.tenantId }, { order: { seq_no: 'ASC' } });
-    const links = allLinks;
+    const myMember = await this.ds.getRepository(TaskMember).findOne({
+      where: { task_id: taskId, user_id: user.userId, tenant_id: user.tenantId, status: 'active' },
+    } as any);
+    const canReadAllTaskStations = hasFullAccess(user.roles)
+      || t.owner_user_id === user.userId
+      || myMember?.member_role === 'operator';
+    const visibleStationIds = canReadAllTaskStations
+      ? null
+      : await this.stations.visibleStationIds(user.userId, user.roles, user.tenantId, user.dataScope);
+    const links = allLinks.filter((link) =>
+      visibleStationIds === null || visibleStationIds.includes(String(link.station_id)));
     const revisionsByStation = new Map<string, { bol_version: number; element_source: 'manual' | 'ai_assisted' | 'mixed'; element_count: number; ct: number }[]>();
     for (const link of links) {
       const rows = await this.ds.getRepository(Element).find({
@@ -463,9 +474,6 @@ export class TasksService {
         };
       }));
     }
-    const myMember = await this.ds.getRepository(TaskMember).findOne({
-      where: { task_id: taskId, user_id: user.userId, tenant_id: user.tenantId, status: 'active' },
-    } as any);
     return {
       ...this.taskDto(t, links.filter((l) => l.membership_status !== 'withdrawn').length, user, myMember?.member_role ?? null),
       stations: links.map((l) => ({
@@ -645,6 +653,7 @@ export class TasksService {
   ) {
     const task = await this.assertTaskOperator(taskId, user);
     this.assertEditableTask(task);
+    assertTaskBaselineSelectionEditable(String(task.status));
     const member = await this.links.findOne({
       task_id: taskId,
       station_id: stationId,

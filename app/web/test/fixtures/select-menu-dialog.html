@@ -4,8 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SelectMenu dialog regression test</title>
+    <link rel="stylesheet" href="/src/styles/tokens.css" />
     <link rel="stylesheet" href="/src/styles/components.css" />
     <link rel="stylesheet" href="/src/styles/tasks.css" />
+    <link rel="stylesheet" href="/src/styles/line-balance-plan.css" />
     <style>
       :root {
         --line: #cbd5e1;
@@ -15,11 +17,13 @@
         --blue-line: #93c5fd;
         --bg: #f1f5f9;
         --card: #fff;
+        --card-solid: #fff;
         --red: #dc2626;
         --red-bg: #fef2f2;
         font-family: sans-serif;
       }
       body { margin: 0; min-height: 100vh; }
+      #fullscreen-host { min-height: 100vh; padding: 24px; box-sizing: border-box; }
     </style>
   </head>
   <body>
@@ -27,26 +31,106 @@
     <script type="module">
       import React from 'react';
       import { createRoot } from 'react-dom/client';
+      import AssignmentColumnFilter from '../../src/components/AssignmentColumnFilter.tsx';
       import SelectMenu from '../../src/components/SelectMenu.tsx';
 
       function Fixture() {
         const [line, setLine] = React.useState('line-a');
+        const [filterCodes, setFilterCodes] = React.useState(new Set());
+        const [popoverLine, setPopoverLine] = React.useState('line-a');
+        const [fullscreenLine, setFullscreenLine] = React.useState('line-a');
+        const filterOptions = [
+          { value: 'PA10', label: 'PA10 · 遮阳帘焊接' },
+          { value: 'CCR2', label: 'CCR2 · 门板总成' },
+        ];
+        const filterRows = [
+          { code: 'PA10', label: 'PA10-1' },
+          { code: 'PA10', label: 'PA10-2' },
+          { code: 'CCR2', label: 'CCR2-1' },
+        ];
+        const visibleFilterRows = filterRows.filter((row) =>
+          filterCodes.size === 0 || filterCodes.has(row.code));
         React.useEffect(() => {
           document.getElementById('task-create-dialog').showModal();
         }, []);
 
         return React.createElement(
-          'dialog',
-          { id: 'task-create-dialog', className: 'task-create-dialog' },
-          React.createElement(SelectMenu, {
-            ariaLabel: '活动产线',
-            value: line,
-            onChange: setLine,
-            options: [
-              { value: 'line-a', label: '第一装配线' },
-              { value: 'line-b', label: '第二装配线' },
-            ],
-          }),
+          React.Fragment,
+          null,
+          React.createElement(
+            'dialog',
+            { id: 'task-create-dialog', className: 'task-create-dialog' },
+            React.createElement(SelectMenu, {
+              ariaLabel: '活动产线',
+              value: line,
+              onChange: setLine,
+              options: [
+                { value: 'line-a', label: '第一装配线' },
+                { value: 'line-b', label: '第二装配线' },
+              ],
+            }),
+          ),
+          React.createElement(
+            'div',
+            { id: 'fullscreen-host' },
+            React.createElement('button', {
+              id: 'enter-fullscreen',
+              onClick: () => { void document.getElementById('fullscreen-host').requestFullscreen(); },
+            }, '进入全屏'),
+            React.createElement(SelectMenu, {
+              ariaLabel: '全屏内活动产线',
+              value: fullscreenLine,
+              onChange: setFullscreenLine,
+              options: [
+                { value: 'line-a', label: '第一装配线' },
+                { value: 'line-b', label: '第二装配线' },
+              ],
+            }),
+          ),
+          React.createElement('button', {
+            id: 'open-action-popover',
+            popoverTarget: 'test-action-popover',
+          }, '打开行操作'),
+          React.createElement(
+            'div',
+            { id: 'test-action-popover', popover: 'auto', className: 'lbp-row-action-drawer' },
+            React.createElement(SelectMenu, {
+              ariaLabel: '弹层内选择',
+              value: popoverLine,
+              onChange: setPopoverLine,
+              options: [
+                { value: 'line-a', label: '第一装配线' },
+                { value: 'line-b', label: '第二装配线' },
+              ],
+            }),
+          ),
+          React.createElement(
+            'section',
+            { id: 'column-filter-fixture' },
+            React.createElement(
+              'div',
+              { className: 'lbp-assignment-column-heading' },
+              React.createElement('span', null, 'Code'),
+              React.createElement(AssignmentColumnFilter, {
+                id: 'fixture-code-filter',
+                label: 'Code',
+                options: filterOptions,
+                selectedValues: filterCodes,
+                onToggle: (value, checked) => setFilterCodes((current) => {
+                  const next = new Set(current);
+                  if (checked) next.add(value);
+                  else next.delete(value);
+                  return next;
+                }),
+                onClear: () => setFilterCodes(new Set()),
+              }),
+            ),
+            React.createElement(
+              'ul',
+              { id: 'filtered-code-rows', 'aria-label': '筛选结果' },
+              visibleFilterRows.map((row) => React.createElement('li', { key: row.label }, row.label)),
+            ),
+          ),
         );
       }
 

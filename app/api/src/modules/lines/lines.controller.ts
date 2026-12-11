@@ -13,6 +13,7 @@ import { TaskStation } from '../../entities/task-station.entity';
 import { StationsService } from '../stations/stations.service';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 import { NO_SCOPE, matchesTask } from '../../core/task-scope/task-scope';
+import { hasFullAccess } from '../../rbac/full-access';
 
 /** 工艺类型标准枚举（与前端下拉一致；新增需同步前端 constants） */
 const PROCESS_TYPES = ['装配', '注塑', '冲压', 'SMT', '焊接', '包装', '测试', '其他'];
@@ -159,6 +160,9 @@ export class LinesController {
   @Delete(':lineId')
   @RequirePermission('station:write')
   async remove(@Param('lineId') lineId: string, @CurrentUser() user: AuthUser) {
+    if (!hasFullAccess(user.roles)) {
+      throw new BadRequestException('仅系统管理员或 IE 管理员可删除产线');
+    }
     const repo = this.ds.getRepository(Line);
     const row = (await repo.findOneBy({ tenant_id: user.tenantId, line_id: lineId } as any)) as any;
     if (!row) throw new NotFoundException(`产线 ${lineId} 不存在`);

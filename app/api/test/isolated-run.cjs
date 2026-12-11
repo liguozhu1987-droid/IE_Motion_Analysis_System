@@ -80,6 +80,10 @@ const SUITES = {
     mode: 'api',
     extraSql: ["UPDATE t_user SET email = 'admin@ie.local' WHERE user_id = 'u_admin'"],
   },
+  'task-revision-sealing': {
+    script: 'test/task-revision-sealing-contract.cjs',
+    mode: 'api',
+  },
   'workbench-segment-stop': {
     script: 'test/workbench-segment-stop.cjs',
     mode: 'api',

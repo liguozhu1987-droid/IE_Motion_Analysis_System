@@ -1,4 +1,4 @@
-import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, In } from 'typeorm';
 import { Counter, register } from 'prom-client';
@@ -48,6 +48,7 @@ interface Scope {
   stationMap: Map<string, any>;
   metrics: Map<string, StationMetric>;
   imps: any[];
+  productTypeByLine: Map<string, string>;
 }
 
 const lineKey = (t: string, l: string) => `${t}|${l}`;
@@ -69,6 +70,7 @@ function dashboardCacheCounter(): Counter<'result'> {
 
 @Injectable()
 export class DashboardService {
+  private readonly log = new Logger(DashboardService.name);
   /** 缓存只存成功结果；未命中时 single-flight 把同键并发压成一次聚合 */
   private readonly cache: TtlCache;
   private readonly cacheMetrics: Counter<'result'>;
@@ -139,11 +141,10 @@ export class DashboardService {
     const tenantMap = new Map(tenants.map((t) => [t.tenant_id as string, t]));
     const tenantIds = tenantScope ? [...tenantMap.keys()].filter((t) => tenantScope.includes(t)) : [...tenantMap.keys()];
 
-    // 2. 产线维度（工艺/产品类型仍走 DB 过滤；租户集合内）
+    // 2. 产线维度（工艺走产线主数据；产品类型由 CMC 项目基础信息派生）
     const lineWhere: Record<string, unknown> = {};
     if (tenantIds.length > 0) lineWhere.tenant_id = In(tenantIds);
     if (f.process) lineWhere.process_type = f.process;
-    if (f.product_type) lineWhere.product_type = f.product_type;
     let lines = tenantIds.length > 0 ? ((await lineRepo.find({ where: lineWhere, order: { line_id: 'ASC' } })) as any[]) : [];
     let taskLinks: TaskStation[] = [];
     let taskLineId: string | null = null;
@@ -165,7 +166,7 @@ export class DashboardService {
     let allowed = lines;
     if (f.region) allowed = allowed.filter((l) => lineOrg.get(lineKey(l.tenant_id, l.line_id))?.region === f.region);
     if (f.company) allowed = allowed.filter((l) => lineOrg.get(lineKey(l.tenant_id, l.line_id))?.company === f.company);
-    const allowedLines = new Map(allowed.map((l) => [lineKey(l.tenant_id, l.line_id), l]));
+    let allowedLines = new Map(allowed.map((l) => [lineKey(l.tenant_id, l.line_id), l]));
 
     // 3. 工位（租户内 ∩ 产线集合 ∩ **可见范围**）
     //    v3.55：visibleStationIds 非 null 时只保留调用者可见的工位——
@@ -187,7 +188,50 @@ export class DashboardService {
         tt: link.tt_snapshot ?? station.tt,
       } : station;
     });
-    const scoped = scopedStations.filter((s) => allowedLines.has(lineKey(s.tenant_id, s.line_id)));
+    let scoped = scopedStations.filter((s) => allowedLines.has(lineKey(s.tenant_id, s.line_id)));
+
+    // 产品类型只取 CMC 项目基础信息，不使用 t_line.product_type 的历史占位值。
+    const programNumbers = [...new Set(scoped
+      .map((station) => String(station.program_number ?? '').trim())
+      .filter(Boolean))];
+    const productTypeByProgram = new Map<string, string>();
+    if (programNumbers.length > 0) {
+      try {
+        const placeholders = programNumbers.map((_, index) => `@${index}`).join(',');
+        const rows = (await this.ds.query(
+          `SELECT program_number, typ_of_roof
+           FROM (
+             SELECT program_number, typ_of_roof,
+                    ROW_NUMBER() OVER (PARTITION BY program_number ORDER BY year DESC, id DESC) AS rn
+             FROM CMC.dbo.cbco_records
+             WHERE program_number IN (${placeholders})
+           ) t
+           WHERE rn = 1`,
+          programNumbers,
+        )) as any[];
+        for (const row of rows) {
+          const productType = String(row.typ_of_roof ?? '').trim();
+          if (productType) productTypeByProgram.set(String(row.program_number), productType);
+        }
+      } catch (error) {
+        // CMC 不可达时宁可标未配置，也不能用旧占位值或伪造产品类型。
+        this.log.warn(`综合看板产品类型读取失败，按未配置降级：${(error as Error).message}`);
+      }
+    }
+    const productTypeByLine = new Map<string, string>();
+    for (const line of allowedLines.values()) {
+      const types = [...new Set(scoped
+        .filter((station) => lineKey(station.tenant_id, station.line_id) === lineKey(line.tenant_id, line.line_id))
+        .map((station) => productTypeByProgram.get(String(station.program_number ?? '').trim()))
+        .filter((value): value is string => Boolean(value)))];
+      const productType = types.length === 0 ? '未配置' : types.length === 1 ? types[0] : '多产品';
+      line.product_type = productType;
+      productTypeByLine.set(lineKey(line.tenant_id, line.line_id), productType);
+    }
+    if (f.product_type) {
+      allowedLines = new Map([...allowedLines].filter(([, line]) => line.product_type === f.product_type));
+      scoped = scoped.filter((station) => allowedLines.has(lineKey(station.tenant_id, station.line_id)));
+    }
     const stationMap = new Map(scoped.map((s) => [s.station_id as string, s]));
 
     // 4. 要素（一次取回，内存按工位生效版本 + 任务上下文过滤）
@@ -230,7 +274,7 @@ export class DashboardService {
       ? ((await impRepo.find({ where: impWhere })) as any[]).filter((i) => metrics.has(i.station_id))
       : [];
 
-    return { tenantMap, allowedLines, lineOrg, scoped, stationMap, metrics, imps };
+    return { tenantMap, allowedLines, lineOrg, scoped, stationMap, metrics, imps, productTypeByLine };
   }
 
   /**
@@ -255,7 +299,7 @@ export class DashboardService {
   }
 
   private async computeSummary(f: DashboardFilters, tenantScope: string[] | null, visibleStationIds: string[] | null, taskId?: string | null) {
-    const { allowedLines, lineOrg, scoped, metrics, imps } = await this.resolveScope(f, tenantScope, visibleStationIds, taskId);
+    const { allowedLines, lineOrg, scoped, metrics, imps, productTypeByLine } = await this.resolveScope(f, tenantScope, visibleStationIds, taskId);
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
 
@@ -328,7 +372,16 @@ export class DashboardService {
       const m = metrics.get(s.station_id)!;
       const meta = allowedLines.get(lineKey(s.tenant_id, s.line_id))!;
       const org = lineOrg.get(lineKey(s.tenant_id, s.line_id))!;
-      return { station_id: s.station_id, region: org.region, tenant_id: s.tenant_id, company: org.company, process_type: meta.process_type, product_type: meta.product_type, ct_sum: m.ct, va_sum: m.va };
+      return {
+        station_id: s.station_id,
+        region: org.region,
+        tenant_id: s.tenant_id,
+        company: org.company,
+        process_type: meta.process_type,
+        product_type: productTypeByLine.get(lineKey(s.tenant_id, s.line_id)) ?? '未配置',
+        ct_sum: m.ct,
+        va_sum: m.va,
+      };
     });
     const lineBase = lineRows.map((l) => ({ ...l, ct_sum: lineAgg.get(lineKey(l.tenant_id, l.line_id))!.ct_sum, va_sum: lineAgg.get(lineKey(l.tenant_id, l.line_id))!.va_sum }));
 

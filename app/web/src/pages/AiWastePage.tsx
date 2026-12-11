@@ -7,6 +7,7 @@ import {
 } from '../api';
 import { useAuth } from '../auth';
 import AiCallBanner from '../components/AiCallBanner';
+import { bulkActionsForIssue, type BulkIssueAction } from '../ai-waste-issue-actions';
 import AiWasteManualDialog from '../components/AiWasteManualDialog';
 import AiWasteAnalysisSetPanel from '../components/AiWasteAnalysisSetPanel';
 import AiWasteKbPanel from '../components/AiWasteKbPanel';
@@ -85,6 +86,13 @@ const FIVE_W_FIELDS: Array<{ key: keyof CaseFiveW; label: string }> = [
 ];
 type IssueSortKey = 'review' | 'problem';
 type AiWastePageSection = 'issues' | 'collection' | 'diagnostics';
+type BulkIssueSelection = { action: BulkIssueAction | null; reason_code?: AiWasteReviewReasonCode };
+type BulkIssueOutcome = {
+  issueId: string;
+  updatedIssue?: AiWasteIssue;
+  retryAction?: BulkIssueAction;
+  error?: string;
+};
 
 /** 5W2H 提问重点按要素性质分流（SKILL Step 3 纪律） */
 function questionsFor(nature: string): string {
@@ -104,6 +112,36 @@ function humanReviewReason(issue: AiWasteIssue): string | null {
   if (typeof event !== 'object' || event === null) return null;
   const reason = (event as Record<string, unknown>).reason;
   return typeof reason === 'string' ? reason : null;
+}
+
+function segmentAttributionFor(
+  seqs: number[],
+  promptVersion: string | null | undefined,
+  origin: string | undefined,
+  bySeq: Map<number, any>,
+): string {
+  if (seqs.length === 0) return '未关联动作要素';
+  if (!promptVersion?.startsWith('WV11+')) {
+    return origin === 'manual' || promptVersion === 'MANUAL'
+      ? '人工条目未保存来源段标识，无法可靠回溯'
+      : '历史批次未保存来源段标识，不能按当前序号猜测';
+  }
+  const elements = seqs.map((seq) => bySeq.get(Number(seq))).filter(Boolean);
+  if (elements.length !== seqs.length) return '当前分析要素无法映射全部序号';
+  const segments = new Map<string, string>();
+  for (const element of elements) {
+    const id = String(element.segment_id ?? '').trim();
+    const number = Number(element.segment_no);
+    const name = String(element.segment_name ?? '').trim();
+    const key = id || (Number.isInteger(number) && number > 0
+      ? `number:${number}`
+      : name ? `name:${name}` : 'unsegmented');
+    const label = `${Number.isInteger(number) && number > 0 ? `第 ${number} 段` : '未编号作业段'}${name ? ` · ${name}` : ''}`;
+    segments.set(key, label);
+  }
+  return segments.size === 1
+    ? [...segments.values()][0]
+    : `检测到跨段引用（需复核）：${[...segments.values()].join('；')}`;
 }
 
 function formatActionEconomyText(value?: string | null): string {
@@ -148,6 +186,7 @@ export default function AiWastePage(
   const [error, setError] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const loadRequestId = useRef(0);
   const [activeSection, setActiveSection] = useState<AiWastePageSection>('issues');
   /** 批次历史展开 */
   const [batchesOpen, setBatchesOpen] = useState(false);
@@ -168,6 +207,10 @@ export default function AiWastePage(
     key: 'review', direction: 1,
   });
   const [issueActionBusyId, setIssueActionBusyId] = useState<string | null>(null);
+  const [bulkIssueSelections, setBulkIssueSelections] = useState<Record<string, BulkIssueSelection>>({});
+  const [bulkIssueErrors, setBulkIssueErrors] = useState<Record<string, string>>({});
+  const [bulkIssueBusy, setBulkIssueBusy] = useState(false);
+  const [bulkIssueProgress, setBulkIssueProgress] = useState<{ completed: number; total: number } | null>(null);
   const [analysisRes, setAnalysisRes] = useState<StationAnalysis | null>(null);
   const [analysisSetRefreshKey, setAnalysisSetRefreshKey] = useState(0);
   const [batches, setBatches] = useState<Array<{
@@ -179,16 +222,19 @@ export default function AiWastePage(
 
   /* 数据加载（受保护：无权限不请求，纪律 #10；按当前页签 source 隔离） */
   const load = useCallback(async (opts?: { keepError?: boolean }) => {
+    const requestId = ++loadRequestId.current;
     if (!canGenerate) { setLoading(false); return; }
     if (!sourceReady) { setLoading(false); return; }
     setLoading(true);
     let latest: AiWasteLatestResult | null = null;
     try {
       const res = await api.aiWaste.latest(stationId, source);
+      if (requestId !== loadRequestId.current) return;
       latest = res;
       setData(res);
       if (!opts?.keepError) setError(null);
     } catch (err) {
+      if (requestId !== loadRequestId.current) return;
       // v3.51：latest 依赖 AI 开关（关闭 → 503）。此时不报错——合并清单 items 仍可查历史批次与人工条目，
       // 「AI 出不来清单」正是需要看历史/人工清单的场景，不能让整个页面挂掉。
       if (err instanceof ApiError && err.status === 404) {
@@ -204,14 +250,29 @@ export default function AiWastePage(
     // 合并清单（独立请求：AI 关闭或批次缺失都不影响）
     try {
       const itemScope = scopeAll || latest?.status === 'failed' ? 'all' : 'latest';
-      setItemsData(await api.aiWaste.items(stationId, {
+      const items = await api.aiWaste.items(stationId, {
         origin: 'all', scope: itemScope, source,
-      }));
+      });
+      if (requestId !== loadRequestId.current) return;
+      setItemsData(items);
+      const listedIds = new Set(items.issues.map((issue) => issue.issue_id));
+      const actionableIds = new Set(
+        items.issues.filter((issue) => bulkActionsForIssue(issue).length > 0)
+          .map((issue) => issue.issue_id),
+      );
+      setBulkIssueSelections((current) => Object.fromEntries(
+        Object.entries(current).filter(([issueId]) => actionableIds.has(issueId)),
+      ));
+      setBulkIssueErrors((current) => Object.fromEntries(
+        Object.entries(current).filter(([issueId]) => listedIds.has(issueId)),
+      ));
     } catch {
+      if (requestId !== loadRequestId.current) return;
       setItemsData(null);
     }
     // 规则浪费基线（失败不影响本页主流程）
     const an = await api.analysis(stationId, getCurrentTaskId() || undefined, source).catch(() => null);
+    if (requestId !== loadRequestId.current) return;
     setRuleWastes(an?.wastes ?? null);
     setAnalysisRes(an);
     setAnalysisSetRefreshKey((key) => key + 1);
@@ -253,6 +314,8 @@ export default function AiWastePage(
   const switchSource = (next: AiWasteElementSource) => {
     if (next === source) return;
     setSource(next);
+    setBulkIssueSelections({});
+    setBulkIssueErrors({});
     setData(null);
     setItemsData(null);
     setRuleWastes(null);
@@ -316,6 +379,34 @@ export default function AiWastePage(
     void generate(hasCurrentCompletedBatch);
   };
 
+  const mergeUpdatedIssue = (updatedIssue: AiWasteIssue) => {
+    setData((current) => current ? {
+      ...current,
+      issues: current.issues.map((item) => item.issue_id === updatedIssue.issue_id
+        ? { ...item, ...updatedIssue }
+        : item),
+    } : current);
+    setItemsData((current) => current ? {
+      ...current,
+      issues: current.issues.map((item) => item.issue_id === updatedIssue.issue_id
+        ? { ...item, ...updatedIssue }
+        : item),
+    } : current);
+  };
+
+  const clearBulkIssueSelection = (issueId: string) => {
+    setBulkIssueSelections((current) => {
+      const next = { ...current };
+      delete next[issueId];
+      return next;
+    });
+    setBulkIssueErrors((current) => {
+      const next = { ...current };
+      delete next[issueId];
+      return next;
+    });
+  };
+
   const reviewIssue = async (issue: AiWasteIssue, verdict: 'confirmed' | 'rejected') => {
     let reasonCode: AiWasteReviewReasonCode | undefined;
 
@@ -339,9 +430,11 @@ export default function AiWastePage(
     if (!window.confirm(message)) return;
     setIssueActionBusyId(issue.issue_id); setError(null); setMsg(null);
     try {
-      await api.aiWaste.review(issue.issue_id, verdict, verdict === 'rejected'
+      const updatedIssue = await api.aiWaste.review(issue.issue_id, verdict, verdict === 'rejected'
         ? { reason_code: reasonCode }
         : {});
+      mergeUpdatedIssue(updatedIssue);
+      clearBulkIssueSelection(issue.issue_id);
       setMsg(verdict === 'confirmed' ? '已记录人工复核：问题成立；尚未创建改善项。' : '已记录人工复核：问题不成立并忽略。');
       await load();
     } catch (err) {
@@ -359,7 +452,9 @@ export default function AiWastePage(
     if (!window.confirm(message)) return;
     setIssueActionBusyId(issue.issue_id); setError(null); setMsg(null);
     try {
-      await api.aiWaste.settle(issue.issue_id, '已确认');
+      const updatedIssue = await api.aiWaste.settle(issue.issue_id, '已确认');
+      mergeUpdatedIssue(updatedIssue);
+      clearBulkIssueSelection(issue.issue_id);
       setMsg('问题已转入改善闭环；请在改善闭环中补充或审核措施。');
       await load();
     } catch (err) {
@@ -373,7 +468,9 @@ export default function AiWastePage(
     if (!window.confirm('确认忽略该问题？忽略后不会创建改善项。')) return;
     setIssueActionBusyId(issue.issue_id); setError(null); setMsg(null);
     try {
-      await api.aiWaste.settle(issue.issue_id, '已忽略');
+      const updatedIssue = await api.aiWaste.settle(issue.issue_id, '已忽略');
+      mergeUpdatedIssue(updatedIssue);
+      clearBulkIssueSelection(issue.issue_id);
       setMsg('问题已忽略。');
       await load();
     } catch (err) {
@@ -381,6 +478,108 @@ export default function AiWastePage(
     } finally {
       setIssueActionBusyId(null);
     }
+  };
+
+  const submitBulkIssueActions = async () => {
+    if (selectedBulkCount === 0) {
+      setError('请先选择需要批量处理的问题。');
+      return;
+    }
+    if (configuredBulkCount !== selectedBulkCount) {
+      setError('请为每个选中问题指定处理方式；选择“不成立”时还必须选择原因。');
+      return;
+    }
+
+    const actionCount = (action: BulkIssueAction) =>
+      selectedBulkEntries.filter(([, selection]) => selection.action === action).length;
+    const confirmMessage = [
+      `即将批量提交 ${selectedBulkCount} 项：`,
+      `转入改善 ${actionCount('transfer')} 项；确认成立并转入改善 ${actionCount('confirm_and_transfer')} 项；`,
+      `判定不成立 ${actionCount('reject')} 项；忽略 ${actionCount('ignore')} 项。`,
+      '不成立操作会记录所选原因；忽略不会记录不成立原因。是否继续？',
+    ].join('\n');
+    if (!window.confirm(confirmMessage)) return;
+
+    setBulkIssueBusy(true);
+    setBulkIssueProgress({ completed: 0, total: selectedBulkCount });
+    setError(null);
+    setMsg(null);
+    const outcomes: BulkIssueOutcome[] = [];
+    for (const [issueId, selection] of selectedBulkEntries) {
+      const issue = issues.find((item) => item.issue_id === issueId);
+      if (!issue) {
+        outcomes.push({ issueId, error: '该问题已不在当前清单中，请刷新后重试。' });
+        setBulkIssueProgress({ completed: outcomes.length, total: selectedBulkCount });
+        continue;
+      }
+      const action = selection.action;
+      if (!action) {
+        outcomes.push({ issueId, error: '尚未指定处理方式。' });
+        setBulkIssueProgress({ completed: outcomes.length, total: selectedBulkCount });
+        continue;
+      }
+
+      try {
+        if (action === 'transfer') {
+          outcomes.push({ issueId, updatedIssue: await api.aiWaste.settle(issueId, '已确认') });
+        } else if (action === 'ignore') {
+          outcomes.push({ issueId, updatedIssue: await api.aiWaste.settle(issueId, '已忽略') });
+        } else if (action === 'reject') {
+          if (!selection.reason_code) {
+            outcomes.push({ issueId, error: '判定不成立必须选择原因。' });
+          } else {
+            outcomes.push({
+              issueId,
+              updatedIssue: await api.aiWaste.review(issueId, 'rejected', { reason_code: selection.reason_code }),
+            });
+          }
+        } else {
+          const reviewedIssue = await api.aiWaste.review(issueId, 'confirmed', {});
+          try {
+            outcomes.push({ issueId, updatedIssue: await api.aiWaste.settle(issueId, '已确认') });
+          } catch (err) {
+            outcomes.push({
+              issueId,
+              updatedIssue: reviewedIssue,
+              retryAction: 'transfer',
+              error: `已记录“问题成立”，但转入改善失败：${err instanceof Error ? err.message : String(err)}`,
+            });
+          }
+        }
+      } catch (err) {
+        outcomes.push({ issueId, error: err instanceof Error ? err.message : String(err) });
+      }
+      setBulkIssueProgress({ completed: outcomes.length, total: selectedBulkCount });
+    }
+
+    const failures: Record<string, string> = {};
+    let succeeded = 0;
+    for (const outcome of outcomes) {
+      if (outcome.updatedIssue) mergeUpdatedIssue(outcome.updatedIssue);
+      if (outcome.error) failures[outcome.issueId] = outcome.error;
+      else succeeded += 1;
+    }
+    setBulkIssueErrors(failures);
+    setBulkIssueSelections((current) => {
+      const next = { ...current };
+      for (const outcome of outcomes) {
+        if (!outcome.error) {
+          delete next[outcome.issueId];
+        } else if (outcome.retryAction) {
+          next[outcome.issueId] = { action: outcome.retryAction };
+        } else if (bulkIssueSelections[outcome.issueId]) {
+          next[outcome.issueId] = bulkIssueSelections[outcome.issueId];
+        }
+      }
+      return next;
+    });
+
+    await load();
+    const failed = outcomes.length - succeeded;
+    setMsg(succeeded > 0 ? `批量处理完成：成功 ${succeeded} 项${failed > 0 ? `，失败 ${failed} 项` : ''}。` : null);
+    setError(failed > 0 ? `${failed} 项未完成；请查看对应问题行的说明，可处理的失败项会保留以便重试。` : null);
+    setBulkIssueBusy(false);
+    setBulkIssueProgress(null);
   };
 
   /* v3.51：删除人工条目（AI 产出服务端 409 兜底，前端也不给入口） */
@@ -433,18 +632,32 @@ export default function AiWastePage(
       && issue.element_seqs.some((q) => f.element_seqs.includes(q)));
     const ruleEvidence = (ruleWastes ?? []).filter((w) => w.waste === issue.waste_type
       && (issue.element_seqs.length === 0 || w.seqs.some((q) => issue.element_seqs.includes(q))));
+    const promptVersion = issue.prompt_version
+      ?? (issue.batch_id === data?.batch_id ? data?.prompt_version : null);
     return {
       issue,
       questions: questionsFor(nature),
       linkedFinding,
       ruleEvidence,
+      segmentAttribution: segmentAttributionFor(issue.element_seqs, promptVersion, issue.origin, bySeq),
     };
   });
+  const selectableIssueRows = issueRows.filter(({ issue }) => bulkActionsForIssue(issue).length > 0);
+  const selectedBulkEntries = Object.entries(bulkIssueSelections);
+  const selectedBulkCount = selectedBulkEntries.length;
+  const configuredBulkCount = selectedBulkEntries.filter(([, selection]) => (
+    selection.action !== null
+    && (selection.action !== 'reject' || Boolean(selection.reason_code))
+  )).length;
+  const visibleIssueIds = new Set(issues.map((issue) => issue.issue_id));
+  const selectedVisibleBulkCount = selectedBulkEntries.filter(([issueId]) => visibleIssueIds.has(issueId)).length;
+  const allVisibleSelectableIssuesSelected = selectableIssueRows.length > 0
+    && selectableIssueRows.every(({ issue }) => Boolean(bulkIssueSelections[issue.issue_id]));
   const sortedIssueRows = [...issueRows].sort((a, b) => {
     let order = 0;
     switch (issueSort.key) {
       case 'review': {
-        const rank = (row: typeof issueRows[number]) => row.issue.five_w?.assessment_status === 'needs_confirmation'
+        const rank = (row: typeof issueRows[number]) => row.issue.requires_manual_review
           && row.issue.status === '待处理' ? 0
           : row.issue.status === '待处理' ? 1
             : row.issue.status === '已复核' ? 2
@@ -473,7 +686,7 @@ export default function AiWastePage(
     </button>
   );
   const needsReviewCount = issueRows.filter(({ issue }) =>
-    issue.status === '待处理' && issue.five_w?.assessment_status === 'needs_confirmation').length;
+    issue.status === '待处理' && issue.requires_manual_review).length;
 
   if (!canGenerate) {
     return <div className="card empty">当前角色无浪费识别权限（缺少 suggestion:generate）。浪费识别仅对 IE 工程师及以上角色开放。</div>;
@@ -531,12 +744,14 @@ export default function AiWastePage(
         <div className="aw-source-switch" role="group" aria-label="分析来源">
           <button type="button" className={`btn sm${source === 'ai_assisted' ? ' primary' : ''}`}
             title="当前任务与版本中可供浪费识别的 AI 分解要素数（不含异常项）"
-            aria-pressed={source === 'ai_assisted'} onClick={() => switchSource('ai_assisted')}>
+            aria-pressed={source === 'ai_assisted'} disabled={bulkIssueBusy}
+            onClick={() => switchSource('ai_assisted')}>
             AI 分解{data?.source_availability ? `（${data.source_availability.ai_assisted ?? '未知'}）` : ''}
           </button>
           <button type="button" className={`btn sm${source === 'manual' ? ' primary' : ''}`}
             title="当前任务与版本中可供浪费识别的手工分解要素数（不含异常项）"
-            aria-pressed={source === 'manual'} onClick={() => switchSource('manual')}>
+            aria-pressed={source === 'manual'} disabled={bulkIssueBusy}
+            onClick={() => switchSource('manual')}>
             手工分解{data?.source_availability ? `（${data.source_availability.manual ?? '未知'}）` : ''}
           </button>
         </div>
@@ -551,11 +766,21 @@ export default function AiWastePage(
               ['manual', `人工补充（${manualCount}）`],
             ] as const).map(([k, label]) => (
               <button key={k} type="button" className={`btn sm${originFilter === k ? ' primary' : ''}`}
-                onClick={() => setOriginFilter(k)}>{label}</button>
+                disabled={bulkIssueBusy}
+                onClick={() => {
+                  setOriginFilter(k);
+                  setBulkIssueSelections({});
+                  setBulkIssueErrors({});
+                }}>{label}</button>
             ))}
             <label>
               <input type="checkbox" checked={scopeAll || batchStatus === 'failed'}
-                disabled={batchStatus === 'failed'} onChange={(e) => setScopeAll(e.target.checked)} />
+                disabled={batchStatus === 'failed' || bulkIssueBusy}
+                onChange={(e) => {
+                  setScopeAll(e.target.checked);
+                  setBulkIssueSelections({});
+                  setBulkIssueErrors({});
+                }} />
               含全部历史批次
             </label>
           </div>
@@ -715,17 +940,58 @@ export default function AiWastePage(
               展开“依据与记录”查看证据和 5W2H。
             </span>
           </div>
+          {selectableIssueRows.length > 0 && (
+            <div className="aw-bulk-toolbar">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelectableIssuesSelected}
+                  disabled={bulkIssueBusy || issueActionBusyId !== null}
+                  aria-label="选择当前筛选下所有可批量处理的问题"
+                  onChange={(event) => {
+                    const checked = event.target.checked;
+                    setBulkIssueSelections((current) => {
+                      const next = { ...current };
+                      for (const { issue } of selectableIssueRows) {
+                        if (checked) next[issue.issue_id] = next[issue.issue_id] ?? { action: null };
+                        else delete next[issue.issue_id];
+                      }
+                      return next;
+                    });
+                    setBulkIssueErrors({});
+                  }}
+                />
+                当前筛选下可批量处理 {selectableIssueRows.length} 项
+              </label>
+              <span className="muted">
+                已选 {selectedVisibleBulkCount} 项 · 已指定处理方式 {configuredBulkCount} 项
+              </span>
+              <button
+                type="button"
+                className="btn sm primary"
+                disabled={bulkIssueBusy || issueActionBusyId !== null
+                  || selectedBulkCount === 0 || configuredBulkCount !== selectedBulkCount}
+                onClick={() => void submitBulkIssueActions()}
+              >
+                {bulkIssueBusy
+                  ? `批量处理中 ${bulkIssueProgress?.completed ?? 0}/${bulkIssueProgress?.total ?? selectedBulkCount}`
+                  : `提交选中项（${selectedBulkCount}）`}
+              </button>
+            </div>
+          )}
           <div className="table-scroll aw-issue-table-scroll" style={{ marginTop: 10 }}>
             <table className="dash-table aw-issue-table">
               <colgroup>
                 <col style={{ width: '4%' }} />
-                <col style={{ width: '31%' }} />
-                <col style={{ width: '25%' }} />
-                <col style={{ width: '24%' }} />
-                <col style={{ width: '16%' }} />
+                <col style={{ width: '4%' }} />
+                <col style={{ width: '27%' }} />
+                <col style={{ width: '21%' }} />
+                <col style={{ width: '21%' }} />
+                <col style={{ width: '23%' }} />
               </colgroup>
               <thead>
                 <tr>
+                  <th scope="col">选择</th>
                   <th scope="col">编号</th>
                   <th>{issueSortButton('problem', '识别问题')}</th>
                   <th>依据与记录</th>
@@ -734,11 +1000,37 @@ export default function AiWastePage(
                 </tr>
               </thead>
               <tbody>
-                {sortedIssueRows.map(({ issue, questions, linkedFinding, ruleEvidence }, rowIndex) => {
+                {sortedIssueRows.map(({ issue, questions, linkedFinding, ruleEvidence, segmentAttribution }, rowIndex) => {
                   const actionCues = actionEconomyCues(issue.five_w?.action_economy);
+                  const bulkSelection = bulkIssueSelections[issue.issue_id];
+                  const bulkActions = bulkActionsForIssue(issue);
                   return (
                     <tr key={issue.issue_id}
                       className={issue.status === '已确认' || issue.status === '已忽略' ? 'aw-issue-row-decided' : ''}>
+                      <td className="aw-issue-select">
+                        {bulkActions.length > 0 && (
+                          <input
+                            type="checkbox"
+                            checked={Boolean(bulkSelection)}
+                            disabled={bulkIssueBusy || issueActionBusyId !== null}
+                            aria-label={`选择问题 ${rowIndex + 1}：${issue.problem}`}
+                            onChange={(event) => {
+                              const checked = event.target.checked;
+                              setBulkIssueSelections((current) => {
+                                const next = { ...current };
+                                if (checked) next[issue.issue_id] = next[issue.issue_id] ?? { action: null };
+                                else delete next[issue.issue_id];
+                                return next;
+                              });
+                              setBulkIssueErrors((current) => {
+                                const next = { ...current };
+                                delete next[issue.issue_id];
+                                return next;
+                              });
+                            }}
+                          />
+                        )}
+                      </td>
                       <td className="aw-issue-number">{rowIndex + 1}</td>
                       <td className="aw-issue-problem-cell" title={issue.problem}>
                         <span className="tag t-gray aw-issue-type">{issue.waste_type}</span>
@@ -748,6 +1040,7 @@ export default function AiWastePage(
                         <details className="aw-issue-details">
                           <summary>查看证据</summary>
                           <div className="aw-issue-evidence">
+                            <div><span className="tag t-blue">来源段</span><span>{segmentAttribution}</span></div>
                             {issue.five_w?.evidence && (
                               <div><span className="tag t-blue">要素原文</span><span>{issue.five_w.evidence}</span></div>
                             )}
@@ -775,8 +1068,12 @@ export default function AiWastePage(
                             {issue.status === '已复核' && issue.five_w?.assessment_status === 'needs_confirmation' && (
                               <div className="tag t-teal">人工已核实问题成立；改善措施需在闭环中补充。</div>
                             )}
-                            {issue.status === '待处理' && issue.five_w?.assessment_status === 'needs_confirmation' && (
-                              <div className="tag t-amber">证据不足，需现场确认后再形成改善措施</div>
+                            {issue.status === '待处理' && issue.requires_manual_review && (
+                              <div className="tag t-amber">
+                                {issue.five_w?.assessment_status === 'needs_confirmation'
+                                  ? '证据不足，需现场确认后再形成改善措施'
+                                  : '存在待复核校验信号，请先确认问题是否成立。'}
+                              </div>
                             )}
                             <div className="aw-fivew-grid">
                               {FIVE_W_FIELDS.map((field) => {
@@ -822,18 +1119,81 @@ export default function AiWastePage(
                         <div className="aw-issue-actions">
                           <span className={`tag ${issue.status === '已确认' || issue.status === '已复核'
                             ? 't-teal' : issue.status === '已忽略' ? 't-gray' : 't-amber'}`}>
-                            {issue.status === '待处理' && issue.five_w?.assessment_status === 'needs_confirmation'
+                            {issue.status === '待处理' && issue.requires_manual_review
                               ? '待现场复核' : issue.status === '已复核' ? '人工已核实' : issue.status}
                           </span>
-                          {issue.status === '待处理' && issue.five_w?.assessment_status === 'needs_confirmation' ? (
+                          {bulkSelection ? (
+                            <div className="aw-bulk-row-actions">
+                              <select
+                                aria-label={`问题 ${rowIndex + 1} 的批量处理方式`}
+                                value={bulkSelection.action ?? ''}
+                                disabled={bulkIssueBusy}
+                                onChange={(event) => {
+                                  const action = event.target.value as BulkIssueAction | '';
+                                  if (action && !bulkActions.includes(action)) return;
+                                  setBulkIssueSelections((current) => ({
+                                    ...current,
+                                    [issue.issue_id]: {
+                                      action: action || null,
+                                      reason_code: action === 'reject'
+                                        ? current[issue.issue_id]?.reason_code
+                                        : undefined,
+                                    },
+                                  }));
+                                  setBulkIssueErrors((current) => {
+                                    const next = { ...current };
+                                    delete next[issue.issue_id];
+                                    return next;
+                                  });
+                                }}
+                              >
+                                <option value="">选择处理方式…</option>
+                                {bulkActions.map((action) => (
+                                  <option key={action} value={action}>
+                                    {action === 'transfer' ? '转入改善'
+                                      : action === 'confirm_and_transfer' ? '确认成立并转入改善'
+                                        : action === 'reject' ? '不成立（选原因）'
+                                          : '忽略（不记录原因）'}
+                                  </option>
+                                ))}
+                              </select>
+                              {bulkSelection.action === 'reject' && (
+                                <select
+                                  aria-label={`问题 ${rowIndex + 1} 的不成立原因`}
+                                  value={bulkSelection.reason_code ?? ''}
+                                  disabled={bulkIssueBusy}
+                                  onChange={(event) => {
+                                    const reasonCode = event.target.value as AiWasteReviewReasonCode | '';
+                                    setBulkIssueSelections((current) => ({
+                                      ...current,
+                                      [issue.issue_id]: {
+                                        ...current[issue.issue_id],
+                                        reason_code: reasonCode || undefined,
+                                      },
+                                    }));
+                                  }}
+                                >
+                                  <option value="">选择不成立原因…</option>
+                                  {REVIEW_REASON_OPTIONS.map((option) => (
+                                    <option key={option.code} value={option.code}>{option.label}</option>
+                                  ))}
+                                </select>
+                              )}
+                              {bulkIssueErrors[issue.issue_id] && (
+                                <span className="aw-bulk-row-error" role="alert">
+                                  {bulkIssueErrors[issue.issue_id]}
+                                </span>
+                              )}
+                            </div>
+                          ) : issue.status === '待处理' && issue.requires_manual_review ? (
                             <>
                               <button type="button" className="btn sm primary"
-                                disabled={issueActionBusyId !== null}
+                                disabled={issueActionBusyId !== null || bulkIssueBusy}
                                 onClick={() => void reviewIssue(issue, 'confirmed')}>
                                 确认问题成立
                               </button>
                               <button type="button" className="btn sm ghost"
-                                disabled={issueActionBusyId !== null}
+                                disabled={issueActionBusyId !== null || bulkIssueBusy}
                                 onClick={() => void reviewIssue(issue, 'rejected')}
                                 title="判定该待复核问题识别不成立：必须选择原因并写入人工复核轨迹；状态会变为已忽略，不创建改善项。">
                                 不成立
@@ -841,23 +1201,28 @@ export default function AiWastePage(
                             </>
                           ) : issue.status === '已复核' ? (
                             <button type="button" className="btn sm primary"
-                              disabled={issueActionBusyId !== null}
+                              disabled={issueActionBusyId !== null || bulkIssueBusy}
                               onClick={() => void transferIssue(issue)}>
                               转入改善
                             </button>
                           ) : issue.status === '待处理' ? (
                             <>
                               <button type="button" className="btn sm primary"
-                                disabled={issueActionBusyId !== null}
+                                disabled={issueActionBusyId !== null || bulkIssueBusy}
                                 onClick={() => void transferIssue(issue)}>
                                 转入改善
                               </button>
                               <button type="button" className="btn sm ghost"
-                                disabled={issueActionBusyId !== null}
+                                disabled={issueActionBusyId !== null || bulkIssueBusy}
                                 title="不作成立/不成立判断，直接忽略；不记录复核原因，也不会创建改善项。"
                                 onClick={() => void ignoreIssue(issue)}>忽略问题</button>
                             </>
                           ) : <span className="muted">—</span>}
+                          {!bulkSelection && bulkIssueErrors[issue.issue_id] && (
+                            <span className="aw-bulk-row-error" role="alert">
+                              {bulkIssueErrors[issue.issue_id]}
+                            </span>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -991,7 +1356,7 @@ export default function AiWastePage(
                   <th style={{ width: 110 }}>涉及时长</th>
                   <th style={{ width: 90 }}>占 CT</th>
                   <th>证据</th>
-                  <th style={{ width: 110 }}>要素 seq</th>
+                  <th style={{ width: 170 }}>要素 seq / 来源段</th>
                   <th style={{ width: 140 }}>版本 / 批次</th>
                   {/* v3.51：来源列追加在末列——既有 UI 回归按 td[0..3] 取数，插在前面会错位 */}
                   <th style={{ width: 120 }}>来源</th>
@@ -1001,51 +1366,59 @@ export default function AiWastePage(
                 </tr>
               </thead>
               <tbody>
-                {findings.map((f: AiWasteFinding) => (
-                  <tr key={f.finding_id}>
-                    <td><span className="tag t-gray">{f.waste_type}</span></td>
-                    <td><span className={`tag ${AW_SEV_META[f.severity]?.cls ?? 't-gray'}`}>{AW_SEV_META[f.severity]?.label ?? f.severity}</span></td>
-                    <td className="num">{f.involved_s} s</td>
-                    <td className="num">{f.pct_of_ct}%</td>
-                    <td className="muted">{f.evidence}</td>
-                    <td className="mono">{f.element_seqs.join(', ')}</td>
-                    <td className="muted mono">v{f.version} · {f.batch_id?.slice(0, 8) ?? '人工录入'}</td>
-                    <td>
-                      <span className={`tag ${f.origin === 'manual' ? 't-amber' : 't-blue'}`}
-                        title={f.origin === 'manual' ? '人工录入（可编辑/删除）' : 'AI 识别产出（不可编辑）'}>
-                        {f.origin === 'manual' ? '人工' : 'AI'}
-                      </span>
-                      {f.origin === 'manual' && (
-                        <span style={{ marginLeft: 4 }}>
-                          <button type="button" className="btn sm ghost"
-                            onClick={() => setForm({ kind: 'finding', editing: f })}>编辑</button>
-                          <button type="button" className="btn sm ghost"
-                            onClick={() => void removeFinding(f)}>删除</button>
+                {findings.map((f: AiWasteFinding) => {
+                  const promptVersion = f.prompt_version
+                    ?? (f.batch_id === data?.batch_id ? data?.prompt_version : null);
+                  const segmentAttribution = segmentAttributionFor(f.element_seqs, promptVersion, f.origin, bySeq);
+                  return (
+                    <tr key={f.finding_id}>
+                      <td><span className="tag t-gray">{f.waste_type}</span></td>
+                      <td><span className={`tag ${AW_SEV_META[f.severity]?.cls ?? 't-gray'}`}>{AW_SEV_META[f.severity]?.label ?? f.severity}</span></td>
+                      <td className="num">{f.involved_s} s</td>
+                      <td className="num">{f.pct_of_ct}%</td>
+                      <td className="muted">{f.evidence}</td>
+                      <td className="mono">
+                        {f.element_seqs.join(', ')}
+                        <div className="muted" style={{ fontSize: 11 }}>{segmentAttribution}</div>
+                      </td>
+                      <td className="muted mono">v{f.version} · {f.batch_id?.slice(0, 8) ?? '人工录入'}</td>
+                      <td>
+                        <span className={`tag ${f.origin === 'manual' ? 't-amber' : 't-blue'}`}
+                          title={f.origin === 'manual' ? '人工录入（可编辑/删除）' : 'AI 识别产出（不可编辑）'}>
+                          {f.origin === 'manual' ? '人工' : 'AI'}
                         </span>
-                      )}
-                    </td>
-                    <td>
-                      <span className={`tag ${(f.route ?? 'finding') === 'pool' ? 't-amber' : 't-teal'}`}
-                        title={(f.route ?? 'finding') === 'pool'
-                          ? '待标定观察项：仍进清单，收益待现场标定后计值'
-                          : '确定性命中：计收益、参与优先级排序'}>
-                        {(f.route ?? 'finding') === 'pool' ? '待标定' : '确定性'}
-                      </span>
-                    </td>
-                    <td>
-                      {f.origin !== 'manual' && f.confidence ? (
-                        <span
-                          className={`tag ${AW_CONFIDENCE_META[f.confidence.level]?.cls ?? 't-gray'}`}
-                          title={`${f.confidence.reasons.join('；')}。${f.confidence.calibration_hint}`}
-                        >
-                          {f.confidence.label}
+                        {f.origin === 'manual' && (
+                          <span style={{ marginLeft: 4 }}>
+                            <button type="button" className="btn sm ghost"
+                              onClick={() => setForm({ kind: 'finding', editing: f })}>编辑</button>
+                            <button type="button" className="btn sm ghost"
+                              onClick={() => void removeFinding(f)}>删除</button>
+                          </span>
+                        )}
+                      </td>
+                      <td>
+                        <span className={`tag ${(f.route ?? 'finding') === 'pool' ? 't-amber' : 't-teal'}`}
+                          title={(f.route ?? 'finding') === 'pool'
+                            ? '待标定观察项：仍进清单，收益待现场标定后计值'
+                            : '确定性命中：计收益、参与优先级排序'}>
+                          {(f.route ?? 'finding') === 'pool' ? '待标定' : '确定性'}
                         </span>
-                      ) : (
-                        <span className="muted">人工条目</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td>
+                        {f.origin !== 'manual' && f.confidence ? (
+                          <span
+                            className={`tag ${AW_CONFIDENCE_META[f.confidence.level]?.cls ?? 't-gray'}`}
+                            title={`${f.confidence.reasons.join('；')}。${f.confidence.calibration_hint}`}
+                          >
+                            {f.confidence.label}
+                          </span>
+                        ) : (
+                          <span className="muted">人工条目</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

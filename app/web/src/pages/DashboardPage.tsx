@@ -12,8 +12,10 @@ interface Props {
   /** 可读的生效分解任务（同一工位可归属多个任务，看板按任务取数） */
   tasks: DecompositionTask[];
   loading: boolean;
+  error: string | null;
   onChange: (patch: Partial<DashboardFilters>) => void;
   onReset: () => void;
+  onRetry: () => void;
   /** 点击产线行 → 进入该产线总览（L2） */
   onOpenLine: (lineId: string) => void;
 }
@@ -59,7 +61,7 @@ function DimSelect({ label, value, options, onChange, allowAll = true }: {
  * 跨公司/跨工艺/跨产品综合视图：筛选条五维联动 → KPI → 五分布 → 产线横评表（平衡率升序）。
  * 铁律：只含聚合指标（计数/均值/汇总），不含工位要素明细；下钻即筛选（无独立公司页）。
  */
-export default function DashboardPage({ filters, summary, dim, tasks, loading, onChange, onReset, onOpenLine }: Props) {
+export default function DashboardPage({ filters, summary, dim, tasks, loading, error, onChange, onReset, onRetry, onOpenLine }: Props) {
   const { can } = useAuth();
   const activeCount = Object.entries(filters).filter(([k, v]) => k !== 'task_id' && Boolean(v)).length;
 
@@ -67,7 +69,7 @@ export default function DashboardPage({ filters, summary, dim, tasks, loading, o
   const noDataAtAll = dim != null && dim.kpis.station_count === 0;
   const noDataForFilter = !noDataAtAll && summary != null && summary.kpis.station_count === 0;
 
-  if (noDataAtAll) {
+  if (noDataAtAll && !error && !loading) {
     return (
       <div className="card empty" style={{ textAlign: 'left', padding: '28px 32px' }}>
         <h3>综合看板还没有任何数据</h3>
@@ -121,7 +123,15 @@ export default function DashboardPage({ filters, summary, dim, tasks, loading, o
         {loading && <span className="filter-loading">刷新中…</span>}
       </div>
 
-      {noDataForFilter ? (
+      {error ? (
+        <div className="card empty" role="alert">
+          <h3>综合看板加载失败</h3>
+          <p>{error}</p>
+          <button className="btn sm" onClick={onRetry}>重试</button>
+        </div>
+      ) : loading && !summary ? (
+        <div className="card empty" aria-live="polite">正在加载综合看板…</div>
+      ) : noDataForFilter ? (
         <div className="card empty">
           该筛选组合暂无数据。<button className="btn sm" onClick={onReset}>重置筛选</button>
         </div>

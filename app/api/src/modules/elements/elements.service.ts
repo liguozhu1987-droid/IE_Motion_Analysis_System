@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
-import { DataSource, In, IsNull } from 'typeorm';
+import { DataSource, EntityManager, In, IsNull } from 'typeorm';
 import { randomUUID } from 'node:crypto';
 import { Element } from '../../entities/element.entity';
 import { Station } from '../../entities/station.entity';
@@ -15,6 +15,7 @@ import { StationsService } from '../stations/stations.service';
 import { ElementRepository } from './element.repository';
 import { computeStd, validateSubmission, ValidateInput } from './validation';
 import { CycleObservationDto, ElementItemDto, SubmitElementsDto, WorkSegmentDto } from './dto';
+import { assertTaskRevisionUnsubmitted } from './task-revision-guard';
 import { ELEMENT_TYPES, HANDS, VA_CLASSES, elementId, taskElementId, round2, round3, stripVaMarker, today } from '../../core/shared/util';
 import { parseCsv, toCsv } from '../../core/shared/csv';
 import { currentTenantId } from '../../tenant/tenant-context';
@@ -31,6 +32,7 @@ import {
 } from './cycle-metrics';
 import { loadCycleTemplateActions } from './cycle-template-actions';
 import { aggregateWorkSegments, type WorkSegmentAggregation } from './segment-metrics';
+import { makeBucketResolver } from '../batch-export/time-buckets';
 
 /**
  * 要素分解服务（MVP elements/service.js 1:1 平移）。
@@ -72,6 +74,32 @@ export class ElementsService {
       }
     }
     return map;
+  }
+
+  private typeBucketResolver() {
+    return makeBucketResolver(this.rules.getActive('motion_standard').json);
+  }
+
+  private async assertTaskRevisionUnsubmittedInManager(
+    manager: EntityManager,
+    tenantId: string,
+    taskId: string,
+    stationId: string,
+    version: number,
+  ): Promise<void> {
+    const revisionWhere = { tenant_id: tenantId, task_id: taskId, station_id: stationId, bol_version: version };
+    const [elementCount, cycleCount, activeSegmentCount] = await Promise.all([
+      manager.getRepository(Element).count({ where: revisionWhere as any }),
+      manager.getRepository(CycleObservation).count({ where: revisionWhere as any }),
+      manager.getRepository(DecompositionSegment).count({
+        where: { ...revisionWhere, is_active: 1 } as any,
+      }),
+    ]);
+    assertTaskRevisionUnsubmitted(version, {
+      elements: elementCount,
+      cycles: cycleCount,
+      active_segments: activeSegmentCount,
+    });
   }
 
   /** 当前版本要素列表（按 seq 升序；工位不存在 → 404） */
@@ -182,6 +210,7 @@ export class ElementsService {
     const warnings: { code: string; message: string }[] = [];
     const inputs = [];
     const policy = this.samplePolicy();
+    const typeBucketOf = this.typeBucketResolver();
     for (const segment of segments) {
       if (!segment.is_required && segment.elements.length === 0 && segment.cycles.length === 0) continue;
       const segmentPayload = {
@@ -191,10 +220,11 @@ export class ElementsService {
       } as SubmitElementsDto;
       const base = validateSubmission({
         elements: segment.elements as any[],
+        cycles: segment.cycles,
         cycle_count: segment.cycles.length ? policy.min_cycles : payload.cycle_count,
         cv: segment.cycles.length ? 0 : payload.cv,
         ...policy,
-      }, this.defaultVaMap(), this.typeFormats());
+      }, this.defaultVaMap(), this.typeFormats(), typeBucketOf);
       const cycle = await this.validateCyclePayload(segmentPayload, taskId, user, stationId);
       errors.push(...base.errors.map((error) => ({ ...error, message: `作业段「${segment.segment_name}」：${error.message}` })));
       errors.push(...cycle.errors.map((error) => ({ ...error, message: `作业段「${segment.segment_name}」：${error.message}` })));
@@ -487,13 +517,14 @@ export class ElementsService {
     const policy = this.samplePolicy();
     const input: ValidateInput = {
       elements: (payload.elements ?? []) as any[],
+      cycles: payload.cycles,
       cycle_count: payload.cycles?.length ? policy.min_cycles : payload.cycle_count,
       cv: payload.cycles?.length ? 0 : payload.cv,
       min_cycles: policy.min_cycles,
       cv_threshold: policy.cv_threshold,
       high_cv_min_cycles: policy.high_cv_min_cycles,
     };
-    const result = validateSubmission(input, this.defaultVaMap(), this.typeFormats());
+    const result = validateSubmission(input, this.defaultVaMap(), this.typeFormats(), this.typeBucketResolver());
     const cycleResult = await this.validateCyclePayload(payload, taskScope.task_id, user, stationId);
     const errors = [...result.errors, ...cycleResult.errors];
     const warnings = [...result.warnings, ...cycleResult.warnings];
@@ -523,6 +554,13 @@ export class ElementsService {
     const scope = await this.scope.assertWritable(element.station_id, taskId, user);
     if (element.task_id !== scope.task_id) {
       throw new NotFoundException(`要素 ${elementId} 不属于当前任务`);
+    }
+    if (scope.task_id) {
+      assertTaskRevisionUnsubmitted(Number(element.bol_version), {
+        elements: 1,
+        cycles: 0,
+        active_segments: 0,
+      });
     }
     return element;
   }
@@ -575,6 +613,15 @@ export class ElementsService {
     } else if (payload.bol_version !== undefined && Number(payload.bol_version) !== version) {
       throw new ConflictException(`只能提交当前版本 v${version}（封存版本只读）`);
     }
+    if (scope.task_id) {
+      await this.assertTaskRevisionUnsubmittedInManager(
+        this.ds.manager,
+        currentTenantId() ?? 'DEFAULT',
+        scope.task_id,
+        stationId,
+        version,
+      );
+    }
     if (segments?.length) {
       const submittedIds = segments.map((segment) => segment.segment_id!);
       const persistedSegments = await this.ds.getRepository(DecompositionSegment).find({
@@ -615,12 +662,14 @@ export class ElementsService {
       : validateSubmission(
         {
           elements: submittedElements as any[],
+          cycles: submittedCycles,
           cycle_count: submittedCycles.length ? this.samplePolicy().min_cycles : payload.cycle_count,
           cv: submittedCycles.length ? 0 : payload.cv,
           ...this.samplePolicy(),
         },
         this.defaultVaMap(),
         this.typeFormats(),
+        this.typeBucketResolver(),
       );
     const errors = [...baseResult.errors, ...cycleResult.errors];
     const warnings = [...baseResult.warnings, ...cycleResult.warnings];
@@ -658,6 +707,15 @@ export class ElementsService {
     }
 
     const result = await this.repo.transaction(async (mgr) => {
+      if (scope.task_id) {
+        await this.assertTaskRevisionUnsubmittedInManager(
+          mgr,
+          tenantId,
+          scope.task_id,
+          stationId,
+          version,
+        );
+      }
       // A-103-1：delete 必须带 task_id —— 否则提交 T1 会连坐删掉同工位同版本的 T2 要素
       await mgr.delete(Element, withTask({ station_id: stationId, bol_version: version, tenant_id: tenantId }, scope));
       if (scope.task_id) {
@@ -785,7 +843,8 @@ export class ElementsService {
           seq,
           start_ms: Math.round(Number(el.start_ms)),
           dur_s: round2(Number(el.dur_s)),
-          hand: el.hand,
+          actor_kind: el.actor_kind === 'machine' ? 'machine' : 'person',
+          hand: el.actor_kind === 'machine' ? 'B' : el.hand,
           type: el.type,
           desc: String(el.desc ?? '').trim().slice(0, 120),
           va_class: el.va_class ?? defaults[el.type] ?? 'RNVA',
@@ -798,7 +857,9 @@ export class ElementsService {
           source: (el.source === 'ai_assisted' ? 'ai_assisted' : 'manual'),
           rating,
           allowance,
-          std_time: computeStd(el.dur_s as number, rating, allowance),
+          std_time: el.actor_kind === 'machine'
+            ? 0
+            : computeStd(el.dur_s as number, rating, allowance),
           bol_version: version,
           cycle_id: el.cycle_id ?? null,
           cycle_action_key: cycleActionKeyByItem.get(el) ?? el.cycle_action_key ?? null,
@@ -806,6 +867,16 @@ export class ElementsService {
           activity_kind: el.activity_kind === 'periodic' ? 'periodic' : 'cycle',
           frequency_qty: el.activity_kind === 'periodic' ? Number(el.frequency_qty ?? 1) : 1,
           frequency_unit: el.activity_kind === 'periodic' ? (el.frequency_unit ?? 'piece') : 'piece',
+          machine_desc: el.actor_kind !== 'machine' && el.machine_enabled
+            ? String(el.machine_desc ?? '').trim().slice(0, 120)
+            : null,
+          machine_start_ms: el.actor_kind !== 'machine' && el.machine_enabled
+            ? Math.round(Number(el.machine_start_ms))
+            : null,
+          machine_end_ms: el.actor_kind !== 'machine' && el.machine_enabled
+            ? Math.round(Number(el.machine_end_ms))
+            : null,
+          wait_mode: el.wait_mode ?? null,
         });
         await mgr.save(row);
       }
@@ -998,7 +1069,7 @@ export class ElementsService {
     );
     const header = ['工位编码', '版本', '序号', '手别', '类型', '描述', '时长s', 'VA类别', '异常标记', '异常原因', '评比', '宽放', '标准工时', '起点ms'];
     const rows = [header, ...elements.map((el) => [
-      station.station_id, station.version, el.seq, el.hand, el.type, el.desc, el.dur_s, el.va_class,
+      station.station_code, station.version, el.seq, el.hand, el.type, el.desc, el.dur_s, el.va_class,
       el.outlier_flag, el.outlier_reason ?? '', el.rating, el.allowance, el.std_time, el.start_ms,
     ])];
     /* UTF-8 BOM：Excel 打开无 BOM 的 UTF-8 CSV 会按本机 ANSI（GBK）解码，
@@ -1013,6 +1084,13 @@ export class ElementsService {
     const scope = await this.scope.assertWritable(element.station_id, taskId);
     if (element.task_id !== scope.task_id) {
       throw new NotFoundException(`要素 ${elementIdValue} 不属于当前任务`);
+    }
+    if (scope.task_id) {
+      assertTaskRevisionUnsubmitted(Number(element.bol_version), {
+        elements: 1,
+        cycles: 0,
+        active_segments: 0,
+      });
     }
     const station = await this.stations.get(element.station_id);
     const selectedVersion = await this.scope.selectedStationVersion(element.station_id, scope.task_id, station.version);
@@ -1038,6 +1116,13 @@ export class ElementsService {
     const scope = await this.scope.assertWritable(element.station_id, taskId);
     if (element.task_id !== scope.task_id) {
       throw new NotFoundException(`要素 ${elementIdValue} 不属于当前任务`);
+    }
+    if (scope.task_id) {
+      assertTaskRevisionUnsubmitted(Number(element.bol_version), {
+        elements: 1,
+        cycles: 0,
+        active_segments: 0,
+      });
     }
     const station = await this.stations.get(element.station_id);
     const selectedVersion = await this.scope.selectedStationVersion(element.station_id, scope.task_id, station.version);

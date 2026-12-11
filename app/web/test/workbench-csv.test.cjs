@@ -63,6 +63,7 @@ try {
         desc: '拿取, "样件"\n放入工装', va_class: 'VA', va_reason: '装入产品的物料',
         outlier_flag: 1, outlier_reason: '', rating: 1.1, allowance: 0.15,
         rated: 'batch', source: 'ai_assisted', cycle_id: 'cycle-1',
+        machine_enabled: true, machine_desc: '设备压合', machine_start_ms: 1800, machine_end_ms: 2700,
       },
       {
         seq: 1, start_ms: 0, dur_s: 0.1, hand: 'L', type: '伸手', desc: '取料',
@@ -98,11 +99,14 @@ try {
     index('序号') < index('起点ms')
       && index('起点ms') < index('手别')
       && index('单件标准工时') < index('循环号')
-      && header.length === 21
+      && header.length === 26
       && header[18] === '循环号'
       && header[19] === '作业类别'
       && header[20] === '周期频次'
-      && rows.every((row) => row.length === 21));
+      && header[21] === '设备作业内容'
+      && header[24] === '设备运行时长s'
+      && header[25] === '等待时人员状态'
+      && rows.every((row) => row.length === 26));
   ok('导入兼容必需列名保持不变',
     ['序号', '手别', '类型', '描述', '时长s', 'VA类别', '异常标记', '异常原因', '评比', '宽放']
       .every((name) => index(name) >= 0));
@@ -120,6 +124,11 @@ try {
       && second[index('异常原因')] === '未填写'
       && second[index('要素来源')] === 'AI辅助'
       && second[index('循环号')] === '1'
+      && second[index('设备作业内容')] === '设备压合'
+      && second[index('设备起点ms')] === '1800'
+      && second[index('设备止点ms')] === '2700'
+      && second[index('设备运行时长s')] === '0.9'
+      && second[index('等待时人员状态')] === '—'
       && third[index('作业类别')] === '周期作业'
       && third[index('周期频次')] === '每 10 件'
       && !['循环起点ms', '循环止点ms', '循环状态', '纳入统计', '循环原因',

@@ -1,6 +1,6 @@
 import { Type } from 'class-transformer';
 import {
-  ArrayMaxSize, IsArray, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, ValidateNested, Min, Max,
+  ArrayMaxSize, ArrayUnique, IsArray, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, ValidateNested, Min, Max,
 } from 'class-validator';
 import {
   CASE_PRODUCERS, CASE_REJECT_REASON_CODES, ECRS_METHODS, ELEMENT_SOURCES, MOTION_ECONOMY_CODES,
@@ -80,4 +80,24 @@ export class UpdateActualsDto {
 export class VerifyCaseDto {
   @IsOptional() @IsNumber() @Min(0) after_ct?: number;
   @IsOptional() @IsString() @Length(0, 256) note?: string;
+}
+
+export class CaseElementMappingGroupDto {
+  @IsArray() @ArrayMaxSize(200) @ArrayUnique() @IsString({ each: true }) @Length(1, 96, { each: true })
+  before_element_ids!: string[];
+
+  @IsArray() @ArrayMaxSize(200) @ArrayUnique() @IsString({ each: true }) @Length(1, 96, { each: true })
+  after_element_ids!: string[];
+
+  @IsIn(['unchanged', 'modified', 'merged', 'split', 'removed', 'added', 'unmatched'])
+  change_type!: string;
+
+  @IsOptional() @IsString() @Length(0, 256) reason?: string;
+}
+
+export class SaveCaseAttributionDto {
+  @IsInt() @Min(1) after_bol_version!: number;
+  @IsArray() @ArrayMaxSize(200) @ValidateNested({ each: true })
+  @Type(() => CaseElementMappingGroupDto)
+  mappings!: CaseElementMappingGroupDto[];
 }

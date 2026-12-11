@@ -1,4 +1,4 @@
-import { Injectable, Inject, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Injectable, Inject, ServiceUnavailableException, UnprocessableEntityException } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { LlmGatewayService } from '../../ai/llm-gateway.service';
@@ -8,6 +8,10 @@ import { APP_CONFIG } from '../../core/config/configuration';
 import { AppConfig } from '../../core/config/configuration';
 import { AiSetting } from '../ai-suggest/entities/ai-setting.entity';
 import { AiLlmProfile } from '../ai-suggest/entities/ai-llm-profile.entity';
+import {
+  buildTaskLineBalancePrompt, parseTaskLineBalanceSuggestions,
+  type LineBalanceAction, type LineBalanceStation,
+} from './line-balance-suggestions';
 
 /**
  * AI 洞察服务（v3.53）：统一收敛「诊断 / 解读」两类纯文案生成。
@@ -51,6 +55,83 @@ export class AiInsightService {
       status: 'pending_review',
       generated_by: 'ai',
       model: endpoint.model,
+    };
+  }
+
+  /** Task-level line balance advice; preview-only and deliberately not persisted. */
+  async generateLineBalanceSuggestions(taskId: string, lineId: string) {
+    const line = await this.analysis.analyzeLine(lineId, undefined, taskId);
+    if (!line.rows?.length) {
+      throw new BadRequestException('任务中暂无已分解工位，无法生成线平衡建议。');
+    }
+
+    const stations: LineBalanceStation[] = [];
+    for (const row of line.rows) {
+      const stationAnalysis = await this.analysis.analyzeStation(row.station_id, taskId);
+      const detail = Array.isArray(stationAnalysis.detail)
+        ? stationAnalysis.detail as LineBalanceAction[]
+        : [];
+      const actions = [...detail]
+        .sort((a, b) => Number(b.std_time) - Number(a.std_time))
+        .slice(0, 8)
+        .sort((a, b) => Number(a.seq) - Number(b.seq));
+      stations.push({
+        station_id: String(row.station_id),
+        station_code: String(row.station_code ?? row.station_id),
+        name: String(row.name ?? row.station_code ?? row.station_id),
+        version: Number(row.version) || 1,
+        seq_no: Number(row.seq_no) || stations.length + 1,
+        ct_s: Number(row.ct_s) || 0,
+        tt_s: Number(row.tt_s) || 0,
+        va_pct: Number(row.va_pct) || 0,
+        element_count: Number(row.element_count) || detail.length,
+        actions,
+      });
+    }
+
+    const endpoint = await this.effectiveAi();
+    if (!endpoint.enabled) {
+      throw new ServiceUnavailableException('AI 建议未启用；请在 AI 配置页开启服务后重试。');
+    }
+    const context = buildTaskLineBalancePrompt({
+      task_id: taskId,
+      balance_rate: Number(line.balance_rate) || 0,
+      expected_station_count: Number(line.expected_station_count) || line.rows.length,
+      stations,
+      missing_station_ids: Array.isArray(line.missing_station_ids) ? line.missing_station_ids : [],
+    });
+    const response = await this.llm.chat(
+      [
+        { role: 'system', content: LINE_BALANCE_SYSTEM_PROMPT },
+        { role: 'user', content: context },
+      ],
+      {
+        maxTokens: 1800, temperature: 0.25, ignoreGlobalSwitch: true,
+        endpoint: { baseUrl: endpoint.baseUrl, apiKey: endpoint.apiKey, model: endpoint.model },
+      },
+    );
+
+    let parsed: ReturnType<typeof parseTaskLineBalanceSuggestions>;
+    try {
+      parsed = parseTaskLineBalanceSuggestions(response.text, stations);
+    } catch (error) {
+      throw new UnprocessableEntityException(
+        error instanceof Error ? `AI 建议格式无效：${error.message}` : 'AI 建议格式无效，未能解析响应。',
+      );
+    }
+
+    return {
+      task_id: taskId,
+      generated_at: new Date().toISOString(),
+      generated_by: 'ai',
+      status: 'pending_review',
+      model: endpoint.model,
+      balance_rate: Number(line.balance_rate) || 0,
+      station_count: Number(line.station_count) || 0,
+      expected_station_count: Number(line.expected_station_count) || line.rows.length,
+      missing_station_ids: Array.isArray(line.missing_station_ids) ? line.missing_station_ids : [],
+      discarded_count: parsed.discarded_count,
+      suggestions: parsed.suggestions,
     };
   }
 
@@ -185,6 +266,10 @@ const DIAGNOSE_SYSTEM_PROMPT = `你是工业工程(IE)分析助手。基于给�
 1) 一句话根因诊断（为什么该工位效率/增值比偏低）；
 2) 3 条具体、可落地的改善方向（每条一句话）。
 严格要求：纯定性描述，绝对不要输出任何具体秒数、百分比数值、金额；不要编造数据；用 Markdown 有序列表呈现改善方向。`;
+
+const LINE_BALANCE_SYSTEM_PROMPT = `你是工业工程(IE)线平衡改善助手。只基于输入的任务锁定工位、动作要素和工时负荷，提出待现场评估的跨工位平衡建议。
+必须遵守：任务范围内分析；不能把不同作业段的相似描述当作同一动作；不能虚构工位、动作序号、数据、节省量或达标承诺；不得建议绕过工艺顺序、质量、安全、人体工学、设备能力或人员资质约束。对转移、合并、自动化等措施，必须标明需相关责任方验证。
+仅输出符合用户给定字段的 JSON 数组，不要输出 Markdown 或额外说明。建议只是待评估项，不是已批准的工艺决定。`;
 
 const INTERPRET_SYSTEM_PROMPT = `你是工业工程(IE)分析助手。基于给定的前后版本对比数据，用简体中文输出：
 1) 变化解读（效率/NVA/VA 发生了什么变化及可能原因）；

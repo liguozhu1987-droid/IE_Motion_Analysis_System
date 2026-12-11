@@ -8,6 +8,7 @@ interface CycleLike {
   include_in_stats: boolean;
   cycle_template_id?: string | null;
   start_ms: number;
+  end_ms?: number;
 }
 
 interface ActionLike {
@@ -18,6 +19,7 @@ interface ActionLike {
   seq: number;
   start_ms: number;
   dur_s: number;
+  actor_kind?: 'person' | 'machine';
   rating: number;
   allowance: number;
   hand: string;
@@ -25,6 +27,7 @@ interface ActionLike {
   desc: string;
   va_class: string;
   source?: string;
+  rated?: 'batch' | 'hand';
   outlier_flag: number;
   activity_kind?: 'cycle' | 'periodic';
   frequency_qty?: number;
@@ -115,12 +118,48 @@ function round2(value: number): number {
   return Math.round(scaled + Number.EPSILON * Math.abs(scaled)) / 100;
 }
 
+function intervalUnionSeconds(intervals: Array<{ start: number; end: number }>): number {
+  const ordered = intervals.filter((interval) => interval.end > interval.start)
+    .sort((left, right) => left.start - right.start);
+  let totalMs = 0;
+  let rangeStart: number | null = null;
+  let rangeEnd = 0;
+  for (const interval of ordered) {
+    if (rangeStart === null) {
+      rangeStart = interval.start;
+      rangeEnd = interval.end;
+    } else if (interval.start <= rangeEnd) {
+      rangeEnd = Math.max(rangeEnd, interval.end);
+    } else {
+      totalMs += rangeEnd - rangeStart;
+      rangeStart = interval.start;
+      rangeEnd = interval.end;
+    }
+  }
+  if (rangeStart !== null) totalMs += rangeEnd - rangeStart;
+  return totalMs / 1000;
+}
+
 export interface WorkbenchStandardBreakdown {
   ct: number;
   va: number;
   rnva: number;
   nva: number;
   outliers: number;
+}
+
+export interface WorkbenchSegmentBreakdownInput {
+  include_in_ct: boolean | number;
+  cycles: CycleLike[];
+  elements: ActionLike[];
+  templates: TemplateLike[];
+}
+
+export interface WorkbenchStationBreakdown extends WorkbenchStandardBreakdown {
+  elementCount: number;
+  unratedCount: number;
+  vaPct: number;
+  handCount: Record<'L' | 'R' | 'B', number>;
 }
 
 function normalizedDescription(description: string): string {
@@ -163,7 +202,7 @@ export function calculateWorkbenchStandardBreakdown(
   let nva = 0;
   let outliers = 0;
   if (cycles.length === 0) {
-    for (const element of elements) {
+    for (const element of elements.filter((item) => item.actor_kind !== 'machine')) {
       if (Number(element.outlier_flag) === 1) {
         outliers += 1;
         continue;
@@ -176,13 +215,25 @@ export function calculateWorkbenchStandardBreakdown(
       else if (element.va_class === 'RNVA') rnva += standardTime;
       else nva += standardTime;
     }
-    return { ct: round2(ct), va: round2(va), rnva: round2(rnva), nva: round2(nva), outliers };
+    const machineGroups = new Map<string, ActionLike[]>();
+    for (const element of elements.filter((item) => item.actor_kind === 'machine' && Number(item.outlier_flag) !== 1)) {
+      const group = element.cycle_id ?? 'unassigned';
+      machineGroups.set(group, [...(machineGroups.get(group) ?? []), element]);
+    }
+    const machineTimes = [...machineGroups.values()].map((group) => intervalUnionSeconds(group.map((element) => ({
+      start: Number(element.start_ms),
+      end: Number(element.start_ms) + Math.round(Number(element.dur_s) * 1000),
+    }))));
+    const machineAverage = machineTimes.length > 0
+      ? machineTimes.reduce((sum, duration) => sum + duration, 0) / machineTimes.length
+      : 0;
+    return { ct: round2(Math.max(ct, machineAverage)), va: round2(va), rnva: round2(rnva), nva: round2(nva), outliers };
   }
 
   const included = cycles.filter((cycle) => cycle.include_in_stats && cycle.good_qty > 0);
   const standardCycles = included.filter((cycle) => cycle.status === 'normal' || cycle.status === 'variant');
   const normalCycles = standardCycles.filter((cycle) => cycle.status === 'normal');
-  for (const element of elements.filter((item) => item.activity_kind === 'periodic')) {
+  for (const element of elements.filter((item) => item.activity_kind === 'periodic' && item.actor_kind !== 'machine')) {
     if (Number(element.outlier_flag) === 1) {
       outliers += 1;
       continue;
@@ -221,7 +272,7 @@ export function calculateWorkbenchStandardBreakdown(
     const descriptorOccurrences = new Map<string, number>();
     const explicitOccurrences = new Map<string, number>();
     const ordered = elements
-      .filter((element) => element.cycle_id === cycle.cycle_id)
+      .filter((element) => element.cycle_id === cycle.cycle_id && element.actor_kind !== 'machine')
       .sort((a, b) => a.start_ms - b.start_ms || a.seq - b.seq);
     for (const action of ordered) {
       const sourceBase = descriptorBase(action, true);
@@ -303,5 +354,72 @@ export function calculateWorkbenchStandardBreakdown(
     else nva += standardTime;
   }
 
+  const cycleCtSamples = standardCycles.map((cycle) => {
+    const cycleStart = Number(cycle.start_ms);
+    const cycleEnd = Number.isFinite(Number(cycle.end_ms)) ? Number(cycle.end_ms) : Number.POSITIVE_INFINITY;
+    const machineDuration = intervalUnionSeconds(elements
+      .filter((element) => element.actor_kind === 'machine'
+        && element.cycle_id === cycle.cycle_id
+        && Number(element.outlier_flag) !== 1)
+      .map((element) => ({
+        start: Math.max(cycleStart, Number(element.start_ms)),
+        end: Math.min(cycleEnd, Number(element.start_ms) + Math.round(Number(element.dur_s) * 1000)),
+      }))) / Math.max(1, Number(cycle.good_qty));
+    return Math.max(ct, machineDuration);
+  });
+  if (cycleCtSamples.length > 0) {
+    ct = cycleCtSamples.reduce((sum, sample) => sum + sample, 0) / cycleCtSamples.length;
+  }
+
   return { ct: round2(ct), va: round2(va), rnva: round2(rnva), nva: round2(nva), outliers };
+}
+
+export function calculateWorkbenchStationBreakdown(
+  segments: WorkbenchSegmentBreakdownInput[],
+): WorkbenchStationBreakdown {
+  let ct = 0;
+  let va = 0;
+  let rnva = 0;
+  let nva = 0;
+  let outliers = 0;
+  let elementCount = 0;
+  let unratedCount = 0;
+  const handCount: Record<'L' | 'R' | 'B', number> = { L: 0, R: 0, B: 0 };
+
+  for (const segment of segments) {
+    elementCount += segment.elements.length;
+    for (const element of segment.elements) {
+      if (element.activity_kind !== 'periodic' && (element.hand === 'L' || element.hand === 'R' || element.hand === 'B')) {
+        handCount[element.hand] += 1;
+      }
+    }
+
+    const breakdown = calculateWorkbenchStandardBreakdown(
+      segment.cycles,
+      segment.elements,
+      segment.templates,
+    );
+    outliers += breakdown.outliers;
+    if (segment.include_in_ct !== true && Number(segment.include_in_ct) !== 1) continue;
+
+    ct += breakdown.ct;
+    va += breakdown.va;
+    rnva += breakdown.rnva;
+    nva += breakdown.nva;
+    unratedCount += segment.elements.filter((element) => !element.rated).length;
+  }
+
+  const roundedCt = round2(ct);
+  const roundedVa = round2(va);
+  return {
+    ct: roundedCt,
+    va: roundedVa,
+    rnva: round2(rnva),
+    nva: round2(nva),
+    outliers,
+    elementCount,
+    unratedCount,
+    vaPct: roundedCt > 0 ? Math.round((roundedVa / roundedCt) * 1000) / 10 : 0,
+    handCount,
+  };
 }

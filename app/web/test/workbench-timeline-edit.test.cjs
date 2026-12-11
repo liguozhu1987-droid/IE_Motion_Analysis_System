@@ -19,48 +19,117 @@ const action = (key, start_ms, dur_s, overrides = {}) => ({
 });
 
 try {
-  const { rollTimelineEnd, rippleInsert, rippleDelete } = require(output);
+  const {
+    rippleResizeEnd, rippleInsert, rippleDelete,
+    shiftMachineIntervalForStartChange, shiftMachineIntervalsForMovedElements,
+    syncMachineIntervalWithActionEdit,
+  } = require(output);
 
-  const rolled = rollTimelineEnd([
+  const extended = rippleResizeEnd([
     action('a', 0, 1, { hand: 'L' }),
     action('next-opposite-hand', 1000, 2, { hand: 'R' }),
     action('same-hand-later', 3000, 1, { hand: 'L' }),
     action('other-cycle', 1000, 1, { hand: 'R', cycle_id: 'c2' }),
     action('periodic', 1000, 1, { hand: 'R', activity_kind: 'periodic' }),
-  ], 'a', 1500, 30);
-  assert.equal(rolled.actualEndMs, 1500);
-  assert.equal(rolled.rolledKey, 'next-opposite-hand');
-  assert.equal(rolled.elements.find((item) => item.key === 'next-opposite-hand').start_ms, 1500);
-  assert.equal(rolled.elements.find((item) => item.key === 'next-opposite-hand').dur_s, 1.5);
-  assert.equal(rolled.elements.find((item) => item.key === 'same-hand-later').start_ms, 3000);
-  assert.equal(rolled.elements.find((item) => item.key === 'other-cycle').start_ms, 1000);
-  assert.equal(rolled.elements.find((item) => item.key === 'periodic').start_ms, 1000);
+  ], 'a', 1500, 30, 5000);
+  assert.equal(extended.actualEndMs, 1500);
+  assert.equal(extended.shiftedCount, 2);
+  assert.equal(extended.elements.find((item) => item.key === 'next-opposite-hand').start_ms, 1500);
+  assert.equal(extended.elements.find((item) => item.key === 'next-opposite-hand').dur_s, 2);
+  assert.equal(extended.elements.find((item) => item.key === 'same-hand-later').start_ms, 3500);
+  assert.equal(extended.elements.find((item) => item.key === 'other-cycle').start_ms, 1000);
+  assert.equal(extended.elements.find((item) => item.key === 'periodic').start_ms, 1000);
 
-  const afterParallel = rollTimelineEnd([
+  const equipmentTimeline = [
+    action('resize-anchor', 0, 1),
+    action('equipment-next', 1000, 1, { machine_start_ms: 1100, machine_end_ms: 1800 }),
+  ];
+  const equipmentResize = rippleResizeEnd(equipmentTimeline, 'resize-anchor', 1500, 30, 4000);
+  const shiftedEquipment = shiftMachineIntervalsForMovedElements(equipmentTimeline, equipmentResize.elements);
+  assert.equal(shiftedEquipment.find((item) => item.key === 'equipment-next').start_ms, 1500);
+  assert.equal(shiftedEquipment.find((item) => item.key === 'equipment-next').machine_start_ms, 1600);
+  assert.equal(shiftedEquipment.find((item) => item.key === 'equipment-next').machine_end_ms, 2300);
+
+  const alignedEquipmentResize = rippleResizeEnd([
+    action('aligned', 1000, 1, { machine_start_ms: 1000, machine_end_ms: 2000 }),
+  ], 'aligned', 1500, 30, 4000);
+  assert.equal(alignedEquipmentResize.actualEndMs, 1500);
+  assert.equal(alignedEquipmentResize.machineIntervalSynced, true);
+  assert.equal(alignedEquipmentResize.elements[0].machine_start_ms, 1000);
+  assert.equal(alignedEquipmentResize.elements[0].machine_end_ms, 1500);
+
+  const alignedActionStartEdit = syncMachineIntervalWithActionEdit(
+    action('aligned-start', 1000, 1, { machine_start_ms: 1000, machine_end_ms: 2000 }),
+    action('aligned-start', 1200, 0.8, { machine_start_ms: 1000, machine_end_ms: 2000 }),
+  );
+  assert.equal(alignedActionStartEdit.machine_start_ms, 1200);
+  assert.equal(alignedActionStartEdit.machine_end_ms, 2000);
+
+  const alignedActionDurationEdit = syncMachineIntervalWithActionEdit(
+    action('aligned-duration', 1000, 1, { machine_start_ms: 1000, machine_end_ms: 2000 }),
+    action('aligned-duration', 1000, 1.5, { machine_start_ms: 1000, machine_end_ms: 2000 }),
+  );
+  assert.equal(alignedActionDurationEdit.machine_start_ms, 1000);
+  assert.equal(alignedActionDurationEdit.machine_end_ms, 2500);
+
+  const independentEquipmentResize = rippleResizeEnd([
+    action('independent', 1000, 1, { machine_start_ms: 1100, machine_end_ms: 1900 }),
+  ], 'independent', 1500, 30, 4000);
+  assert.equal(independentEquipmentResize.machineIntervalSynced, false);
+  assert.equal(independentEquipmentResize.elements[0].machine_start_ms, 1100);
+  assert.equal(independentEquipmentResize.elements[0].machine_end_ms, 1900);
+  const independentActionEdit = syncMachineIntervalWithActionEdit(
+    action('independent-start', 1000, 1, { machine_start_ms: 1100, machine_end_ms: 1900 }),
+    action('independent-start', 1200, 0.8, { machine_start_ms: 1100, machine_end_ms: 1900 }),
+  );
+  assert.equal(independentActionEdit.machine_start_ms, 1100);
+  assert.equal(independentActionEdit.machine_end_ms, 1900);
+
+  const manuallyMovedEquipment = shiftMachineIntervalForStartChange(
+    action('manual-move', 500, 1, { machine_start_ms: 700, machine_end_ms: 1200 }),
+    -200,
+  );
+  assert.equal(manuallyMovedEquipment.machine_start_ms, 500);
+  assert.equal(manuallyMovedEquipment.machine_end_ms, 1000);
+
+  const afterParallel = rippleResizeEnd([
     action('a', 0, 1, { hand: 'L' }),
     action('overlapping-opposite-hand', 900, 2, { hand: 'R' }),
     action('next-after-parallel', 1000, 1, { hand: 'B' }),
-  ], 'a', 1200, 30);
-  assert.equal(afterParallel.rolledKey, 'next-after-parallel');
+  ], 'a', 1200, 30, 4000);
+  assert.equal(afterParallel.shiftedCount, 1);
   assert.equal(afterParallel.elements.find((item) => item.key === 'overlapping-opposite-hand').start_ms, 900);
   assert.equal(afterParallel.elements.find((item) => item.key === 'next-after-parallel').start_ms, 1200);
 
-  const gap = rollTimelineEnd([action('a', 0, 1), action('b', 1200, 1)], 'a', 800, 30);
-  assert.equal(gap.rolledKey, null);
-  assert.equal(gap.elements.find((item) => item.key === 'b').start_ms, 1200);
+  const gap = rippleResizeEnd([
+    action('a', 0, 1),
+    action('b', 1200, 1),
+    action('c', 2200, 0.5),
+  ], 'a', 1500, 30, 4000);
+  assert.equal(gap.elements.find((item) => item.key === 'b').start_ms, 1700);
+  assert.equal(gap.elements.find((item) => item.key === 'c').start_ms, 2700);
+  assert.equal(gap.elements.find((item) => item.key === 'b').dur_s, 1);
 
-  const parallel = rollTimelineEnd([
-    action('a', 0, 1, { hand: 'L' }),
-    action('overlapping-opposite-hand', 900, 1, { hand: 'R' }),
-  ], 'a', 800, 30);
-  assert.equal(parallel.rolledKey, null);
-  assert.equal(parallel.elements.find((item) => item.key === 'overlapping-opposite-hand').start_ms, 900);
+  const shortened = rippleResizeEnd([
+    action('a', 0, 1.5),
+    action('b', 1700, 1),
+    action('c', 2700, 0.5),
+  ], 'a', 1200, 30, 4000);
+  assert.equal(shortened.actualEndMs, 1200);
+  assert.equal(shortened.elements.find((item) => item.key === 'b').start_ms, 1400);
+  assert.equal(shortened.elements.find((item) => item.key === 'c').start_ms, 2400);
+  assert.equal(shortened.elements.find((item) => item.key === 'b').dur_s, 1);
 
-  const clamped = rollTimelineEnd([action('a', 0, 1), action('b', 1000, 1)], 'a', 2500, 30);
-  assert.equal(clamped.actualEndMs, 1970);
-  assert.equal(clamped.elements.find((item) => item.key === 'b').start_ms, 1970);
-  assert.equal(clamped.elements.find((item) => item.key === 'b').dur_s, 0.03);
-  assert.equal(clamped.clamped, true);
+  const clamped = rippleResizeEnd([
+    action('a', 0, 1),
+    action('b', 1000, 1),
+    action('c', 2000, 1),
+  ], 'a', 2000, 30, 3500);
+  assert.equal(clamped.actualEndMs, 1500);
+  assert.equal(clamped.elements.find((item) => item.key === 'b').start_ms, 1500);
+  assert.equal(clamped.elements.find((item) => item.key === 'b').dur_s, 1);
+  assert.equal(clamped.elements.find((item) => item.key === 'c').start_ms, 2500);
+  assert.equal(clamped.cycleEndClamped, true);
 
   const items = [
     action('anchor', 0, 1),

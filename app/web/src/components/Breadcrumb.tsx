@@ -23,6 +23,7 @@ const PAGE_LABEL: Record<string, string> = {
   workbench: '分解工作台',
   analysis: '分析结果',
   compare: '改善对比',
+  'task-compare': '任务产线改善对比',
   diff: '版本 Diff',
   improvements: '改善任务',
   videos: '视频库',
@@ -91,8 +92,12 @@ export default function Breadcrumb({ page, lineId, station, sameLineStations, on
           ) : (
             <span className="crumb-cur">{station!.name}</span>
           )}
-          <span className="crumb-sep">›</span>
-          <span className="crumb-cur"><b>{PAGE_LABEL[page] ?? page}</b></span>
+          {page !== 'workbench' && (
+            <>
+              <span className="crumb-sep">›</span>
+              <span className="crumb-cur"><b>{PAGE_LABEL[page] ?? page}</b></span>
+            </>
+          )}
         </>
       )}
       {!onStationPage && page !== 'stations' && (

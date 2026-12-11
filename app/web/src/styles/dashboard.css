@@ -112,6 +112,42 @@
 .pick { cursor: pointer; transition: background var(--dur) var(--ease); }
 .pick.on { background: var(--steel-bg); box-shadow: inset 2px 0 0 var(--steel); }
 .table-scroll { overflow-x: auto; }
+.improvements-table-scroll { max-width: 100%; scrollbar-gutter: stable; }
+.improvements-table {
+  width: 100%;
+  min-width: 1180px;
+  table-layout: fixed;
+}
+.improvements-table th,
+.improvements-table td { vertical-align: top; }
+.improvements-col-station { width: 105px; }
+.improvements-col-line { width: 82px; }
+.improvements-col-source { width: 78px; }
+.improvements-col-company { width: 82px; }
+.improvements-col-waste { width: 82px; }
+.improvements-col-measure { width: 330px; }
+.improvements-col-save { width: 72px; }
+.improvements-col-status { width: 82px; }
+.improvements-col-owner { width: 82px; }
+.improvements-col-due { width: 82px; }
+.improvements-col-action { width: 128px; }
+.improvements-col-measure,
+.improvements-col-action { white-space: normal; }
+.improvements-col-save,
+.improvements-col-status,
+.improvements-col-owner,
+.improvements-col-due { white-space: nowrap; }
+.improvements-cell-primary { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.improvements-code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+  line-height: 1.35;
+}
+.improvements-measure,
+.improvements-actual { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; }
+.improvements-measure { -webkit-line-clamp: 3; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
+.improvements-actual { margin-top: 3px; font-size: 11px; -webkit-line-clamp: 2; line-height: 1.35; overflow-wrap: anywhere; }
 
 /* ---------------- 集团树 ---------------- */
 .tree-sub { display: flex; align-items: center; gap: 6px; padding: 6px 8px 6px 20px; border-radius: var(--r-md); cursor: pointer; user-select: none; font-size: 12.5px; }

@@ -162,6 +162,7 @@ function intersect(gapsA: { start_ms: number; end_ms: number }[], gapsB: { start
 export function handsChart(elements: any[]): any {
   const rows: Record<string, any[]> = { L: [], R: [], B: [] };
   for (const el of elements) {
+    if (el.actor_kind === 'machine') continue;
     const start = Number(el.start_ms);
     const end = start + Math.round(Number(el.dur_s) * 1000);
     rows[el.hand]?.push({
@@ -188,6 +189,7 @@ export function analyzeStation(station: any, elements: any[], vaRules: any, wast
   const classified = classifyElements(elements, vaRules);
   const active = classified.filter((el) =>
     Number(el.outlier_flag) === 0
+    && el.actor_kind !== 'machine'
     && el.is_cycle_variation !== true
     && el.counts_toward_standard_ct !== false);
   const ct = round2(active.reduce((acc, el) => acc + Number(el.std_time), 0));
@@ -234,11 +236,34 @@ export function analyzeStation(station: any, elements: any[], vaRules: any, wast
  * 产线分析：山积图 + 平衡率 + 瓶颈榜（文档02 §4-§6）。
  * @param rows 工位行（含各自当前版本要素），由 Service 层按租户加载后注入
  */
-export function buildLineAnalysis(lineId: string, rows: { station: any; elements: any[] }[], vaRules: any, wasteRules: any): any {
+export function buildLineAnalysis(
+  lineId: string,
+  rows: { station: any; elements: any[] }[],
+  vaRules: any,
+  wasteRules: any,
+  isWaitType: (type: string) => boolean,
+): any {
   if (rows.length === 0) throw new Error(`产线 ${lineId} 无工位`);
 
   const lineRows = rows.map(({ station, elements }) => {
     const analysis = analyzeStation(station, elements, vaRules, wasteRules);
+    const active = analysis.elements.filter((el: any) =>
+      Number(el.outlier_flag) === 0
+      && el.is_cycle_variation !== true
+      && el.counts_toward_standard_ct !== false);
+    const waiting = active.filter((el: any) => isWaitType(String(el.type ?? '')));
+    const waitingByClass: Record<'VA' | 'RNVA' | 'NVA', number> = { VA: 0, RNVA: 0, NVA: 0 };
+    for (const element of waiting) {
+      const vaClass = String(element.va_effective ?? '');
+      if (vaClass === 'VA' || vaClass === 'RNVA' || vaClass === 'NVA') {
+        waitingByClass[vaClass] += Number(element.std_time);
+      }
+    }
+    const waitS = round2(waiting.reduce((total: number, element: any) => total + Number(element.std_time), 0));
+    const operatorCt = round2(Math.max(0, analysis.metrics.ct - waitS));
+    const operatorVa = round2(Math.max(0, analysis.metrics.va - waitingByClass.VA));
+    const operatorRnva = round2(Math.max(0, analysis.metrics.rnva - waitingByClass.RNVA));
+    const operatorNva = round2(Math.max(0, analysis.metrics.nva - waitingByClass.NVA));
     return {
       station_id: station.station_id,
       name: station.name,
@@ -249,6 +274,12 @@ export function buildLineAnalysis(lineId: string, rows: { station: any; elements
       rnva_s: analysis.metrics.rnva,
       nva_s: analysis.metrics.nva,
       va_pct: analysis.metrics.va_pct,
+      wait_s: waitS,
+      operator_ct_s: operatorCt,
+      operator_va_s: operatorVa,
+      operator_rnva_s: operatorRnva,
+      operator_nva_s: operatorNva,
+      operator_va_pct: operatorCt > 0 ? round1((operatorVa / operatorCt) * 100) : 0,
       element_count: elements.length,
       outlier_count: analysis.metrics.outlier_count,
       waste_count: analysis.wastes.length,
@@ -260,6 +291,10 @@ export function buildLineAnalysis(lineId: string, rows: { station: any; elements
   for (const row of lineRows) row.is_bottleneck = maxCt > 0 && Math.abs(row.ct_s - maxCt) < 1e-6;
   const total = round2(lineRows.reduce((acc, r) => acc + r.ct_s, 0));
   const balanceRate = maxCt > 0 ? round1((total / (maxCt * lineRows.length)) * 100) : 0;
+  const totalOperatorCt = round2(lineRows.reduce((acc, row) => acc + row.operator_ct_s, 0));
+  const operatorBalanceRate = maxCt > 0
+    ? round1((totalOperatorCt / (maxCt * lineRows.length)) * 100)
+    : 0;
   const tt = lineRows[0]?.tt_s ?? 0;
   const bottleneck = [...lineRows]
     .sort((a, b) => (b.ct_s - b.tt_s) - (a.ct_s - a.tt_s))
@@ -279,6 +314,7 @@ export function buildLineAnalysis(lineId: string, rows: { station: any; elements
     tt_s: tt,
     station_count: lineRows.length,
     balance_rate: balanceRate,
+    operator_balance_rate: operatorBalanceRate,
     rows: lineRows,
     bottleneck,
     totals: {

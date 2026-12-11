@@ -142,6 +142,15 @@ export default function AnalysisPage({
   /** 对象敏感类型：增值与否取决于操作对象；自动判定为 high 置信时仍需人工确认 */
   const OBJECT_SENSITIVE = ['按', '压', '推', '拉', '插', '拔', '拿取', '放置'];
   const pendingIds = new Set((analysis.pending ?? []).map((x) => x.element_id));
+  const detailSegmentKeys = new Set((analysis.detail ?? []).map((row) => {
+    const id = String(row.segment_id ?? '').trim();
+    if (id) return `id:${id}`;
+    const number = Number(row.segment_no);
+    if (Number.isInteger(number) && number > 0) return `number:${number}`;
+    const name = String(row.segment_name ?? '').trim();
+    return name ? `name:${name}` : 'unsegmented';
+  }));
+  const showSegmentColumn = detailSegmentKeys.size > 1;
   const objectSensitive = (analysis.elements as any[])
     .filter((e) => Number(e.outlier_flag) === 0)
     .filter((e) => OBJECT_SENSITIVE.includes(String(e.type)))
@@ -281,9 +290,10 @@ export default function AnalysisPage({
         <div className="card" style={{ marginBottom: 14 }}>
           <h3>动作要素明细（{analysis.detail.length} 个生效要素 · 事实层）</h3>
           <div className="table-scroll">
-            <table>
+            <table aria-label="动作要素明细">
               <thead><tr>
                 <th className="num" style={{ width: 40 }}>#</th>
+                {showSegmentColumn && <th style={{ width: 190 }}>作业段 / 段内序号</th>}
                 <th style={{ width: 90 }}>类型</th>
                 <th>作业内容</th>
                 <th className="num" style={{ width: 64 }}>ST(s)</th>
@@ -293,6 +303,12 @@ export default function AnalysisPage({
                 {analysis.detail.map((row) => (
                   <tr key={row.element_id}>
                     <td className="num">{row.seq}</td>
+                    {showSegmentColumn && (
+                      <td>
+                        <div>第 {row.segment_no ?? '—'} 段{row.segment_name ? ` · ${row.segment_name}` : ''}</div>
+                        <div className="muted">段内序号 {row.segment_seq ?? '—'}</div>
+                      </td>
+                    )}
                     <td>{row.type}</td>
                     <td>{row.desc}{row.is_cycle_variation && <span className="tag t-amber" style={{ marginLeft: 6 }}>循环变体</span>}</td>
                     <td className="num">{row.std_time}</td>
@@ -303,7 +319,9 @@ export default function AnalysisPage({
             </table>
           </div>
           <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
-            本页只呈现事实：类型、作业内容、ST 与 VA 归属。浪费证据和改善措施分别在后续步骤处理。
+            {showSegmentColumn
+              ? '多段结果中的 # 为工位级连续序号；段内序号保留各作业段内部顺序。浪费证据和改善措施分别在后续步骤处理。'
+              : '本页只呈现事实：类型、作业内容、ST 与 VA 归属。浪费证据和改善措施分别在后续步骤处理。'}
           </div>
         </div>
       )}

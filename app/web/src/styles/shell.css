@@ -226,6 +226,7 @@
 .station-head .crumb { padding: 0; margin: 0; max-width: none; width: auto; flex: 1 1 auto; min-width: 0; }
 .station-head .station-tabs { padding: 0; margin: 0; max-width: none; width: auto; flex: 0 0 auto; }
 .station-head .station-tabs a { padding: 4px 12px; font-size: 12.5px; }
+.station-head a.station-task-return { flex: 0 0 auto; padding-left: 4px; padding-right: 4px; }
 .station-head + main.container:not(.container-wide) { padding-top: 8px; padding-bottom: 24px; }
 
 /* ---- 面包屑 ---- */

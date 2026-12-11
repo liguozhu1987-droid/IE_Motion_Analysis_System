@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
+const JSZip = require('jszip');
 
 const { buildBolWorkbook } = require(path.resolve(
   __dirname, '..', 'dist', 'src', 'modules', 'batch-export', 'bol-template-workbook.js'));
@@ -71,7 +72,8 @@ async function workbookContract() {
   };
 
   const output = new ExcelJS.Workbook();
-  await output.xlsx.load(await buildBolWorkbook(templatePath, model));
+  const exportedBuffer = await buildBolWorkbook(templatePath, model);
+  await output.xlsx.load(exportedBuffer);
   assert.deepEqual(output.worksheets.map((sheet) => sheet.name), source.worksheets.map((sheet) => sheet.name));
   assert.deepEqual(formulaMap(output), originalFormulas, 'all template formulas remain unchanged');
 
@@ -110,6 +112,25 @@ async function workbookContract() {
     .find((rule) => rule.style?.fill?.bgColor?.argb === 'FFBDD7EE');
   assert.ok(blueMarkRule, 'operator O cells use the template light-blue conditional format');
   assert.deepEqual(sos.getCell('B5').style, source.getWorksheet('Assembly SOS').getCell('B5').style);
+
+  const archive = await JSZip.loadAsync(exportedBuffer);
+  const chartParts = Object.keys(archive.files)
+    .filter((name) => /^xl\/charts\/chart\d+\.xml$/.test(name))
+    .sort();
+  const workbookXml = await archive.file('xl/workbook.xml').async('string');
+  assert.match(workbookXml, /<calcPr[^>]*fullCalcOnLoad="1"/, 'Excel recalculates template formulas on open');
+  assert.deepEqual(chartParts, [
+    'xl/charts/chart1.xml',
+    'xl/charts/chart2.xml',
+    'xl/charts/chart3.xml',
+    'xl/charts/chart4.xml',
+  ], 'template charts are retained after workbook export');
+  const assemblyDrawing = await archive.file('xl/drawings/drawing4.xml').async('string');
+  const assemblyDrawingRelationships = await archive.file('xl/drawings/_rels/drawing4.xml.rels').async('string');
+  assert.match(assemblyDrawing, /<xdr:row>3<\/xdr:row>/, 'operator balance chart remains anchored at B4');
+  assert.match(assemblyDrawing, /<xdr:row>33<\/xdr:row>/, 'station balance chart remains anchored at B34');
+  assert.match(assemblyDrawingRelationships, /Target="\.\.\/charts\/chart1\.xml"/);
+  assert.match(assemblyDrawingRelationships, /Target="\.\.\/charts\/chart2\.xml"/);
 }
 
 async function serviceContract() {
@@ -132,12 +153,14 @@ async function serviceContract() {
   ];
   const repositories = {
     TaskStation: { find: async () => links },
+    DecompositionSegment: { find: async () => [] },
     Station: { find: async () => [
       { station_id: 'station-1', station_code: 'S01', name: '前横梁装配' },
       { station_id: 'station-2', station_code: 'S02', name: '后横梁装配' },
     ] },
     Element: { find: async () => [
-      element({ element_id: 'e1', station_id: 'station-1', seq: 1, cycle_id: 'c1', std_time: 4 }),
+      element({ element_id: 'e1', station_id: 'station-1', seq: 1, cycle_id: 'c1', std_time: 4,
+        machine_desc: '设备压合', machine_start_ms: 1000, machine_end_ms: 2250 }),
       element({ element_id: 'e1-cycle-2', station_id: 'station-1', seq: 1, cycle_id: 'c2', std_time: 6 }),
       element({ element_id: 'e-variant', station_id: 'station-1', seq: 2, cycle_id: 'c2',
         type: '检查', desc: '循环新增检查动作', dur_s: 2, std_time: 4 }),
@@ -164,7 +187,7 @@ async function serviceContract() {
       return repository;
     },
     query: async (sql, params) => {
-      assert.match(sql, /SELECT TOP 1 program_number, program_description, customer, program_phase, topline_status, irs_location/);
+      assert.match(sql, /SELECT TOP 1 program_number, program_description, customer, topline_status, irs_location/);
       assert.match(sql, /FROM CMC\.dbo\.cbco_records/);
       assert.match(sql, /ORDER BY year DESC, id DESC/);
       assert.deepEqual(params, ['P-2026-001']);
@@ -172,7 +195,6 @@ async function serviceContract() {
         program_number: 'P-2026-001',
         program_description: 'CMC 项目名称',
         customer: 'CMC 客户',
-        program_phase: 'CMC 状态',
         topline_status: 'CMC Type',
         irs_location: 'CMC 客户地点',
       }];
@@ -192,8 +214,14 @@ async function serviceContract() {
 
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(result.buffer);
+  assert.equal(workbook.worksheets.length, 9, 'the supplemental machine detail sheet is additive');
+  assert.equal(workbook.worksheets[workbook.worksheets.length - 1].name, '设备并行明细');
+  const archive = await JSZip.loadAsync(result.buffer);
+  assert.equal(Object.keys(archive.files).filter((name) => /^xl\/charts\/chart\d+\.xml$/.test(name)).length, 4,
+    'all original BOL charts remain present with the additional worksheet');
   const wct = workbook.getWorksheet('Assembly WCT');
   assert.equal(wct.getCell('E8').value, 5, 'included cycles are averaged into one WCT action');
+  assert.equal(wct.getCell('F8').value, null, 'the auxiliary machine interval is not added to the WCT Machine column');
   assert.equal(wct.getCell('D8').value, '取出工件并装入工装', 'the first included cycle supplies the action description');
   assert.equal(wct.getCell('D10').value, '【循环变体】循环新增检查动作');
   assert.equal(wct.getCell('E10').value, 0, 'low-coverage variant remains visible but is excluded from standard time');
@@ -205,13 +233,19 @@ async function serviceContract() {
   assert.equal(overview.getCell('J5').value, 'CMC Type');
   assert.equal(overview.getCell('J6').value, 'CMC 客户');
   assert.equal(overview.getCell('AF4').value, 'P-2026-001');
-  assert.equal(overview.getCell('AF5').value, 'CMC 状态');
+  assert.equal(overview.getCell('AF5').value, 'CMC Type');
   assert.equal(overview.getCell('AF6').value, 'CMC 客户地点');
   const sos = workbook.getWorksheet('Assembly SOS');
   assert.equal(sos.getCell('B5').value, 'S01');
   assert.equal(sos.getCell('B6').value, 'S02');
   assert.equal(sos.getCell('F5').value, 'O');
   assert.equal(sos.getCell('G6').value, 'O');
+  const machineDetails = workbook.getWorksheet('设备并行明细');
+  assert.equal(machineDetails.getCell('A6').value, 'S01');
+  assert.equal(machineDetails.getCell('C6').value, 1);
+  assert.equal(machineDetails.getCell('H6').value, '设备压合');
+  assert.equal(machineDetails.getCell('K6').value, 1.25);
+  assert.equal(machineDetails.getCell('E3').value, 1.25);
 }
 
 async function extendedSosContract() {

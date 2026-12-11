@@ -10,7 +10,7 @@ import UserMenu from './components/UserMenu';
 import ErrorBoundary from './components/ErrorBoundary';
 import { api, type AiSuggestElementSource, type AiWasteElementSource, type DashboardFilters, type DashboardSummary, type DecompositionTask, type LinesSummary, type Station } from './api';
 import { getRecentTaskId, setRouteTaskId } from './taskContext';
-import { buildTaskStationNavigationScope, filterStationsForTask, type TaskStationNavigationScope } from './task-station-navigation';
+import { buildTaskStationNavigationScope, filterStationsForTask, getTaskStationNavigationScopeKey, type TaskStationNavigationScope } from './task-station-navigation';
 
 // 按路由拆包（报告 W3）：页面组件走 React.lazy 动态导入，避免单 chunk 过大拖累驾驶舱首屏 LCP。
 // 常驻 shell 组件（树/面包屑/页签/上下文面板）保持静态导入，路由切换时才按需加载对应页面 chunk。
@@ -42,6 +42,8 @@ const HelpPage = lazy(() => import('./pages/HelpPage'));
 const FeedbackPage = lazy(() => import('./pages/FeedbackPage'));
 const TasksPage = lazy(() => import('./pages/TasksPage'));
 const TaskDetailPage = lazy(() => import('./pages/TaskDetailPage'));
+const LineBalancePlanPage = lazy(() => import('./pages/LineBalancePlanPage'));
+const TaskLineScenarioPage = lazy(() => import('./pages/TaskLineScenarioPage'));
 const MyWorkbenchPage = lazy(() => import('./pages/MyWorkbenchPage'));
 const EMPTY_STATION_IDS: ReadonlySet<string> = new Set();
 
@@ -52,7 +54,8 @@ function PageFallback() {
 
 type Route =
   | { page: 'dashboard' | 'stations' | 'improvements' | 'settings' | 'standard' | 'master' | 'ai-config' | 'ai-usage' | 'videos' | 'tasks' | 'my-workbench' | 'feedback' }
-  | { page: 'task-detail'; id: string }
+  | { page: 'task-detail' | 'task-compare'; id: string }
+  | { page: 'line-balance-plan'; id: string; planId?: string }
   | { page: 'workbench' | 'compare' | 'ai-suggestions' | 'ai-segment' | 'cases'; id: string; taskId?: string; source?: AiSuggestElementSource }
   | { page: 'analysis'; id: string; taskId?: string; source?: 'manual' | 'ai_assisted' }
   | { page: 'line-analysis'; lineId: string; taskId?: string; source?: 'manual' | 'ai_assisted' }
@@ -68,6 +71,8 @@ const ROUTE_PERMISSION: Record<Route['page'], string> = {
   stations: 'station:read',
   tasks: 'element:read',
   'task-detail': 'element:read',
+  'task-compare': 'compare:read',
+  'line-balance-plan': 'element:read',
   master: 'station:read',
   improvements: 'suggestion:generate',
   settings: 'settings:benefit-read',
@@ -113,6 +118,14 @@ function parseHash(): Route {
   if (page === 'improvements') return { page: 'improvements' };
   if (page === 'tasks') {
     return id ? { page: 'task-detail', id: decodeURIComponent(id) } : { page: 'tasks' };
+  }
+  if (page === 'task-compare' && id) {
+    return { page, id: decodeURIComponent(id) };
+  }
+  if (page === 'line-balance-plan' && id) {
+    const [taskId, query] = id.split('?');
+    const planId = new URLSearchParams(query ?? '').get('plan_id') || undefined;
+    return { page, id: decodeURIComponent(taskId), ...(planId ? { planId } : {}) };
   }
   if (page === 'settings') return { page: 'settings' };
   if (page === 'standard') return { page: 'standard' };
@@ -179,7 +192,7 @@ function parseHash(): Route {
 
 function readRoute(): Route {
   const route = parseHash();
-  const taskId = route.page === 'task-detail'
+  const taskId = route.page === 'task-detail' || route.page === 'task-compare' || route.page === 'line-balance-plan'
     ? route.id
     : ('taskId' in route ? route.taskId : '');
   setRouteTaskId(taskId ?? '');
@@ -191,7 +204,7 @@ function Shell() {
   const [route, setRoute] = useState<Route>(readRoute);
   const [stations, setStations] = useState<Station[]>([]);
   const [taskStationScopeState, setTaskStationScopeState] = useState<{
-    taskId: string;
+    key: string;
     scope: TaskStationNavigationScope | null;
     error: string | null;
   } | null>(null);
@@ -216,6 +229,9 @@ function Shell() {
   const [dashTasks, setDashTasks] = useState<DecompositionTask[]>([]);
   const [dashLoading, setDashLoading] = useState(false);
   const [dashDimVersion, setDashDimVersion] = useState(0);
+  const [dashSummaryError, setDashSummaryError] = useState<string | null>(null);
+  const [dashDimError, setDashDimError] = useState<string | null>(null);
+  const [dashRequestVersion, setDashRequestVersion] = useState(0);
 
   /* hash 路由 */
   useEffect(() => {
@@ -273,23 +289,35 @@ function Shell() {
   useEffect(() => {
     if (!canGroup) return;
     let alive = true;
+    setDashDimError(null);
     api.dashboard.summary(dashFilters.task_id ? { task_id: dashFilters.task_id } : {})
       .then((s) => { if (alive) setDashDim(s); })
-      .catch(() => { if (alive) setDashDim(null); });
+      .catch((err) => {
+        if (!alive) return;
+        setDashDim(null);
+        setDashDimError(err instanceof Error ? err.message : String(err));
+      });
     return () => { alive = false; };
-  }, [canGroup, dashDimVersion, dashFilters.task_id]);
+  }, [canGroup, dashDimVersion, dashFilters.task_id, dashRequestVersion]);
 
   /* 当前筛选聚合（L1 页面与关注面板数据源） */
   useEffect(() => {
     if (!canGroup) return;
     let alive = true;
     setDashLoading(true);
+    setDashSummaryError(null);
     api.dashboard.summary(dashFilters)
       .then((s) => { if (alive) setDashSummary(s); })
-      .catch(() => { if (alive) setDashSummary(null); })
+      .catch((err) => {
+        if (!alive) return;
+        setDashSummary(null);
+        setDashSummaryError(err instanceof Error ? err.message : String(err));
+      })
       .finally(() => { if (alive) setDashLoading(false); });
     return () => { alive = false; };
-  }, [canGroup, dashFilters]);
+  }, [canGroup, dashFilters, dashRequestVersion]);
+
+  const retryDashboard = useCallback(() => setDashRequestVersion((version) => version + 1), []);
 
   const patchDashFilters = useCallback((patch: Partial<DashboardFilters>) => {
     setDashFilters((prev) => ({ ...prev, ...patch }));
@@ -312,11 +340,13 @@ function Shell() {
     : '';
   /** 页面级错误边界的复位键：切页即清错（顶栏/侧栏保留，用户可直接切走） */
   const routeContextId = route.page === 'line-analysis' ? route.lineId
-    : route.page === 'task-detail' ? route.id : routeStationId;
-  const routeTaskId = route.page === 'task-detail' ? route.id : ('taskId' in route ? route.taskId ?? '' : '');
+    : route.page === 'task-detail' || route.page === 'task-compare' || route.page === 'line-balance-plan' ? route.id : routeStationId;
+  const routeTaskId = route.page === 'task-detail' || route.page === 'task-compare' || route.page === 'line-balance-plan'
+    ? route.id : ('taskId' in route ? route.taskId ?? '' : '');
   const taskNavigationId = routeTaskId;
+  const taskStationNavigationScopeKey = getTaskStationNavigationScopeKey(taskNavigationId, route.page);
   useEffect(() => {
-    if (!user || !taskNavigationId) {
+    if (!user || !taskStationNavigationScopeKey) {
       setTaskStationScopeState(null);
       return;
     }
@@ -325,21 +355,21 @@ function Shell() {
     api.taskDetail(taskNavigationId)
       .then((task) => {
         if (alive) setTaskStationScopeState({
-          taskId: taskNavigationId,
+          key: taskStationNavigationScopeKey,
           scope: buildTaskStationNavigationScope(task),
           error: null,
         });
       })
       .catch((err: unknown) => {
         if (alive) setTaskStationScopeState({
-          taskId: taskNavigationId,
+          key: taskStationNavigationScopeKey,
           scope: null,
           error: err instanceof Error ? err.message : String(err),
         });
       });
     return () => { alive = false; };
-  }, [taskNavigationId, user]);
-  const taskScopeState = taskStationScopeState?.taskId === taskNavigationId ? taskStationScopeState : null;
+  }, [taskNavigationId, taskStationNavigationScopeKey, user]);
+  const taskScopeState = taskStationScopeState?.key === taskStationNavigationScopeKey ? taskStationScopeState : null;
   const taskStationScope = taskScopeState?.scope ?? null;
   const taskStationScopeLoading = Boolean(taskNavigationId && !taskScopeState);
   const taskStationScopeError = taskScopeState?.error ?? null;
@@ -490,7 +520,7 @@ function Shell() {
           )}
           <a className={route.page === 'stations' || route.page === 'line-analysis' || onStationRoute ? 'active' : ''} href="#/stations">产线总览</a>
           {can('element:read') && (
-            <a className={route.page === 'tasks' || route.page === 'task-detail' ? 'active' : ''} href="#/tasks">改善任务</a>
+            <a className={route.page === 'tasks' || route.page === 'task-detail' || route.page === 'task-compare' || route.page === 'line-balance-plan' ? 'active' : ''} href="#/tasks">改善任务</a>
           )}
           {can('suggestion:generate') && (
             <a className={route.page === 'improvements' ? 'active' : ''} href="#/improvements">改善建议</a>
@@ -548,11 +578,13 @@ function Shell() {
         {route.page === 'dashboard' ? (
           <GroupTree
             dim={dashDim}
+            error={dashDimError}
             filters={dashFilters}
             collapsed={treeCollapsed}
             onToggleCollapse={toggleCollapse}
             onFilter={patchDashFilters}
             onOpenLine={openLine}
+            onRetry={retryDashboard}
           />
         ) : route.page === 'help' || route.page === 'feedback' ? null : (
           <StationTree
@@ -585,7 +617,18 @@ function Shell() {
                 homeHash={homeHash}
                 homeLabel={homeLabel}
               />
+              {route.page === 'workbench' && routeTaskId && (
+                <a
+                  className="btn ghost sm station-task-return"
+                  href={`#/tasks/${encodeURIComponent(routeTaskId)}`}
+                  aria-label="返回任务详情"
+                  title="返回任务详情"
+                >
+                  <span aria-hidden="true">←</span> 任务
+                </a>
+              )}
               <StationTabs stationId={routeStationId} active={route.page === 'diff' ? 'workbench' : route.page}
+                currentPage={route.page === 'diff' ? undefined : route.page}
                 taskId={routeTaskId || undefined}
                 source={routeSource === 'manual' || routeSource === 'ai_assisted' ? routeSource : undefined} />
             </div>
@@ -678,9 +721,11 @@ function Shell() {
                 dim={dashDim}
                 tasks={dashTasks}
                 loading={dashLoading}
+                error={dashSummaryError}
                 onChange={patchDashFilters}
                 onReset={() => setDashFilters((prev) => ({ task_id: prev.task_id }))}
                 onOpenLine={openLine}
+                onRetry={retryDashboard}
               />
             ) : route.page === 'stations' ? (
               <StationListPage
@@ -707,6 +752,10 @@ function Shell() {
             ) : route.page === 'task-detail' ? (
               <TaskDetailPage taskId={route.id} stations={stations}
                 company={linesSummary?.company ?? ''} region={linesSummary?.region ?? null} />
+            ) : route.page === 'task-compare' ? (
+              <TaskLineScenarioPage taskId={route.id} />
+            ) : route.page === 'line-balance-plan' ? (
+              <LineBalancePlanPage taskId={route.id} initialPlanId={route.planId} />
             ) : route.page === 'videos' ? (
               <VideoLibraryPage />
             ) : route.page === 'master' ? (
@@ -765,7 +814,9 @@ function Shell() {
             lineId={lineForPanel}
             station={stationDetail}
             dash={route.page === 'dashboard' ? dashSummary : null}
+            dashError={route.page === 'dashboard' ? dashSummaryError : null}
             onOpenLine={openLine}
+            onRetry={retryDashboard}
             onOpenStation={switchStation}
             lineRow={taskNavigationId ? null : (linesSummary?.lines ?? []).find((l) => l.line_id === lineForPanel) ?? null}
             allowedStationIds={allowedTaskStationIds}

@@ -302,7 +302,18 @@ export default function LineAnalysisPage({
 
           <div className="card" style={{ marginBottom: 14 }}>
             <h3>山积图（按任务工序顺序）</h3>
-            <YamazumiChart rows={analysis.rows} tt={analysis.tt_s} />
+            <YamazumiChart
+              rows={analysis.rows}
+              referenceValue={analysis.tt_s}
+              referenceLabel="TT"
+              referenceColor="#b3372f"
+              referenceDashArray="6 4"
+              balanceBenchmarkCt={maxCt}
+              warningValue={null}
+              warningLabel="瓶颈 CT"
+              peakLabel="瓶颈"
+              secondaryMetric="va"
+            />
             <div className="legend">
               <span><i style={{ background: 'var(--teal)' }} />VA</span>
               <span><i style={{ background: 'var(--amber)' }} />RNVA</span>

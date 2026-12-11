@@ -18,6 +18,8 @@ export class Element {
   @Column({ type: 'int' }) seq: number;
   @Column({ type: 'int' }) start_ms: number;
   @Column({ type: 'decimal', precision: 10, scale: 2 }) dur_s: number;
+  /** 作业主体：person=人员动作，machine=独立设备动作。hand 仅 person 使用，machine 兼容存 B。 */
+  @Column({ length: 16, default: 'person' }) actor_kind: 'person' | 'machine';
   @Column({ length: 4 }) hand: string; // L|R|B
   @Column({ length: 16 }) type: string; // 10 类要素
   @Column({ length: 120 }) desc: string;
@@ -38,5 +40,9 @@ export class Element {
   @Column({ length: 12, default: 'cycle' }) activity_kind: string;
   @Column({ type: 'decimal', precision: 10, scale: 2, default: 1 }) frequency_qty: number;
   @Column({ length: 8, default: 'piece' }) frequency_unit: string;
+  @Column({ length: 120, nullable: true }) machine_desc: string | null;
+  @Column({ type: 'int', nullable: true }) machine_start_ms: number | null;
+  @Column({ type: 'int', nullable: true }) machine_end_ms: number | null;
+  @Column({ length: 16, nullable: true }) wait_mode: string | null;
   @CreateDateColumn() created_at: Date;
 }
