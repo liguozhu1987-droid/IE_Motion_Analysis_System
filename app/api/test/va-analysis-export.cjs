@@ -90,7 +90,8 @@ async function main() {
   };
   const links = [
     { tenant_id: 'tenant-1', task_id: 'task-1', station_id: 'station-1', station_code_snapshot: 'S01',
-      station_name_snapshot: '测试工位', bol_version: 2, seq_no: 1, membership_status: 'active' },
+      station_name_snapshot: '测试工位', bol_version: 2, seq_no: 1, membership_status: 'active',
+      operation_mode: 'human_machine' },
     { tenant_id: 'tenant-1', task_id: 'task-1', station_id: 'station-2', station_code_snapshot: 'S02',
       station_name_snapshot: '未选工位', bol_version: 1, seq_no: 2, membership_status: 'active' },
   ];
@@ -210,11 +211,12 @@ async function main() {
   assert.equal(scopedMain.getCell('A6').value, 'S01');
   assert.equal(scopedMain.getCell('F6').value, '手腕');
   assert.equal(scopedMain.getCell('G6').value, 2.5);
+  assert.equal(scopedMain.getCell('H6').value, 1, 'human-machine interval is displayed beside Work');
   assert.equal(scopedMain.getCell('H7').value, 3.5);
   assert.equal(scopedMain.getCell('G7').value, null);
   assert.equal(scopedMain.getCell('I8').value, 1.5);
   assert.equal(scopedMain.getCell('J9').value, 2);
-  assert.equal(scopedMain.getCell('J4').value.result, 3.5, 'explicit machine intervals do not alter the legacy Machine total');
+  assert.equal(scopedMain.getCell('J4').value.result, 4.5, 'Machine total includes attached equipment records');
   const machineDetails = scopedWorkbook.getWorksheet('设备并行明细');
   assert.equal(machineDetails.getCell('A6').value, 'S01');
   assert.equal(machineDetails.getCell('F6').value, '手工作业（手腕）');
@@ -229,6 +231,72 @@ async function main() {
   assert.doesNotMatch(String(scopedMain.getCell('M6').value), /未绑定措施不得写入当前任务/);
   assert.equal(scopedMain.getCell('M10').value, null, 'non-adopted records must not create output rows');
   assert.equal(scopedWorkbook.getWorksheet('浪费识别与建议明细'), undefined);
+
+  const machineTask = {
+    task_id: 'machine-task', task_no: 'MACHINE-TASK', name: '纯设备导出测试',
+    status: 'active', line_id: 'machine-line', project_no_snapshot: 'P-MACHINE',
+  };
+  const machineLink = {
+    tenant_id: 'tenant-1', task_id: 'machine-task', station_id: 'machine-station',
+    station_code_snapshot: 'M01', station_name_snapshot: '设备工位',
+    bol_version: 1, seq_no: 1, membership_status: 'active', operation_mode: 'machine_only',
+  };
+  const machineCycles = [1, 2].map((cycleNo) => ({
+    cycle_id: `machine-cycle-${cycleNo}`, station_id: 'machine-station', bol_version: 1,
+    cycle_no: cycleNo, start_ms: (cycleNo - 1) * 10000, end_ms: cycleNo * 10000,
+    good_qty: 1, status: 'normal', include_in_stats: 1,
+  }));
+  const machineElements = [
+    { element_id: 'machine-action-1', station_id: 'machine-station', source: 'manual',
+      bol_version: 1, seq: 1, cycle_id: 'machine-cycle-1', actor_kind: 'machine',
+      type: '机器自动', desc: '设备自动压合', dur_s: 2, std_time: 0, outlier_flag: 0 },
+    { element_id: 'machine-action-2', station_id: 'machine-station', source: 'manual',
+      bol_version: 1, seq: 1, cycle_id: 'machine-cycle-2', actor_kind: 'machine',
+      type: '机器自动', desc: '设备自动压合', dur_s: 4, std_time: 0, outlier_flag: 0 },
+  ];
+  const machineRepositories = {
+    TaskStation: { find: async () => [machineLink] },
+    CycleObservation: { find: async () => machineCycles },
+    DecompositionSegment: { find: async () => [] },
+    Station: { find: async () => [{
+      station_id: 'machine-station', station_code: 'M01', name: '设备工位',
+    }] },
+    Element: { find: async () => machineElements },
+    AiSuggestionBatch: { find: async () => [] },
+    AiSuggestion: { find: async () => [] },
+    AiWasteBatch: { find: async () => [] },
+    AiWasteIssue: { find: async () => [] },
+    Line: { findOne: async () => ({ name: '设备线', product_project: 'P-MACHINE' }) },
+  };
+  const machineService = new VaAnalysisExportService(
+    {
+      getRepository: (entity) => {
+        const repository = machineRepositories[entity.name];
+        assert.ok(repository, `unexpected machine export repository ${entity.name}`);
+        return repository;
+      },
+    },
+    { assertTaskReadable: async () => machineTask },
+    { getActive: () => ({ json: { groups: [] } }) },
+  );
+  const machineResult = await machineService.export('machine-task', undefined, {
+    tenantId: 'tenant-1', username: 'tester', displayName: '测试员',
+  });
+  const machineWorkbook = new ExcelJS.Workbook();
+  await machineWorkbook.xlsx.load(machineResult.buffer);
+  const machineMain = machineWorkbook.getWorksheet('VA Template');
+  const machineActorDetails = machineWorkbook.getWorksheet('设备并行明细');
+  assert.equal(machineResult.actionCount, 1, 'pure machine actors are visible as Machine rows');
+  assert.ok(machineActorDetails, 'pure machine actors appear in the supplemental detail sheet');
+  assert.equal(machineActorDetails.getCell('E6').value, '—');
+  assert.equal(machineActorDetails.getCell('L6').value, '独立设备主体 · 样本归一');
+  assert.equal(machineActorDetails.getCell('C6').value, '样本归一');
+  assert.equal(machineActorDetails.getCell('H6').value, '设备自动压合');
+  assert.equal(machineActorDetails.getCell('K6').value, 3, 'duration is normalized across good quantity');
+  assert.equal(machineActorDetails.getCell('I6').value, '—', 'normalized duration has no misleading single-cycle timestamps');
+  assert.equal(machineMain.getCell('H6').value, 3, 'pure machine time is displayed in the main Machine column');
+  assert.equal(machineMain.getCell('K6').value, 'Machine');
+  assert.equal(machineMain.getCell('J4').value.result, 3, 'pure machine time contributes to the Machine total');
   console.log('VA analysis export workbook contract: PASS');
 }
 

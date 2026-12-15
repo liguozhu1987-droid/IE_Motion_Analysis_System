@@ -6,6 +6,8 @@ supersedes:
   - 2026-12-09-machine-parallel-detail-export
 ---
 
+> 已被 [独立设备主体与工位节拍决策](./2026-12-11-independent-machine-actor-cycle-time.md) 替代：本文件的 CT 排除规则继续适用于人员动作附属设备区间；纯设备主体 `actor_kind=machine` 按新决策参与工位 CT。
+
 # 线平衡规划：设备自主运行区间纳入 Machine 项（但不计入工时累计）
 
 ## 选择

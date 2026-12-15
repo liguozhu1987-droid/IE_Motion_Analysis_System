@@ -92,6 +92,11 @@
 }
 .ai-modal { width: min(92vw, 460px); box-shadow: 0 18px 48px rgb(15 23 32 / 30%); }
 .cases-modal { width: min(92vw, 860px); }
+.cases-modal .case-detail-summary { gap: 10px; margin-top: 10px; align-items: start; }
+.cases-modal .case-score-table { table-layout: fixed; font-size: 12px; }
+.cases-modal .case-score-table td { padding: 4px 6px; line-height: 1.35; vertical-align: middle; }
+.cases-modal .case-score-table td:first-child { width: 112px; white-space: nowrap; color: var(--ink3); }
+.cases-modal .case-score-table td:last-child { overflow-wrap: anywhere; }
 
 /* ══════════════════════════════════════════════════════════
    AI 切分候选层 · AIS-1.0（v3.33 增量区块）
@@ -219,7 +224,8 @@
   background: rgb(15 23 32 / 46%);
   overflow: hidden; overscroll-behavior: contain;
 }
-.ais-modal h4 { font-size: 14px; margin: 0 0 10px; color: var(--ink); }
+.ais-modal h1 { font-size: 14px; margin: 0 0 10px; color: var(--ink); }
+.ais-modal-context { margin: 0 0 12px; color: var(--ink2); font-size: 12px; line-height: 1.5; }
 .ais-modal dl { display: grid; grid-template-columns: 76px 1fr; gap: 4px 10px; margin: 0 0 12px; }
 .ais-modal dt { color: var(--ink3); font-size: 12px; }
 .ais-modal dd { margin: 0; font-size: 12px; color: var(--ink); }
@@ -518,10 +524,6 @@
 .aip-foot { border-top: 1px solid var(--line); padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
 .aip-foot-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .aip-note { margin: 0; font-size: 11px; color: var(--ink3); }
-.aip-confirm { border: 1px solid var(--amber-line); background: var(--amber-bg); border-radius: 6px; padding: 8px 10px; font-size: 12px; color: var(--ink2); }
-.aip-confirm p { margin: 0 0 6px; }
-.aip-confirm .warn { color: var(--amber); }
-.aip-confirm-acts { display: flex; gap: 8px; justify-content: flex-end; }
 .aip-tl-hint {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   font-size: 12px; color: var(--ink3); pointer-events: none;

@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 
 const validationPath = path.resolve(__dirname, '..', 'dist', 'src', 'modules', 'elements', 'validation.js');
-const { validateSubmission } = require(validationPath);
+const { validateElementsForOperationMode, validateSubmission } = require(validationPath);
 
 const cycles = [{ cycle_id: 'cycle-1', start_ms: 0, end_ms: 5000 }];
 const baseElement = {
@@ -27,6 +27,10 @@ const validate = (element) => validateSubmission({
 }, {}, undefined, bucketOf);
 
 assert.deepEqual(validate(baseElement).errors, []);
+assert(validate({
+  ...baseElement,
+  type: '机器自动',
+}).errors.some((issue) => issue.message.includes('必须使用设备作业主体')));
 
 const completeMachineAction = {
   ...baseElement,
@@ -36,6 +40,37 @@ const completeMachineAction = {
   machine_end_ms: 2800,
 };
 assert.deepEqual(validate(completeMachineAction).errors, []);
+
+const pureMachineAction = {
+  ...baseElement,
+  actor_kind: 'machine',
+  hand: 'B',
+  type: '机器自动',
+  desc: '设备自动压合',
+  va_class: 'NVA',
+  rating: undefined,
+  allowance: undefined,
+};
+assert.deepEqual(validate(pureMachineAction).errors, [], 'pure machine work does not require personnel rating or allowance');
+for (const va_class of ['VA', 'RNVA', 'NVA']) {
+  assert.deepEqual(
+    validate({ ...pureMachineAction, va_class }).errors,
+    [],
+    `machine work accepts the explicit ${va_class} classification`,
+  );
+}
+assert.deepEqual(validateElementsForOperationMode([baseElement], 'person_only'), []);
+assert.deepEqual(validateElementsForOperationMode([completeMachineAction], 'human_machine'), []);
+assert(validateElementsForOperationMode([completeMachineAction], 'person_only')
+  .some((issue) => issue.message.includes('纯人工工位不能记录设备自主运行区间')));
+assert(validateElementsForOperationMode([baseElement], 'machine_only')
+  .some((issue) => issue.message.includes('纯设备工位只允许设备主体动作')));
+assert.deepEqual(validateElementsForOperationMode([pureMachineAction], 'machine_only'), []);
+const machineWithPersonType = validate({
+  ...pureMachineAction,
+  type: '拿取',
+});
+assert(machineWithPersonType.errors.some((issue) => issue.message.includes('仅允许类型“机器自动”')));
 
 const missingMachineFields = validate({
   ...baseElement,

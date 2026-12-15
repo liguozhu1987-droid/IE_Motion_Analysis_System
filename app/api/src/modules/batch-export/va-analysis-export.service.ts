@@ -9,6 +9,7 @@ import { TaskStation } from '../../entities/task-station.entity';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
 import { DecompositionSegment } from '../../entities/decomposition-segment.entity';
 import { TasksService } from '../decomposition-tasks/tasks.service';
+import { resolveTaskProjectNumber } from '../decomposition-tasks/task-project-number';
 import { RulesService } from '../../core/rules/rules.service';
 import {
   aggregateCycleElements,
@@ -24,7 +25,14 @@ import {
   type VaTemplateAction,
   type VaTemplateNote,
 } from './va-template-workbook';
-import { machineDetailFromElement, type MachineDetailRow } from './machine-details';
+import {
+  machineActorDetailFromElement,
+  machineDetailFromElement,
+  machineTimeBySampleElementId,
+  machineTimeForAction,
+  type MachineDetailRow,
+} from './machine-details';
+import { selectPlanningSourceElements } from '../line-balance-planning/planning-source-elements';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -155,6 +163,8 @@ export class VaAnalysisExportService {
       const stationCycles = cyclesByStation.get(stationId) ?? [];
       const stationSegments = segmentsByStation.get(stationId) ?? [];
       const cycleNoById = new Map(stationCycles.map((cycle) => [String(cycle.cycle_id), Number(cycle.cycle_no)]));
+      const planningSources = selectPlanningSourceElements(stationElements, stationCycles);
+      const machineTimeBySampleId = machineTimeBySampleElementId(planningSources);
       for (const element of stationElements) {
         const detail = machineDetailFromElement({
           stationCode: String(link.station_code_snapshot || station.station_code),
@@ -164,14 +174,23 @@ export class VaAnalysisExportService {
         });
         if (detail) machineDetails.push(detail);
       }
+      for (const element of planningSources) {
+        const detail = machineActorDetailFromElement({
+          stationCode: String(link.station_code_snapshot || station.station_code),
+          stationName: String(link.station_name_snapshot || station.name),
+          element,
+        });
+        if (detail) machineDetails.push(detail);
+      }
       const segmented = aggregateStationSegments(
-        stationCycles, stationElements, templateActions, stationSegments,
+        stationCycles, stationElements, templateActions, stationSegments, link.operation_mode ?? 'person_only',
       );
       const analyzedElements: (Element & Partial<CycleActionSampleStats & { analysis_dur_s: number }>)[] = stationCycles.length
         ? segmented?.actions ?? aggregateCycleElements(stationElements, stationCycles, templateActions).actions
         : segmented?.actions
           ?? elementsWithPeriodicUnitTime(stationElements, stationCycles);
       for (const element of analyzedElements) {
+        const timeBucket = resolveBucket(element.type);
         const action: VaTemplateAction & { stationId: string } = {
           stationId,
           stationCode: String(link.station_code_snapshot || station.station_code),
@@ -179,7 +198,8 @@ export class VaAnalysisExportService {
           seq: Number(element.seq),
           desc: `${element.is_cycle_variation ? '【循环变体】' : ''}${String(element.desc ?? '')}`,
           durS: element.counts_toward_standard_ct === false ? 0 : Number(element.analysis_dur_s ?? element.dur_s) || 0,
-          timeBucket: resolveBucket(element.type),
+          timeBucket,
+          machineDurationS: timeBucket === 'machine' ? undefined : machineTimeForAction(element, machineTimeBySampleId),
           vaClass: String(element.va_class ?? ''),
           hand: String(element.hand ?? ''),
           type: String(element.type ?? ''),
@@ -191,6 +211,29 @@ export class VaAnalysisExportService {
           actionBySampleId.set(String(sampleId), action);
         }
         actionBySeq.set(`${stationId}:${Number(element.bol_version)}:${action.seq}`, action);
+      }
+      for (const element of planningSources) {
+        if (element.actor_kind !== 'machine') continue;
+        const machineDuration = machineTimeForAction(element, machineTimeBySampleId);
+        if (machineDuration === undefined) continue;
+        const action: VaTemplateAction & { stationId: string } = {
+          stationId,
+          stationCode: String(link.station_code_snapshot || station.station_code),
+          stationName: String(link.station_name_snapshot || station.name),
+          seq: Number(element.seq),
+          desc: String(element.desc ?? ''),
+          durS: machineDuration,
+          timeBucket: 'machine',
+          vaClass: '',
+          hand: '',
+          type: String(element.type ?? '机器自动'),
+          measures: [],
+        };
+        actions.push(action);
+        actionByElementId.set(String(element.element_id), action);
+        for (const sampleId of element.sample_element_ids ?? [String(element.element_id)]) {
+          actionBySampleId.set(String(sampleId), action);
+        }
       }
     }
     for (const [sampleId, action] of actionBySampleId) actionByElementId.set(sampleId, action);
@@ -215,11 +258,15 @@ export class VaAnalysisExportService {
         });
       }
     }
+    actions.sort((left, right) =>
+      (stationOrder.get(left.stationId) ?? Number.MAX_SAFE_INTEGER)
+        - (stationOrder.get(right.stationId) ?? Number.MAX_SAFE_INTEGER)
+      || left.seq - right.seq);
 
     const line = await this.ds.getRepository(Line).findOne({
       where: { tenant_id: user.tenantId, line_id: task.line_id },
     });
-    const program = String(task.project_no_snapshot || line?.product_project || task.name);
+    const program = resolveTaskProjectNumber(task.project_no_snapshot, line?.product_project) ?? task.name;
     const workbook = await buildVaTemplateWorkbook(findTemplatePath(), {
       program,
       lineName: String(line?.name || task.line_id),

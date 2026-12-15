@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const {
   analyzeLineBalancePlan,
+  buildPlanningDependencies,
 } = require('../dist/src/modules/line-balance-planning/planning-engine');
 const {
   LineBalancePlanningService,
@@ -253,6 +254,64 @@ const projectedLegacyMachine = projectDraftPlanItems(
 assert.equal(projectedLegacyMachine.length, 1);
 assert.equal(projectedLegacyMachine[0].time_category, 'machine');
 assert.equal(projectedLegacyMachine[0].standard_time_s, 4.25);
+const pureMachineSource = sourceAction('机器自动', {
+  actor_kind: 'machine',
+  dur_s: 6,
+  machine_interval_s: 6,
+  desc: '设备自动压合',
+});
+assert.deepEqual(
+  derivePlanSourceActivities(pureMachineSource, 0, sourceBucketResolver),
+  [{ timeCategory: 'machine', description: '设备自动压合', standardTime: 6, waitMode: null }],
+  'independent machine work uses its own observed duration, not personnel standard time',
+);
+const projectedPureMachine = projectDraftPlanItems(
+  [{ ...legacyDraftItem, item_id: 'pure-machine', time_category: null }],
+  [pureMachineSource],
+  sourceBucketResolver,
+);
+assert.equal(projectedPureMachine.length, 1);
+assert.equal(projectedPureMachine[0].time_category, 'machine');
+assert.equal(projectedPureMachine[0].standard_time_s, 6);
+const pureMachineAnalysis = analyzeLineBalancePlan(
+  [{ ...stations[0], operation_mode: 'machine_only' }],
+  [operators[0]],
+  [{
+    item_id: 'pure-machine',
+    station_id: 'station-a',
+    op_code: 'OP01',
+    time_category: 'machine',
+    standard_time_s: 6,
+    station_order: 1,
+    op_order: 1,
+    parallel_group: null,
+    wait_mode: null,
+    operator_required: 0,
+    source_actor_kind: 'machine',
+  }],
+  50,
+);
+assert.equal(pureMachineAnalysis.station_rows[0].ct_s, 6, 'independent machine time contributes to station CT');
+assert.equal(pureMachineAnalysis.operator_rows[0].workload_s, 0, 'independent machine time does not contribute to operator workload');
+const auxiliaryMachineAnalysis = analyzeLineBalancePlan(
+  [{ ...stations[0], operation_mode: 'human_machine' }],
+  [operators[0]],
+  [{
+    item_id: 'aux-machine',
+    station_id: 'station-a',
+    op_code: 'OP01',
+    time_category: 'machine',
+    standard_time_s: 90,
+    station_order: 1,
+    op_order: 1,
+    parallel_group: null,
+    wait_mode: null,
+    operator_required: 0,
+    source_actor_kind: 'machine',
+  }],
+  50,
+);
+assert.equal(auxiliaryMachineAnalysis.station_rows[0].ct_s, 0, 'human-machine machine duration is auxiliary to station CT');
 
 const invalid = analyzeLineBalancePlan(stations, operators, [{
   ...items[3], item_id: 'bad-walk', walk_to_station_id: null,
@@ -742,6 +801,375 @@ function testAlignedMachineAndPersonnelIntervalsKeepDistinctTimeBases() {
   assert.equal(action.std_time, 3.8, 'personnel standard time applies rating and allowance to the same aligned intervals');
 }
 
+function testIndependentMachineSourceIsNormalizedAndCountsTowardStationCt() {
+  const cycles = [
+    { cycle_id: 'machine-source-c1', station_id: 'station-a', bol_version: 3, segment_id: 'machine-segment', cycle_no: 1, start_ms: 0, end_ms: 10000, good_qty: 1, status: 'normal', include_in_stats: 1 },
+    { cycle_id: 'machine-source-c2', station_id: 'station-a', bol_version: 3, segment_id: 'machine-segment', cycle_no: 2, start_ms: 10000, end_ms: 30000, good_qty: 2, status: 'variant', include_in_stats: 1 },
+  ];
+  const elements = cycles.map((cycle, index) => ({
+    element_id: `machine-source-e${index + 1}`,
+    station_id: 'station-a',
+    bol_version: 3,
+    segment_id: 'machine-segment',
+    cycle_id: cycle.cycle_id,
+    cycle_action_key: `independent-machine-${index + 1}`,
+    actor_kind: 'machine',
+    seq: 1,
+    start_ms: cycle.start_ms + 1000,
+    dur_s: index === 0 ? 6 : 12,
+    std_time: 0,
+    outlier_flag: 0,
+    type: '机器自动',
+    hand: 'B',
+    desc: '设备自动压合',
+    va_class: 'NVA',
+  }));
+  const selected = selectPlanningSourceElements(elements, cycles);
+  assert.equal(selected.length, 1, 'machine cycles collapse to the single representative action');
+  assert.equal(selected[0].actor_kind, 'machine');
+  assert.equal(selected[0].machine_interval_s, 6, 'machine sample duration is normalized by total good quantity');
+  const [activity] = derivePlanSourceActivities(selected[0], 0, sourceBucketResolver);
+  assert.equal(activity.timeCategory, 'machine');
+  assert.equal(activity.standardTime, 6);
+  const result = analyzeLineBalancePlan(
+    [{ ...stations[0], operation_mode: 'machine_only' }],
+    [operators[0]],
+    [{
+      item_id: 'independent-machine-item',
+      station_id: 'station-a',
+      op_code: 'OP01',
+      time_category: activity.timeCategory,
+      standard_time_s: activity.standardTime,
+      station_order: 1,
+      op_order: 1,
+      parallel_group: null,
+      wait_mode: null,
+      operator_required: 0,
+      source_actor_kind: selected[0].actor_kind,
+    }],
+    50,
+  );
+  assert.equal(result.station_rows[0].ct_s, 6);
+  assert.equal(result.operator_rows[0].workload_s, 0);
+}
+
+function testMachineOnlyStationsHaveNoOperatorAssignment() {
+  const service = new LineBalancePlanningService({}, {});
+  const machineStation = {
+    station_id: 'machine-station',
+    station_code_snapshot: 'M01',
+    station_name_snapshot: '纯设备工位',
+    bol_version: 3,
+    operation_mode: 'machine_only',
+    seq_no: 1,
+  };
+  const machineElement = {
+    element_id: 'machine-element',
+    station_id: machineStation.station_id,
+    bol_version: 3,
+    segment_id: null,
+    actor_kind: 'machine',
+    seq: 1,
+    type: '机器自动',
+    desc: '设备压合',
+    std_time: 0,
+    machine_interval_s: 7.25,
+    activity_kind: 'cycle',
+    frequency_qty: 1,
+    frequency_unit: 'piece',
+  };
+  const seeded = service.seedSourcePlan({
+    stations: [machineStation],
+    elements: [machineElement],
+    cycles: [],
+    segments: [],
+    fingerprint: 'machine-source',
+    commonTakt: 50,
+  }, 'tenant-1', 'machine-plan', sourceBucketResolver);
+
+  assert.equal(seeded.operators.length, 0, 'machine-only stations do not create an OP role');
+  assert.equal(seeded.items.length, 1);
+  assert.equal(seeded.items[0].op_code, '', 'the schema-compatible no-OP marker is empty text');
+  assert.equal(seeded.items[0].operator_required, 0);
+
+  const analysis = analyzeLineBalancePlan(
+    [{
+      station_id: machineStation.station_id,
+      station_code: 'M01',
+      station_name: '纯设备工位',
+      seq_no: 1,
+      operation_mode: 'machine_only',
+    }],
+    seeded.operators,
+    seeded.items.map((item) => ({
+      item_id: item.item_id,
+      station_id: item.station_id,
+      op_code: item.op_code,
+      time_category: item.time_category,
+      standard_time_s: Number(item.standard_time_s),
+      station_order: item.station_order,
+      op_order: item.op_order,
+      parallel_group: item.parallel_group,
+      wait_mode: item.wait_mode,
+      operator_required: item.operator_required,
+      station_operation_mode: 'machine_only',
+    })),
+    50,
+  );
+  assert.equal(analysis.station_rows[0].ct_s, 7.25, 'machine time remains the station CT');
+  assert.equal(analysis.station_rows[0].labor_content_s, 0);
+  assert.equal(analysis.operator_rows.length, 0);
+  assert.ok(!analysis.issues.some((issue) => issue.code === 'unknown-operator'));
+  assert.ok(!service.withEmptyPlanIssue(analysis, 0, 1, false).issues.some((issue) => issue.code === 'no-operators'));
+
+  const dependencies = buildPlanningDependencies([
+    {
+      item_id: 'machine-first',
+      station_id: machineStation.station_id,
+      station_order: 1,
+      op_code: '',
+      op_order: 2,
+      station_operation_mode: 'machine_only',
+    },
+    {
+      item_id: 'machine-second',
+      station_id: machineStation.station_id,
+      station_order: 2,
+      op_code: '',
+      op_order: 1,
+      station_operation_mode: 'machine_only',
+    },
+  ]);
+  assert.deepEqual(dependencies, [{
+    predecessor_item_id: 'machine-first',
+    successor_item_id: 'machine-second',
+  }], 'machine-only rows keep station order without creating a shared empty-OP chain');
+}
+
+async function testMachineOnlyPreviewUsesStationMachineCt() {
+  const service = new LineBalancePlanningService({}, {});
+  const station = {
+    station_id: 'machine-station',
+    station_code_snapshot: 'M01',
+    station_name_snapshot: '纯设备工位',
+    operation_mode: 'machine_only',
+    seq_no: 1,
+  };
+  service.assertPlanEditor = async () => ({ task_id: 'task-1' });
+  service.findPlan = async () => ({ plan_id: 'machine-plan', status: 'draft', takt_s: 50 });
+  service.loadSourceSnapshot = async () => ({
+    stations: [station],
+    elements: [],
+    cycles: [],
+    segments: [],
+    fingerprint: 'machine-source',
+    commonTakt: 50,
+  });
+
+  const preview = await service.preview('task-1', 'machine-plan', {
+    operators: [],
+    items: [{
+      item_id: 'machine-item',
+      station_id: station.station_id,
+      op_code: 'OP02',
+      time_category: 'machine',
+      standard_time_s: 7.25,
+      station_order: 1,
+      op_order: 1,
+      parallel_group: null,
+      wait_mode: null,
+      operator_required: false,
+    }],
+  }, { tenantId: 'tenant-1', userId: 'user-1' });
+
+  assert.equal(preview.analysis.station_rows[0].ct_s, 7.25);
+  assert.equal(preview.analysis.operator_rows.length, 0);
+  assert.ok(!preview.analysis.issues.some((issue) =>
+    issue.code === 'unknown-operator' || issue.code === 'no-operators'));
+}
+
+async function testMachineOnlyDetailNormalizesLegacyOperatorAssignment() {
+  const { DecompositionTask } = require('../dist/src/entities/decomposition-task.entity');
+  const { LineBalancePlanOp } = require('../dist/src/entities/line-balance-plan-op.entity');
+  const { LineBalancePlanItem } = require('../dist/src/entities/line-balance-plan-item.entity');
+  const task = { task_id: 'task-1', tenant_id: 'tenant-1', owner_user_id: 'user-1' };
+  const station = {
+    station_id: 'machine-station',
+    station_code_snapshot: 'M01',
+    station_name_snapshot: '纯设备工位',
+    operation_mode: 'machine_only',
+    seq_no: 1,
+  };
+  const humanStation = {
+    station_id: 'human-station',
+    station_code_snapshot: 'H01',
+    station_name_snapshot: '人工工位',
+    operation_mode: 'person_only',
+    seq_no: 2,
+  };
+  const repositories = new Map([
+    [LineBalancePlanOp, [
+      { op_id: 'op-1', op_code: 'OP01', seq_no: 1, label: '人工工位' },
+      { op_id: 'op-2', op_code: 'OP02', seq_no: 2, label: '纯设备工位' },
+    ]],
+    [LineBalancePlanItem, [{
+      item_id: 'machine-item',
+      source_element_id: 'machine-element',
+      source_segment_id: null,
+      source_seq: 1,
+      description: '设备压合',
+      station_id: station.station_id,
+      station_code_snapshot: 'M01',
+      station_name_snapshot: '纯设备工位',
+      op_code: 'OP02',
+      time_category: 'machine',
+      standard_time_s: 7.25,
+      station_order: 1,
+      op_order: 1,
+      parallel_group: null,
+      wait_mode: null,
+      operator_required: 0,
+    }, {
+      item_id: 'human-item',
+      source_element_id: 'human-element',
+      source_segment_id: null,
+      source_seq: 1,
+      description: '人工装配',
+      station_id: humanStation.station_id,
+      station_code_snapshot: 'H01',
+      station_name_snapshot: '人工工位',
+      op_code: 'OP01',
+      time_category: 'work',
+      standard_time_s: 10,
+      station_order: 1,
+      op_order: 1,
+      parallel_group: null,
+      wait_mode: null,
+      operator_required: 0,
+    }]],
+  ]);
+  const dataSource = {
+    getRepository(entity) {
+      return {
+        findOne: async () => entity === DecompositionTask ? task : null,
+        find: async () => repositories.get(entity) ?? [],
+      };
+    },
+  };
+  const rules = { getActive: () => ({ json: {} }) };
+  const service = new LineBalancePlanningService(dataSource, rules);
+  service.findPlan = async () => ({
+    plan_id: 'machine-plan',
+    status: 'published',
+    source_fingerprint: 'machine-source',
+    takt_s: 50,
+  });
+  service.canEditTask = async () => false;
+  const bundle = await service.detail('task-1', 'machine-plan', {
+    tenantId: 'tenant-1',
+    userId: 'user-1',
+    username: 'operator-1',
+  }, {
+    stations: [station, humanStation],
+    elements: [
+      {
+        element_id: 'machine-element',
+        actor_kind: 'machine',
+        station_id: station.station_id,
+        bol_version: 3,
+        segment_id: null,
+      },
+      {
+        element_id: 'human-element',
+        actor_kind: 'person',
+        station_id: humanStation.station_id,
+        bol_version: 3,
+        segment_id: null,
+      },
+    ],
+    cycles: [],
+    segments: [],
+    fingerprint: 'machine-source',
+    commonTakt: 50,
+  });
+
+  assert.equal(bundle.items[0].op_code, '', 'legacy OP02 is removed from the pure machine item projection');
+  assert.equal(bundle.items[0].operator_required, 0);
+  assert.equal(bundle.items[0].station_operation_mode, 'machine_only');
+  assert.deepEqual(bundle.operators.map((row) => row.op_code), ['OP01'], 'legacy OP02 placeholder is removed while human roles remain');
+  assert.equal(bundle.analysis.station_rows.find((row) => row.station_id === station.station_id).ct_s, 7.25);
+  assert.equal(bundle.analysis.operator_rows.find((row) => row.op_code === 'OP01').workload_s, 10);
+  assert.equal(bundle.analysis.operator_rows.some((row) => row.op_code === 'OP02'), false);
+  assert.equal(bundle.dependencies.length, 0, 'old OP order edges are recomputed without machine-only rows');
+}
+
+async function testSavingPureMachinePlanNeedsNoOperatorRole() {
+  const currentPlan = { plan_id: 'machine-plan', status: 'draft', takt_s: 50 };
+  const saved = new Map();
+  const repository = (entity) => ({
+    create: (value) => value,
+    find: async () => [],
+    findOne: async () => currentPlan,
+    save: async (value) => {
+      saved.set(entity.name, [...(saved.get(entity.name) ?? []), ...(Array.isArray(value) ? value : [value])]);
+    },
+    delete: async () => undefined,
+  });
+  const manager = { getRepository: repository };
+  const service = new LineBalancePlanningService({
+    getRepository: repository,
+    transaction: (callback) => callback(manager),
+  }, {});
+  service.assertPlanEditor = async () => ({ task_id: 'task-1' });
+  service.findPlan = async () => currentPlan;
+  service.loadSourceSnapshot = async () => ({
+    stations: [{
+      station_id: 'machine-station',
+      station_code_snapshot: 'M01',
+      station_name_snapshot: '纯设备工位',
+      operation_mode: 'machine_only',
+    }],
+    elements: [],
+    cycles: [],
+    segments: [],
+    fingerprint: 'machine-source',
+    commonTakt: 50,
+  });
+  service.makeItem = (input) => ({
+    ...input,
+    item_id: input.itemId ?? 'machine-item',
+    station_id: input.station.station_id,
+    op_code: input.opCode,
+    operator_required: input.operatorRequired ? 1 : 0,
+  });
+  service.buildDependencies = () => [];
+  service.findDependencyCycle = () => null;
+  service.detail = async () => ({ plan: currentPlan });
+
+  await service.save('task-1', 'machine-plan', {
+    plan_name: '纯设备方案',
+    takt_s: 50,
+    operators: [],
+    items: [{
+      station_id: 'machine-station',
+      op_code: 'OP02',
+      time_category: 'machine',
+      standard_time_s: 7.25,
+      activity_kind: 'cycle',
+      frequency_qty: 1,
+      frequency_unit: 'piece',
+      station_order: 1,
+      op_order: 1,
+      description: '设备压合',
+      operator_required: false,
+    }],
+  }, { tenantId: 'tenant-1', userId: 'user-1', username: 'operator-1' });
+
+  assert.equal(saved.get('LineBalancePlanOp')?.length ?? 0, 0);
+  assert.equal(saved.get('LineBalancePlanItem')[0].op_code, '', 'legacy OP values are normalized on save');
+  assert.equal(saved.get('LineBalancePlanItem')[0].operator_required, 0);
+}
+
 async function testDeleteDraftPlanSafety() {
   const makeService = (status, childCount) => {
     const deleted = [];
@@ -788,6 +1216,17 @@ testCloneUsesLatestSourceSnapshot()
   .then(() => {
     testPlanningUsesOneStandardCyclePerSegment();
     testAlignedMachineAndPersonnelIntervalsKeepDistinctTimeBases();
+    testIndependentMachineSourceIsNormalizedAndCountsTowardStationCt();
+    testMachineOnlyStationsHaveNoOperatorAssignment();
+    return testMachineOnlyPreviewUsesStationMachineCt();
+  })
+  .then(() => {
+    return testMachineOnlyDetailNormalizesLegacyOperatorAssignment();
+  })
+  .then(() => {
+    return testSavingPureMachinePlanNeedsNoOperatorRole();
+  })
+  .then(() => {
     return testRemovalReasonValidation();
   })
   .then(() => {
@@ -796,7 +1235,7 @@ testCloneUsesLatestSourceSnapshot()
   .then(() => {
     return testDeleteDraftPlanSafety();
   })
-  .then(() => console.log('Line balance planning source cycles, aligned machine/personnel time bases, clone refresh, required removal reasons, queryable audit, and draft deletion: PASS'))
+  .then(() => console.log('Line balance planning source cycles, machine-only OP isolation, aligned machine/personnel time bases, clone refresh, required removal reasons, queryable audit, and draft deletion: PASS'))
   .catch((error) => {
     console.error(error);
     process.exitCode = 1;

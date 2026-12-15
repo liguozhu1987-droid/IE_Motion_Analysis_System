@@ -280,6 +280,7 @@ async function main() {
     const res = await postJson('/api/tasks', {
       line_id: lineId,
       name: 'Phase2契约测试-基线复制',
+      no_project: true,
       period_start: '2026-11-01', period_end: '2026-11-05',
       round_type: 'kaizen_after', baseline_task_id: legacyTask.task_id,
       station_ids: [stationId],
@@ -342,7 +343,7 @@ async function main() {
 
   await ok('Phase2 · 任务隔离：空任务导出 0 要素、基线任务要素不受影响', async () => {
     const empty = await postJson('/api/tasks', {
-      line_id: lineId, name: 'Phase2契约测试-空任务', round_type: 'recheck', station_ids: [stationId],
+      line_id: lineId, name: 'Phase2契约测试-空任务', no_project: true, round_type: 'recheck', station_ids: [stationId],
     }, token);
     const tC = await empty.json();
     assert.equal(empty.status, 201);
@@ -380,7 +381,7 @@ async function main() {
       console.log('    viewer1 具备 element:write，跳过（仅校验有权限账号）');
       return;
     }
-    const res = await postJson('/api/tasks', { line_id: lineId, name: 'Phase2契约测试-越权' }, viewer);
+    const res = await postJson('/api/tasks', { line_id: lineId, name: 'Phase2契约测试-越权', no_project: true }, viewer);
     assert.equal(res.status, 403);
   });
 

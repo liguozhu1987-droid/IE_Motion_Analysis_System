@@ -9,11 +9,17 @@
  *    （原生 dialog 默认会把焦点还给调用元素，这里在 close 事件里主动 blur 覆盖它）。
  */
 import { useEffect, useRef } from 'react';
-import { Candidate, HAND_LABEL } from './types';
+import { HAND_LABEL, type Candidate } from './types';
+
+type ConfirmItem = Pick<Candidate, 'start_ms' | 'end_ms' | 'hand' | 'tier'>;
 
 interface Props {
   open: boolean;
-  items: Candidate[];
+  items: readonly ConfirmItem[];
+  title?: string;
+  impact?: string;
+  undoHint?: string;
+  confirmLabel?: string;
   onCancel: () => void;
   onConfirm: () => void;
 }
@@ -23,7 +29,16 @@ function fmt(ms: number): string {
   return `${s.toFixed(1)}s`;
 }
 
-export default function AiBatchConfirm({ open, items, onCancel, onConfirm }: Props) {
+export default function AiBatchConfirm({
+  open,
+  items,
+  title,
+  impact,
+  undoHint,
+  confirmLabel,
+  onCancel,
+  onConfirm,
+}: Props) {
   const dlgRef = useRef<HTMLDialogElement | null>(null);
   const cancelRef = useRef<HTMLButtonElement | null>(null);
   /** 本次打开内是否已处理过确认/取消，避免 close 事件重复回调 */
@@ -90,7 +105,8 @@ export default function AiBatchConfirm({ open, items, onCancel, onConfirm }: Pro
       // 点击 ::backdrop（事件目标是 dialog 本身）等同取消
       onClick={(e) => { if (e.target === dlgRef.current) doCancel(); }}
     >
-      <h4 id="ais-batch-title">接受 {count} 条 AI 候选</h4>
+      <h1 id="ais-batch-title">{title ?? `接受 ${count} 条 AI 候选`}</h1>
+      {impact && <p className="ais-modal-context">{impact}</p>}
       <dl>
         <dt>影响范围</dt>
         <dd>
@@ -100,12 +116,16 @@ export default function AiBatchConfirm({ open, items, onCancel, onConfirm }: Pro
         <dd>{handText || '—'}</dd>
         <dt>需复核</dt>
         <dd>{weak > 0 ? `${weak} 条低置信` : '无'}</dd>
-        <dt>可撤回</dt>
-        <dd>可用 Ctrl+Z 整批撤销</dd>
+        {undoHint && (
+          <>
+            <dt>可撤回</dt>
+            <dd>{undoHint}</dd>
+          </>
+        )}
       </dl>
       {weak > 0 && (
         <div className="ais-warn">
-          其中 {weak} 条置信度偏低，接受后请逐条核对起止点，再提交。
+          其中 {weak} 条置信度偏低，请在确认写入前逐条核对起止点。
         </div>
       )}
       <div className="ais-modal-foot">
@@ -113,7 +133,7 @@ export default function AiBatchConfirm({ open, items, onCancel, onConfirm }: Pro
           取消
         </button>
         <button className="btn primary" type="button" onClick={doConfirm}>
-          确认接受
+          {confirmLabel ?? '确认接受'}
         </button>
       </div>
     </dialog>

@@ -3,7 +3,7 @@ import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { CurrentUser } from '../../rbac/current-user.decorator';
 import { AuthUser } from '../../auth/auth-user.interface';
 import { TasksService } from './tasks.service';
-import { AddStationsDto, AddTaskMemberDto, CloneElementsDto, CreateTaskDto, ListTasksDto, SelectAnalysisVersionDto, TaskMemberCandidatesDto, TaskMemberRoleDto, TransferTaskOwnerDto, WithdrawStationDto } from './tasks.dto';
+import { AddStationsDto, AddTaskMemberDto, CloneElementsDto, CreateTaskDto, ListTasksDto, SelectAnalysisVersionDto, TaskMemberCandidatesDto, TaskMemberRoleDto, TransferTaskOwnerDto, UpdateTaskStationOperationModeDto, WithdrawStationDto } from './tasks.dto';
 
 /**
  * 分解任务端点（Phase 2 / 定稿 §3.8）。
@@ -159,5 +159,16 @@ export class TasksController {
     @CurrentUser() user: AuthUser,
   ) {
     return this.tasks.selectAnalysisVersion(id, stationId, body, user);
+  }
+
+  @Patch(':id/stations/:stationId/operation-mode')
+  @RequirePermission('element:write')
+  async updateStationOperationMode(
+    @Param('id') id: string,
+    @Param('stationId') stationId: string,
+    @Body() body: UpdateTaskStationOperationModeDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.tasks.updateStationOperationMode(id, stationId, body, user);
   }
 }

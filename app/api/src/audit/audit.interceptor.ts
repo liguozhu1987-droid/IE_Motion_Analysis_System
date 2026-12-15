@@ -5,6 +5,7 @@ import { AuditService } from './audit.service';
 import { AuthedRequest } from '../auth/auth-user.interface';
 import { clientIp } from '../auth/auth.service';
 import { SKIP_AUDIT } from './skip-audit.decorator';
+import { currentTaskScope } from '../core/task-scope/task-scope-context';
 
 /**
  * 审计拦截器：写操作（POST/PUT/PATCH/DELETE）记录
@@ -32,7 +33,16 @@ export class AuditInterceptor implements NestInterceptor {
       tap({
         next: (data) => {
           const action = `${method.toLowerCase()}_${(req.path ?? '').replace(/^\/api\//, '').replace(/\//g, '_')}`;
-          this.audit.record(req.user ?? null, action, req.path ?? '', null, null, data, clientIp(req));
+          this.audit.record(
+            req.user ?? null,
+            action,
+            req.path ?? '',
+            null,
+            null,
+            data,
+            clientIp(req),
+            currentTaskScope()?.task_id ?? null,
+          );
         },
       }),
     );

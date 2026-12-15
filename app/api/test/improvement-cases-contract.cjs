@@ -155,6 +155,7 @@ async function main() {
     body: {
       line_id: station.data.line_id,
       name: `Case 契约任务 ${Date.now()}`,
+      no_project: true,
       station_ids: ['L01-ST01'],
     },
   });
@@ -317,6 +318,14 @@ async function main() {
   )[0];
   ok('采纳生成的改善任务默认责任人为当前用户',
     acceptedImprovement?.owner === 'admin', acceptedImprovement);
+  const missingManualActuals = await call('POST', `/improvement-cases/${first.case_id}/verify`, {
+    token,
+    body: {},
+  });
+  ok('未回填实施实绩时不能人工确认效果',
+    missingManualActuals.status === 409
+      && String(missingManualActuals.data?.detail ?? missingManualActuals.data?.message ?? '').includes('实际措施'),
+    missingManualActuals);
 
   const actuals = await call('PATCH', `/improvement-cases/${first.case_id}/actuals`, {
     token,
@@ -335,6 +344,50 @@ async function main() {
     taskImprovements.status === 200
       && trackedImprovement?.actual_measure === '增加磁吸治具'
       && trackedImprovement?.actual_save_s === 1.5, trackedImprovement);
+
+  const manualVerify = await call('POST', `/improvement-cases/${first.case_id}/verify`, { token, body: {} });
+  const afterManualImprovement = dbQuery(
+    'SELECT status, after_ct FROM t_improvement WHERE case_id = ?',
+    first.case_id,
+  )[0];
+  ok('人工确认已回填实绩但不写入 Case/工位 after_ct',
+    manualVerify.status === 200
+      && manualVerify.data?.after_ct === null
+      && typeof manualVerify.data?.verified_at === 'string', manualVerify);
+  ok('人工确认不会把改善任务推进为“已验证”',
+    afterManualImprovement?.status === '已完成' && afterManualImprovement?.after_ct == null,
+    afterManualImprovement);
+  const unchangedActuals = await call('PATCH', `/improvement-cases/${first.case_id}/actuals`, {
+    token,
+    body: {
+      actual_measure: actuals.data.actual_measure,
+      actual_completed_at: actuals.data.actual_completed_at.slice(0, 10),
+      actual_save_s: actuals.data.actual_save_s,
+    },
+  });
+  ok('重复保存未变化的实绩不会清除人工确认',
+    unchangedActuals.status === 200 && typeof unchangedActuals.data?.verified_at === 'string',
+    unchangedActuals);
+  const changedActuals = await call('PATCH', `/improvement-cases/${first.case_id}/actuals`, {
+    token,
+    body: { actual_measure: '增加磁吸定位治具并确认定位效果' },
+  });
+  ok('修改人工实绩后会撤销过期的人工确认',
+    changedActuals.status === 200 && changedActuals.data?.verified_at === null,
+    changedActuals);
+  const reconfirm = await call('POST', `/improvement-cases/${first.case_id}/verify`, { token, body: {} });
+  ok('更新实绩后可重新人工确认且不写入 CT',
+    reconfirm.status === 200
+      && reconfirm.data?.after_ct === null
+      && typeof reconfirm.data?.verified_at === 'string', reconfirm);
+  const manualCtRejected = await call('POST', `/improvement-cases/${first.case_id}/verify`, {
+    token,
+    body: { after_ct: 999 },
+  });
+  ok('人工确认接口拒绝手工伪填复测 CT',
+    manualCtRejected.status === 400
+      && String(manualCtRejected.data?.detail ?? manualCtRejected.data?.message ?? '').includes('改善对比'),
+    manualCtRejected);
 
   const beforeElementId = first.element_ids[0];
   const afterElementId = insertRetestVersion(taskId, beforeElementId, 1.8);
@@ -392,6 +445,13 @@ async function main() {
       && typeof verify.data?.verified_at === 'string', verify);
   ok('对比验证不改写措施实际节省',
     verify.data?.actual_save_s === 1.5 && verify.data?.effect_gap === -1, verify);
+  const afterRetestImprovement = dbQuery(
+    'SELECT status, after_ct FROM t_improvement WHERE case_id = ?',
+    first.case_id,
+  )[0];
+  ok('仅复测验证将改善任务标记为“已验证”并回写 CT',
+    afterRetestImprovement?.status === '已验证'
+      && Number(afterRetestImprovement.after_ct) === 1.8, afterRetestImprovement);
 
   const idem = await call('POST', `/stations/L01-ST01/cases/from-rule?source=manual&${taskQuery}`, { token });
   ok('重复提升幂等（created=0, skipped>0）',

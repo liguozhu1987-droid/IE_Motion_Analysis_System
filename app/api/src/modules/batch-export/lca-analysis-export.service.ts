@@ -12,6 +12,7 @@ import { CycleObservation } from '../../entities/cycle-observation.entity';
 import { DecompositionSegment } from '../../entities/decomposition-segment.entity';
 import { RulesService } from '../../core/rules/rules.service';
 import { TasksService } from '../decomposition-tasks/tasks.service';
+import { resolveTaskProjectNumber } from '../decomposition-tasks/task-project-number';
 import {
   aggregateCycleElements,
   elementsWithPeriodicUnitTime,
@@ -185,7 +186,7 @@ export class LcaAnalysisExportService {
       const stationCycles = cyclesByStation.get(stationId) ?? [];
       const stationSegments = segmentsByStation.get(stationId) ?? [];
       const segmented = aggregateStationSegments(
-        stationCycles, stationElements, templateActions, stationSegments,
+        stationCycles, stationElements, templateActions, stationSegments, link.operation_mode ?? 'person_only',
       );
       const analyzedElements: (Element & Partial<CycleActionSampleStats & { analysis_dur_s: number }>)[] = stationCycles.length
         ? segmented?.actions ?? aggregateCycleElements(stationElements, stationCycles, templateActions).actions
@@ -238,7 +239,7 @@ export class LcaAnalysisExportService {
     const line = await this.ds.getRepository(Line).findOne({
       where: { tenant_id: user.tenantId, line_id: task.line_id },
     });
-    const program = String(task.project_no_snapshot || line?.product_project || task.name);
+    const program = resolveTaskProjectNumber(task.project_no_snapshot, line?.product_project) ?? task.name;
     const preparedBy = String(user.displayName || user.username);
     const exportedAt = new Date();
     const lineName = String(line?.name || task.line_id);

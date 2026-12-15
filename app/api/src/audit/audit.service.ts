@@ -30,8 +30,8 @@ export class AuditService {
 
   /**
    * Phase 3 / #108：末位可选 taskId 为分解任务号（D5）。
-   * 存量 7 个调用点一律不传 → 写 NULL，action 派生规则与既有日志逐字不变；
-   * 只有业务侧显式自审计（如批量导出）才带任务号。兼容模式传 null，不冒充。
+   * 未处于任务上下文的既有调用保持 NULL；任务上下文拦截器与业务侧显式自审计
+   * （如批量导出）可记录任务号。兼容模式传 null，不冒充。
    */
   record(user: AuthUser | null, action: string, entity: string, entityId: string | null, before: any, after: any, ip: string, taskId?: string | null): void {
     const repo = this.ds.getRepository('t_audit_log');

@@ -81,6 +81,15 @@ try {
   ], taskBScope);
   assert.deepStrictEqual(taskBVisible.map((station) => station.station_id), ['active-empty']);
   const appSource = fs.readFileSync(path.join(__dirname, '../src/App.tsx'), 'utf8');
+  const taskDetailSource = fs.readFileSync(path.join(__dirname, '../src/pages/TaskDetailPage.tsx'), 'utf8');
+  const modeSelectStart = taskDetailSource.indexOf('作业模式`');
+  const modeSelectEnd = taskDetailSource.indexOf('</select>', modeSelectStart);
+  assert.ok(modeSelectStart >= 0 && modeSelectEnd > modeSelectStart, 'task operation-mode selector should exist');
+  const modeSelectSource = taskDetailSource.slice(modeSelectStart, modeSelectEnd);
+  assert.match(modeSelectSource, /setPendingOperationModes/);
+  assert.doesNotMatch(modeSelectSource, /updateStationOperationMode/, 'changing the selector must not submit immediately');
+  assert.match(taskDetailSource, /onClick=\{\(\) => void updateStationOperationMode\(link\.station_id, link\.bol_version, pendingMode\)\}/);
+  assert.match(taskDetailSource, /task-error-inline" role="alert"/);
   const taskReturnLink = appSource.match(
     /route\.page === 'workbench' && routeTaskId && \([\s\S]*?\n\s*\)/,
   )?.[0] ?? '';

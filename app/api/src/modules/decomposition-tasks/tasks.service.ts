@@ -25,14 +25,16 @@ import { AiWasteFinding } from '../ai-waste/entities/ai-waste-finding.entity';
 import { AiWasteIssue } from '../ai-waste/entities/ai-waste-issue.entity';
 import { StationsService } from '../stations/stations.service';
 import { AuthUser } from '../../auth/auth-user.interface';
-import { AddStationsDto, AddTaskMemberDto, CloneElementsDto, CreateTaskDto, ListTasksDto, SelectAnalysisVersionDto, TaskMemberCandidatesDto, TaskMemberRoleDto, TransferTaskOwnerDto, WithdrawStationDto } from './tasks.dto';
+import { AddStationsDto, AddTaskMemberDto, CloneElementsDto, CreateTaskDto, ListTasksDto, SelectAnalysisVersionDto, TaskMemberCandidatesDto, TaskMemberRoleDto, TransferTaskOwnerDto, UpdateTaskStationOperationModeDto, WithdrawStationDto } from './tasks.dto';
 import { assertTaskOperable, findReadableTask } from '../../core/task-scope/task-scope';
 import { hasFullAccess } from '../../rbac/full-access';
 import { taskElementId } from '../../core/shared/util';
 import { taskCompletionBlockers, taskTransition, TaskLifecycleAction } from './task-lifecycle';
-import { computeCycleMetrics, periodicUnitStandardTime } from '../elements/cycle-metrics';
+import { NO_CMC_PROJECT } from './task-project-number';
+import { computeCycleMetrics, periodicUnitStandardTime, type StationOperationMode } from '../elements/cycle-metrics';
 import { aggregateStationSegments } from '../elements/segment-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
+import { validateElementsForOperationMode } from '../elements/validation';
 import { assertTaskBaselineSelectionEditable } from '../elements/task-revision-guard';
 
 class TaskRepository extends BaseRepository<DecompositionTask> {
@@ -95,6 +97,7 @@ export class TasksService {
     user: AuthUser,
     memberRole: string | null = null,
     progress: TaskProgress = {},
+    lastActivityAt: Date | string | null = null,
   ) {
     return {
       task_id: t.task_id,
@@ -108,10 +111,12 @@ export class TasksService {
       status: t.status,
       baseline_task_id: t.baseline_task_id ?? null,
       project_id: t.project_id ?? null,
-      project_no_snapshot: t.project_no_snapshot ?? null,
+      project_no_snapshot: t.project_no_snapshot === NO_CMC_PROJECT ? null : t.project_no_snapshot ?? null,
+      no_project: t.project_no_snapshot === NO_CMC_PROJECT,
       rule_versions: t.rule_versions ?? null,
       created_by: t.created_by ?? null,
       created_at: t.created_at,
+      last_activity_at: lastActivityAt ?? t.created_at,
       owner_user_id: t.owner_user_id ?? null,
       station_count: stationCount,
       is_legacy: t.round_type === 'legacy',
@@ -240,7 +245,36 @@ export class TasksService {
     }
     if (allowedIds) qb.andWhere('task.task_id IN (:...visibleIds)', { visibleIds: [...allowedIds] });
     if (memberOf) qb.andWhere('task.task_id IN (:...stationTaskIds)', { stationTaskIds: memberOf });
-    const [rows, total] = await qb.orderBy('task.created_at', 'DESC')
+    qb.leftJoin(
+      (subQuery) => subQuery
+        .select('activity.task_id', 'task_id')
+        .addSelect('MAX(activity.created_at)', 'activity_at')
+        .from(AuditLog, 'activity')
+        .where('activity.tenant_id = :activityTenantId', { activityTenantId: user.tenantId })
+        .andWhere('activity.task_id IS NOT NULL')
+        .groupBy('activity.task_id'),
+      'audit_activity',
+      'audit_activity.task_id = task.task_id',
+    ).leftJoin(
+      (subQuery) => subQuery
+        .select('activity.task_id', 'task_id')
+        .addSelect('MAX(activity.created_at)', 'activity_at')
+        .from(Element, 'activity')
+        .where('activity.tenant_id = :elementTenantId', { elementTenantId: user.tenantId })
+        .groupBy('activity.task_id'),
+      'element_activity',
+      'element_activity.task_id = task.task_id',
+    );
+    const activityOrder = `CASE
+      WHEN COALESCE(audit_activity.activity_at, task.created_at) >= COALESCE(element_activity.activity_at, task.created_at)
+      THEN COALESCE(audit_activity.activity_at, task.created_at)
+      ELSE COALESCE(element_activity.activity_at, task.created_at)
+    END`;
+    const [rows, total] = await qb
+      .addSelect(activityOrder, 'last_activity_at')
+      .orderBy('last_activity_at', 'DESC')
+      .addOrderBy('task.created_at', 'DESC')
+      .addOrderBy('task.task_id', 'ASC')
       .skip((page - 1) * limit)
       .take(limit)
       .getManyAndCount();
@@ -276,14 +310,43 @@ export class TasksService {
         .addSelect('element.station_id', 'station_id')
         .addSelect('element.bol_version', 'bol_version')
         .addSelect('COUNT(*)', 'element_count')
+        .addSelect('MAX(element.created_at)', 'latest_element_at')
         .where('element.tenant_id = :tenantId', { tenantId: user.tenantId })
         .andWhere('element.task_id IN (:...taskIds)', { taskIds })
         .andWhere('element.station_id IN (:...stationIds)', { stationIds: accessibleStationIds })
         .groupBy('element.task_id')
         .addGroupBy('element.station_id')
         .addGroupBy('element.bol_version')
-        .getRawMany<{ task_id: string; station_id: string; bol_version: string | number; element_count: string | number }>()
+        .getRawMany<{
+          task_id: string;
+          station_id: string;
+          bol_version: string | number;
+          element_count: string | number;
+          latest_element_at: Date | string | null;
+        }>()
       : [];
+    const latestActivityByTask = new Map<string, Date | string>();
+    const includeLatestActivity = (taskId: string, value: Date | string | null | undefined) => {
+      if (!value) return;
+      const timestamp = value instanceof Date ? value.getTime() : Date.parse(String(value));
+      const current = latestActivityByTask.get(taskId);
+      const currentTimestamp = current instanceof Date ? current.getTime() : Date.parse(String(current ?? ''));
+      if (Number.isFinite(timestamp) && (!Number.isFinite(currentTimestamp) || timestamp > currentTimestamp)) {
+        latestActivityByTask.set(taskId, value);
+      }
+    };
+    for (const task of rows) includeLatestActivity(task.task_id, task.created_at);
+    for (const row of elementRows) includeLatestActivity(row.task_id, row.latest_element_at);
+    const taskActivityRows = taskIds.length
+      ? await this.ds.getRepository(AuditLog).createQueryBuilder('activity')
+        .select('activity.task_id', 'task_id')
+        .addSelect('MAX(activity.created_at)', 'activity_at')
+        .where('activity.tenant_id = :tenantId', { tenantId: user.tenantId })
+        .andWhere('activity.task_id IN (:...taskIds)', { taskIds })
+        .groupBy('activity.task_id')
+        .getRawMany<{ task_id: string; activity_at: Date | string | null }>()
+      : [];
+    for (const row of taskActivityRows) includeLatestActivity(row.task_id, row.activity_at);
     const elementCountByLink = new Map(elementRows.map((row) => [
       `${row.task_id}:${row.station_id}:${Number(row.bol_version)}`,
       Number(row.element_count),
@@ -366,7 +429,7 @@ export class TasksService {
         pending_case_count: pendingCaseCount,
         earliest_case_due: caseDueDate(orderedCases[0]?.earliest_due ?? null),
         todo_items: todoItems,
-      });
+      }, latestActivityByTask.get(task.task_id) ?? task.created_at);
     });
     return { items, total, page, limit };
   }
@@ -456,14 +519,18 @@ export class TasksService {
           ? 'ai_assisted'
           : aiCount === 0 ? 'manual' : 'mixed';
         const versionCycles = cycles.filter((cycle) => Number(cycle.bol_version) === bol_version);
+        const operationMode = bol_version === Number(link.bol_version)
+          ? link.operation_mode
+          : 'person_only';
         const segmented = aggregateStationSegments(
           versionCycles,
           items,
           templateActions,
           segments.filter((segment) => Number(segment.bol_version) === bol_version),
+          operationMode,
         );
         const cycleCt = segmented?.standard_ct_average ?? (versionCycles.length
-          ? computeCycleMetrics(versionCycles, items, templateActions).standard_ct_average
+          ? computeCycleMetrics(versionCycles, items, templateActions, operationMode).standard_ct_average
           : null);
         return {
           bol_version,
@@ -481,6 +548,7 @@ export class TasksService {
         station_code_snapshot: l.station_code_snapshot,
         station_name_snapshot: l.station_name_snapshot,
         bol_version: Number(l.bol_version),
+        operation_mode: l.operation_mode,
         seq_no: Number(l.seq_no),
         membership_status: l.membership_status ?? 'active',
         withdrawn_at: l.withdrawn_at ?? null,
@@ -677,50 +745,141 @@ export class TasksService {
     if (dto.element_source && dto.element_source !== derivedSource) {
       throw new ConflictException(`v${dto.bol_version} 的来源线是 ${derivedSource}，不能确认为 ${dto.element_source}`);
     }
-    const cycles = await this.ds.getRepository(CycleObservation).find({
-      where: {
-        tenant_id: user.tenantId,
-        task_id: taskId,
-        station_id: stationId,
-        bol_version: dto.bol_version,
-      },
-    });
-    const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
-    const segments = await this.ds.getRepository(DecompositionSegment).find({
-      where: {
-        tenant_id: user.tenantId,
-        task_id: taskId,
-        station_id: stationId,
-        bol_version: dto.bol_version,
-        is_active: 1,
-      },
-    });
-    const segmented = aggregateStationSegments(cycles, rows, templateActions, segments);
-    const cycleCt = segmented?.standard_ct_average
-      ?? (cycles.length ? computeCycleMetrics(cycles, rows, templateActions).standard_ct_average : null);
-    const ct = cycleCt === null
-      ? rows.filter((row) => Number(row.outlier_flag) === 0)
-        .reduce((sum, row) => sum + periodicUnitStandardTime(row, cycles), 0)
-      : cycleCt;
+    const operationMode = Number(member.bol_version) === dto.bol_version
+      ? member.operation_mode
+      : 'person_only';
+    const ct = await this.calculateTaskStationCt(
+      taskId, stationId, dto.bol_version, operationMode, user.tenantId,
+    );
     await this.ds.transaction(async (manager) => {
-      const before = { bol_version: member.bol_version, ct_snapshot: member.ct_snapshot };
+      const before = {
+        bol_version: member.bol_version,
+        operation_mode: member.operation_mode,
+        ct_snapshot: member.ct_snapshot,
+      };
       await manager.createQueryBuilder()
         .update(TaskStation)
-        .set({ bol_version: dto.bol_version, ct_snapshot: Math.round(ct * 100) / 100 })
+        .set({
+          bol_version: dto.bol_version,
+          operation_mode: operationMode,
+          ct_snapshot: Math.round(ct * 100) / 100,
+        })
         .where('task_id = :taskId AND station_id = :stationId AND tenant_id = :tenantId',
           { taskId, stationId, tenantId: user.tenantId })
         .execute();
       await this.audit(manager, user, taskId, 'analysis_version_select', 'task_station', stationId,
         before,
-        { bol_version: dto.bol_version, element_source: derivedSource, ct_snapshot: Math.round(ct * 100) / 100 });
+        {
+          bol_version: dto.bol_version,
+          operation_mode: operationMode,
+          element_source: derivedSource,
+          ct_snapshot: Math.round(ct * 100) / 100,
+        });
     });
     return {
       task_id: taskId,
       station_id: stationId,
       bol_version: dto.bol_version,
+      operation_mode: operationMode,
       element_source: derivedSource,
       ct: Math.round(ct * 100) / 100,
     };
+  }
+
+  async updateStationOperationMode(
+    taskId: string,
+    stationId: string,
+    dto: UpdateTaskStationOperationModeDto,
+    user: AuthUser,
+  ) {
+    const task = await this.assertTaskOperator(taskId, user);
+    this.assertEditableTask(task);
+    const member = await this.links.findOne({
+      task_id: taskId,
+      station_id: stationId,
+      tenant_id: user.tenantId,
+    } as any);
+    if (!member || member.membership_status === 'withdrawn') {
+      throw new NotFoundException(`工位 ${stationId} 不属于任务 ${task.task_no} 的活动成员`);
+    }
+    if (Number(member.bol_version) !== dto.bol_version) {
+      throw new ConflictException(
+        `工位当前锁定版本为 v${member.bol_version}；请刷新后再设置作业模式`,
+      );
+    }
+    const existingElements = await this.ds.getRepository(Element).find({
+      where: {
+        tenant_id: user.tenantId,
+        task_id: taskId,
+        station_id: stationId,
+        bol_version: dto.bol_version,
+      } as any,
+    });
+    const modeIssues = validateElementsForOperationMode(existingElements, dto.operation_mode);
+    if (modeIssues.length > 0) {
+      const modeLabel = dto.operation_mode === 'person_only'
+        ? '纯人工'
+        : dto.operation_mode === 'machine_only' ? '纯设备' : '人机联合';
+      throw new ConflictException(
+        `无法切换为${modeLabel}：当前 v${dto.bol_version} 有 ${modeIssues.length} 条不兼容要素。${modeIssues[0].message}；请先修正要素，系统不会自动转换或删除已有记录`,
+      );
+    }
+    const ct = await this.calculateTaskStationCt(
+      taskId, stationId, dto.bol_version, dto.operation_mode, user.tenantId,
+    );
+    await this.ds.transaction(async (manager) => {
+      const before = {
+        bol_version: member.bol_version,
+        operation_mode: member.operation_mode,
+        ct_snapshot: member.ct_snapshot,
+      };
+      await manager.getRepository(TaskStation).update(
+        { task_id: taskId, station_id: stationId, tenant_id: user.tenantId } as any,
+        { operation_mode: dto.operation_mode, ct_snapshot: Math.round(ct * 100) / 100 },
+      );
+      await this.audit(manager, user, taskId, 'task_station_operation_mode_update', 'task_station', stationId,
+        before,
+        {
+          bol_version: dto.bol_version,
+          operation_mode: dto.operation_mode,
+          ct_snapshot: Math.round(ct * 100) / 100,
+        });
+    });
+    return {
+      task_id: taskId,
+      station_id: stationId,
+      bol_version: dto.bol_version,
+      operation_mode: dto.operation_mode,
+      ct: Math.round(ct * 100) / 100,
+    };
+  }
+
+  private async calculateTaskStationCt(
+    taskId: string,
+    stationId: string,
+    bolVersion: number,
+    operationMode: StationOperationMode,
+    tenantId: string,
+  ): Promise<number> {
+    const where = { tenant_id: tenantId, task_id: taskId, station_id: stationId, bol_version: bolVersion };
+    const [rows, cycles, segments] = await Promise.all([
+      this.ds.getRepository(Element).find({ where: where as any }),
+      this.ds.getRepository(CycleObservation).find({ where: where as any }),
+      this.ds.getRepository(DecompositionSegment).find({
+        where: { ...where, is_active: 1 } as any,
+      }),
+    ]);
+    const templateActions = cycles.length ? await loadCycleTemplateActions(this.ds, cycles) : [];
+    const segmented = aggregateStationSegments(cycles, rows, templateActions, segments, operationMode);
+    const cycleCt = segmented?.standard_ct_average
+      ?? (cycles.length ? computeCycleMetrics(cycles, rows, templateActions, operationMode).standard_ct_average : null);
+    if (cycleCt !== null) return Math.round(cycleCt * 100) / 100;
+    if (operationMode === 'machine_only') {
+      return computeCycleMetrics([], rows, [], operationMode).standard_ct_average ?? 0;
+    }
+    return Math.round(rows
+      .filter((row) => row.actor_kind !== 'machine' && Number(row.outlier_flag) === 0)
+      .reduce((sum, row) => sum + periodicUnitStandardTime(row, cycles), 0) * 100) / 100;
   }
 
   /** 生成 DT-{YYYY}-{NNN}：已删除任务号也从审计记录保留，避免重新分配。 */
@@ -781,11 +940,35 @@ export class TasksService {
     }
   }
 
+  private async assertTaskProjectAvailable(lineId: string, projectNumber: string) {
+    const rows = await this.ds.query(
+      `SELECT TOP 1 a.program_number
+       FROM CMC.dbo.production_lines pl
+       INNER JOIN CMC.dbo.project_line_allocations a ON a.line_id = pl.id
+       WHERE pl.code = @0 AND pl.is_enabled = 1
+         AND a.program_number = @1 AND a.is_enabled = 1`,
+      [lineId, projectNumber],
+    ) as { program_number: string }[];
+    if (rows.length === 0) {
+      throw new BadRequestException(`CMC 项目 ${projectNumber} 未分配到产线 ${lineId}`);
+    }
+  }
+
   async create(dto: CreateTaskDto, user: AuthUser) {
     if (dto.period_start && dto.period_end && dto.period_start > dto.period_end) {
       throw new BadRequestException('观测时间段起始日不能晚于结束日');
     }
+    const projectNumber = String(dto.project_no_snapshot ?? '').trim();
+    if (dto.no_project === true && projectNumber) {
+      throw new BadRequestException('明确选择无项目时不能同时提交 CMC 项目号');
+    }
+    if (dto.no_project !== true && !projectNumber) {
+      throw new BadRequestException('创建任务时必须选择 CMC 项目号，或明确选择无项目');
+    }
     await this.assertTaskLineAvailable(dto.line_id, user.tenantId);
+    if (dto.no_project !== true) {
+      await this.assertTaskProjectAvailable(dto.line_id, projectNumber);
+    }
 
     // Explicitly selected stations become readable only through this task's membership.
     const candidates = await this.ds.getRepository(Station).find({
@@ -818,7 +1001,7 @@ export class TasksService {
         status: 'draft',
         baseline_task_id: dto.baseline_task_id ?? null,
         project_id: dto.project_id ?? null,
-        project_no_snapshot: dto.project_no_snapshot ?? null,
+        project_no_snapshot: dto.no_project === true ? NO_CMC_PROJECT : projectNumber,
         rule_versions: this.ruleFingerprint(),
         owner_user_id: user.userId,
         created_by: user.username,
@@ -830,6 +1013,7 @@ export class TasksService {
         const added = chosen.length ? await this.linkStations(row, chosen, user, manager) : [];
         await this.audit(manager, user, taskId, 'task_create', 'decomposition_task', taskId, null, {
           status: 'draft', line_id: row.line_id, station_ids: added.map((l) => l.station_id),
+          project_binding: dto.no_project === true ? 'no_cmc_project' : projectNumber,
         });
       });
     } catch (e) {

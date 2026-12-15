@@ -20,7 +20,7 @@ import { AiSuggestService } from '../ai-suggest/ai-suggest.service';
 import { AiWasteService } from '../ai-waste/ai-waste.service';
 import { currentTenantId } from '../../tenant/tenant-context';
 import { round2 } from '../../core/shared/util';
-import { estimateSaveSeconds, scoreBatch, ScoreParams } from '../../core/improvement/scoring';
+import { estimateSaveSeconds, scoreBatch } from '../../core/improvement/scoring';
 import {
   AI_WASTE_REJECT_REASON_CODES, REJECT_REASON_CODES, SCORING_MODEL_VERSION,
   type AiWasteRejectReasonCode,
@@ -305,12 +305,11 @@ export class ImprovementCasesService {
     }
     let rows: Record<string, unknown>[] = [];
     if (fresh.length > 0) {
-      const params = this.lineParams(station.line_id);
       const scored = scoreBatch(fresh.map((p) => ({
         est_save_s: p.est_save_s,
         difficulty: p.difficulty,
         needsRedlineConfirm: String(p.risk_flags ?? '').includes('needs_quality_redline'),
-      })), params);
+      })));
       const ct = round2(Number(analysis.metrics?.ct ?? 0));
       const ruleVersions = this.ruleFingerprint();
       rows = fresh.map((p, i) => ({
@@ -687,12 +686,12 @@ export class ImprovementCasesService {
     if (source) where.element_source = source;
     const rows = await this.cases.find(where as any, { order: { created_at: 'ASC' } });
     if (rows.length === 0) return { updated: 0 };
-    const params = this.lineParams((await this.stations.get(stationId)).line_id);
+    const station = await this.stations.get(stationId);
     const scored = scoreBatch(rows.map((r) => ({
       est_save_s: Number(r.est_save_s),
       difficulty: Number(r.difficulty ?? 1),
       needsRedlineConfirm: (r.risk_flags ?? '').includes('needs_quality_redline'),
-    })), params);
+    })));
     await this.cases.transaction(async (mgr) => {
       for (let i = 0; i < rows.length; i += 1) {
         await mgr.update(ImprovementCase, { case_id: rows[i].case_id } as any, {
@@ -701,20 +700,6 @@ export class ImprovementCasesService {
       }
     });
     return { updated: rows.length };
-  }
-
-  private lineParams(lineId: string): ScoreParams {
-    const json = this.rules.getActive('benefit_params').json;
-    const fromLines = (json?.lines ?? []).find((l: any) => l?.line_id === lineId);
-    const raw = fromLines ?? json?.by_line?.[lineId] ?? null;
-    if (!raw) return { dailyOutput: null, rateYuanPerHour: null, realizationRate: null };
-    const dailyOutput = Number(raw.daily_output);
-    const rate = Number(raw.rate_yuan_per_hour ?? raw.rate);
-    const land = Number(raw.land_rate ?? raw.realization_rate ?? 0.7);
-    if (!Number.isFinite(dailyOutput) || dailyOutput <= 0 || !Number.isFinite(rate) || rate <= 0) {
-      return { dailyOutput: null, rateYuanPerHour: null, realizationRate: null };
-    }
-    return { dailyOutput, rateYuanPerHour: rate, realizationRate: Number.isFinite(land) && land > 0 ? land : 0.7 };
   }
 
   async list(stationId: string, filters: { task_id?: string; element_source?: string; status?: string; producer?: string; limit?: number }) {
@@ -927,6 +912,17 @@ export class ImprovementCasesService {
       patch.effect_gap = round2(actual - est);
       patch.effect_ratio = est > 0 ? Number((actual / est).toFixed(4)) : null;
     }
+    const manualEvidenceChanged =
+      (patch.actual_measure !== undefined && patch.actual_measure !== c.actual_measure)
+      || (patch.actual_completed_at !== undefined
+        && (patch.actual_completed_at as Date | null)?.getTime() !== (c.actual_completed_at as Date | null)?.getTime())
+      || (patch.actual_save_s !== undefined
+        && (c.actual_save_s === null || c.actual_save_s === undefined
+          || patch.actual_save_s !== Number(c.actual_save_s)));
+    if (c.verified_at && c.after_ct == null && manualEvidenceChanged) {
+      patch.verified_by = null;
+      patch.verified_at = null;
+    }
     if (Object.keys(patch).length === 0) return this.detail(caseId);
 
     await this.cases.update({ case_id: caseId } as any, patch as any);
@@ -957,15 +953,20 @@ export class ImprovementCasesService {
     if (c.status !== 'accepted') {
       throw new ConflictException(`Case 状态为「${c.status}」，只有 accepted 可效果验证`);
     }
+    if (dto.after_ct !== undefined) {
+      throw new BadRequestException('复测 CT 只能通过改善对比中的复测版本和要素映射计算，不能手工填写');
+    }
+    if (c.after_ct !== null && c.after_ct !== undefined) {
+      throw new ConflictException('此 Case 已完成复测验证；人工效果确认不能覆盖复测结果');
+    }
+    if (!String(c.actual_measure ?? '').trim() || !c.actual_completed_at
+      || c.actual_save_s === null || c.actual_save_s === undefined) {
+      throw new ConflictException('请先保存实际措施、完成日期和实际节省秒数，再进行人工效果确认');
+    }
     const patch: Record<string, unknown> = {
       verified_by: operator,
       verified_at: new Date(),
     };
-    if (dto.after_ct !== undefined) {
-      const after = round2(Number(dto.after_ct));
-      if (!Number.isFinite(after)) throw new BadRequestException('after_ct 必须是数字');
-      patch.after_ct = after;
-    }
     const actual = c.actual_save_s === null || c.actual_save_s === undefined ? null : Number(c.actual_save_s);
     const est = Number(c.est_save_s ?? 0);
     if (actual !== null) {
@@ -973,16 +974,6 @@ export class ImprovementCasesService {
       patch.effect_ratio = est > 0 ? Number((actual / est).toFixed(4)) : null;
     }
     await this.cases.update({ case_id: caseId } as any, patch as any);
-
-    if (c.imp_id) {
-      const imp = await this.imps.findOne({ imp_id: c.imp_id } as any);
-      if (imp && imp.status === '已完成') {
-        await this.imps.update({ imp_id: c.imp_id } as any, {
-          status: '已验证', status_changed_at: new Date(),
-          after_ct: dto.after_ct !== undefined ? patch.after_ct : imp.after_ct,
-        } as any);
-      }
-    }
     return this.detail(caseId);
   }
 
@@ -1058,7 +1049,9 @@ export class ImprovementCasesService {
     if (!row.task_id) throw new ConflictException('历史无任务 Case 不能关联产线复测版本');
     if (row.status !== 'accepted') throw new ConflictException('只有已采纳的改善措施可以进行人工归因');
     if (!row.actual_completed_at) throw new ConflictException('请先回填措施实施完成时间，再关联复测版本');
-    if (row.verified_at) throw new ConflictException('已验证 Case 的归因快照已锁定；如需再次复测请建立新 Case');
+    if (row.after_ct !== null && row.after_ct !== undefined) {
+      throw new ConflictException('已完成复测验证的 Case 归因快照已锁定；如需再次复测请建立新 Case');
+    }
 
     const scope = await this.scope.resolveCurrent(row.station_id, row.task_id);
     const baselineVersion = await this.scope.selectedStationVersion(row.station_id, scope.task_id);
@@ -1116,7 +1109,9 @@ export class ImprovementCasesService {
     if (!row.after_bol_version || !row.element_mapping_json || !row.attribution_confirmed_at) {
       throw new ConflictException('请先保存人工要素映射和复测版本关联');
     }
-    if (row.verified_at) throw new ConflictException('此 Case 已验证；再次复测请建立新 Case');
+    if (row.after_ct !== null && row.after_ct !== undefined) {
+      throw new ConflictException('此 Case 已完成复测验证；再次复测请建立新 Case');
+    }
 
     const scope = await this.scope.resolveCurrent(row.station_id, row.task_id);
     const baselineVersion = await this.scope.selectedStationVersion(row.station_id, scope.task_id);
@@ -1141,7 +1136,29 @@ export class ImprovementCasesService {
     ]));
     const mappedAfterIds = mappings.flatMap((mapping) => mapping.after_element_ids);
     const afterCt = round2(mappedAfterIds.reduce((total, elementId) => total + (stdTimeById.get(elementId) ?? 0), 0));
-    return this.verify(caseId, { after_ct: afterCt }, operator);
+    const actual = row.actual_save_s === null || row.actual_save_s === undefined ? null : Number(row.actual_save_s);
+    const est = Number(row.est_save_s ?? 0);
+    const patch: Record<string, unknown> = {
+      verified_by: operator,
+      verified_at: new Date(),
+      after_ct: afterCt,
+    };
+    if (actual !== null) {
+      patch.effect_gap = round2(actual - est);
+      patch.effect_ratio = est > 0 ? Number((actual / est).toFixed(4)) : null;
+    }
+    await this.cases.update({ case_id: caseId } as any, patch as any);
+    if (row.imp_id) {
+      const imp = await this.imps.findOne({ imp_id: row.imp_id } as any);
+      if (imp && imp.status === '已完成') {
+        await this.imps.update({ imp_id: row.imp_id } as any, {
+          status: '已验证',
+          status_changed_at: new Date(),
+          after_ct: afterCt,
+        } as any);
+      }
+    }
+    return this.detail(caseId);
   }
 
   /** 拒绝原因汇总：默认跨来源线聚合；兼容调用方仍可显式按来源线过滤。 */

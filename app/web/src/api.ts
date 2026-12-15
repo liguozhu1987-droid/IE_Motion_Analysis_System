@@ -295,6 +295,7 @@ export interface DecompositionTask {
   round_type: string; round_no: number; period_start: string; period_end: string;
   status: string; baseline_task_id: string | null; project_id: string | null;
   project_no_snapshot: string | null; rule_versions: string | null;
+  no_project?: boolean;
   created_by: string | null; created_at: string; owner_user_id?: string | null;
   station_count: number; is_legacy: boolean;
   is_owner?: boolean; is_creator?: boolean; member_role?: 'viewer' | 'operator' | null;
@@ -309,6 +310,7 @@ export interface WorkbenchTodo {
   kind: string; label: string; count?: number; due_date?: string | null; href: string;
 }
 export interface WorkbenchTask extends DecompositionTask {
+  last_activity_at: string;
   decomposed_station_count: number;
   pending_case_count: number;
   earliest_case_due: string | null;
@@ -333,7 +335,7 @@ export interface WorkbenchDigestPreference {
 }
 export interface TaskStationLink {
   station_id: string; station_code_snapshot: string; station_name_snapshot: string;
-  bol_version: number; seq_no: number; membership_status: 'active' | 'withdrawn';
+  bol_version: number; operation_mode: StationOperationMode; seq_no: number; membership_status: 'active' | 'withdrawn';
   withdrawn_at: string | null; withdrawn_by: string | null; withdrawal_reason: string | null;
   analysis_revisions?: {
     bol_version: number;
@@ -342,6 +344,12 @@ export interface TaskStationLink {
     ct: number;
   }[];
 }
+export type StationOperationMode = 'person_only' | 'human_machine' | 'machine_only';
+export const STATION_OPERATION_MODE_LABELS: Record<StationOperationMode, string> = {
+  person_only: '纯人工',
+  human_machine: '人机联合',
+  machine_only: '纯设备',
+};
 export interface TaskStationCandidate {
   station_id: string;
   station_code: string;
@@ -351,11 +359,15 @@ export interface TaskStationCandidate {
   version: number;
 }
 export interface TaskDetail extends DecompositionTask { stations: TaskStationLink[] }
-export interface CreateTaskPayload {
+interface CreateTaskPayloadBase {
   line_id: string; name: string;
   period_start?: string; period_end?: string; round_type?: string;
-  baseline_task_id?: string; project_no_snapshot?: string; station_ids?: string[];
+  baseline_task_id?: string; station_ids?: string[];
 }
+export type CreateTaskPayload = CreateTaskPayloadBase & (
+  | { project_no_snapshot: string; no_project?: false }
+  | { no_project: true; project_no_snapshot?: never }
+);
 
 /** 工位实体（后端原样返回；统计字段由前端用线分析/建议接口补齐） */
 export interface Station {
@@ -627,6 +639,8 @@ export interface LineBalancePlanOperator {
 export interface LineBalancePlanItem {
   item_id?: string;
   source_derived?: boolean;
+  source_actor_kind?: 'person' | 'machine' | null;
+  station_operation_mode?: StationOperationMode;
   source_element_id: string | null;
   source_segment_id: string | null;
   source_seq: number | null;
@@ -678,6 +692,7 @@ export interface LineBalancePlanStation {
   station_code: string;
   station_name: string;
   seq_no: number;
+  operation_mode: StationOperationMode;
 }
 
 export interface LineBalancePlanAnalysisRow {
@@ -788,7 +803,7 @@ export interface Candidate {
 }
 export interface SuggestResult {
   station_id: string; station_name: string; version: number; ct: number;
-  candidates: Candidate[]; freq_configured: boolean; daily_output: number | null;
+  candidates: Candidate[];
   note: string | null; rule_versions: { ecrsa_map: number };
 }
 export interface Improvement {
@@ -820,17 +835,13 @@ export interface SuggestionReport {
     involved: { seq: number; type: string; desc: string; std_time: number; va_class: string; source?: string; bol_version?: number }[];
     provenance?: { source?: string | null; element_source?: string | null; bol_version?: number | null; task_id?: string | null };
   };
-  benefit: { est_save_s: number; annual_yuan: number | null; before_ct: number | null; after_ct: number | null; params_configured: boolean; formula: string };
+  benefit: { est_save_s: number; annual_yuan: number | null; before_ct: number | null; after_ct: number | null; calculation_scope: 'task_line_scenario'; formula: string };
   steps: string[]; status: string; signatures: string[];
 }
 
 export interface PairRow {
   prev: Element | null; curr: Element | null; quality: 'success' | 'partial' | 'unmatched';
   rule: string; delta_std: number; referenced?: boolean;
-}
-export interface CompareBenefit {
-  saved_s_per_unit: number; daily_output: number; rate_yuan_per_hour: number; realization_rate: number;
-  annual_yuan: number; formula: string; configured_by: string | null; configured_at: string | null;
 }
 export interface CompareResult {
   station: { station_id: string; station_code?: string; name: string; line_id: string; tt_s: number };
@@ -843,10 +854,13 @@ export interface CompareResult {
   prev: { version: number; ct: number; metrics: Metrics; element_count: number; line?: 'manual' | 'ai' | 'mixed' };
   curr: { version: number; ct: number; metrics: Metrics; element_count: number; line?: 'manual' | 'ai' | 'mixed' };
   delta_ct: number; pairing_rate: number; pairs: PairRow[]; added: Element[]; removed: Element[];
-  benefit: CompareBenefit | null; params_configured: boolean; warnings: string[];
+  warnings: string[];
 }
 export interface LineScenarioOptions {
-  task: { task_id: string; task_no: string; name: string; line_id: string };
+  task: {
+    task_id: string; task_no: string; name: string; line_id: string;
+    project_number: string | null; no_project?: boolean;
+  };
   source_line: 'manual' | 'ai';
   source: 'manual' | 'ai_assisted';
   stations: {
@@ -855,6 +869,7 @@ export interface LineScenarioOptions {
     station_name: string;
     seq_no: number;
     baseline_version: number;
+    baseline_origin: 'task' | 'original';
     linked_measures: {
       case_id: string;
       measure: string;
@@ -922,6 +937,15 @@ export interface LineScenarioResult {
     rnva_s: number;
     nva_s: number;
   };
+  benefit: {
+    saved_s_per_unit: number;
+    annual_volume: number;
+    volume_year: number;
+    annual_saved_hours: number;
+    rate_yuan_per_hour: number | null;
+    annual_yuan: number | null;
+    formula: string;
+  } | null;
   coverage: { station_count: number; retested_count: number; reused_count: number; retested_pct: number };
   rows: {
     station_id: string;
@@ -929,6 +953,7 @@ export interface LineScenarioResult {
     station_name: string;
     seq_no: number;
     baseline_version: number;
+    baseline_origin: 'task' | 'original';
     after_version: number;
     status: 'retested' | 'reused';
     before: LineScenarioSide;
@@ -954,9 +979,16 @@ export interface CaseElementMappingGroup {
   change_type: 'unchanged' | 'modified' | 'merged' | 'split' | 'removed' | 'added' | 'unmatched';
   reason: string | null;
 }
-export interface BenefitParamsLine {
-  line_id: string; rate_yuan_per_hour: number; daily_output: number; land_rate: number;
-  configured_by?: string; configured_at?: string;
+export interface BenefitParamsFactory {
+  factory_code: string;
+  rate_yuan_per_hour: number | null;
+  configured_by?: string | null;
+  configured_at?: string | null;
+}
+export interface BenefitFactoryOption {
+  factory_id: number;
+  factory_code: string;
+  factory_name: string;
 }
 
 /* ---------------- 规则库（设置中心，v3.4） ---------------- */
@@ -1000,7 +1032,7 @@ export const RULE_META: Record<string, { name: string; desc: string }> = {
   waste_triggers: { name: '浪费触发规则', desc: '6 类浪费的要素级/工位级触发条件（DSL 表达式）' },
   ecrsa_map: { name: 'ECRSA 改善映射', desc: '浪费类型 → 改善手法（E/C/R/S/A）→ 措施模板与节省估算' },
   redline_keywords: { name: '红线关键词', desc: '质量/人因红线识别，采纳建议前须人工确认' },
-  benefit_params: { name: '收益参数', desc: '按线费率/日产量/落地率（建议在「收益参数」页签维护）' },
+  benefit_params: { name: '收益参数', desc: '只维护工厂小时费率；年节省工时与收益在任务级产线对比计算' },
   motion_standard: { name: '动作分解标准', desc: '一级/二级动作类型 + 描述格式 + 分界标准（起止点）+ 默认增值判定（「动作标准」配置页维护）' },
   motion_economy: { name: '动作经济原则', desc: 'ME1–ME10 编码与措施关键词（用于措施生成与审核必填）' },
   cycle_sample_policy: { name: '循环样本规则', desc: '至少 3 个有效循环；CV 仍展示但不提高门槛，样本不足可由负责人/管理员填写原因覆盖（仅系统管理员可发布）' },
@@ -1378,6 +1410,18 @@ export const api = {
     post<{ task_id: string; station_id: string; bol_version: number; element_source: string; ct: number }>(
       `/tasks/${encodeURIComponent(taskId)}/stations/${encodeURIComponent(stationId)}/analysis-version`,
       { bol_version: bolVersion, ...(elementSource ? { element_source: elementSource } : {}) }),
+  updateTaskStationOperationMode: (
+    taskId: string,
+    stationId: string,
+    bolVersion: number,
+    operationMode: StationOperationMode,
+  ) => patch<{
+    task_id: string; station_id: string; bol_version: number;
+    operation_mode: StationOperationMode; ct: number;
+  }>(`/tasks/${encodeURIComponent(taskId)}/stations/${encodeURIComponent(stationId)}/operation-mode`, {
+    bol_version: bolVersion,
+    operation_mode: operationMode,
+  }),
 
   /**
    * 批量导出 XLSX（v3.61 → Phase 2）：指定 task_id 时按任务锁定版本导出，
@@ -1726,7 +1770,7 @@ export const api = {
     actuals: (caseId: string, payload: {
       owner?: string; due?: string; actual_measure?: string; actual_completed_at?: string; actual_save_s?: number;
     }) => patch<ImprovementCaseVo>(`/improvement-cases/${encodeURIComponent(caseId)}/actuals`, payload),
-    verify: (caseId: string, payload: { after_ct?: number; note?: string }) =>
+    verify: (caseId: string, payload: { note?: string }) =>
       post<ImprovementCaseVo>(`/improvement-cases/${encodeURIComponent(caseId)}/verify`, payload),
     saveAttribution: (caseId: string, payload: {
       after_bol_version: number; mappings: CaseElementMappingGroup[];
@@ -1833,11 +1877,16 @@ export const api = {
     post<{ scenes: { start_ms: number; end_ms: number; score: number }[]; durationS: number | null }>(
       `/videos/scene-detect`, { name }),
 
-  /* 收益参数（规则集在线读写；保存须整体带回其他线，后端为整体替换） */
-  benefitParams: () => get<{ version: number; source: string; formula: string; lines: BenefitParamsLine[] }>(
+  /* 收益参数：收益只配置工厂小时费率；年节省工时在任务级产线对比计算 */
+  benefitParams: () => get<{
+    version: number; source: string; formula: string;
+    factories: BenefitParamsFactory[];
+  }>(
     '/config/benefit-params'),
-  saveBenefitParams: (lines: BenefitParamsLine[]) =>
-    post<{ rule_set_id: string; lines: BenefitParamsLine[] }>('/config/benefit-params', { lines }),
+  benefitParamFactories: () => get<BenefitFactoryOption[]>('/config/benefit-params/factories'),
+  saveBenefitParams: (payload: { factories: BenefitParamsFactory[] }) =>
+    post<{ rule_set_id: string; factories: BenefitParamsFactory[] }>(
+      '/config/benefit-params', payload),
 
   /* 规则库（设置中心；只读 rule:read，发布 rule:write） */
   rules: {

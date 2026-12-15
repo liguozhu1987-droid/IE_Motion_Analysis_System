@@ -12,7 +12,14 @@ type SourcePairMetadata = Partial<Pick<
 >> & { client_key: string };
 
 type AssignableItem = Pick<LineBalancePlanItem, 'op_code' | 'op_order'>
+  & Pick<LineBalancePlanItem, 'station_operation_mode'>
   & SourcePairMetadata;
+
+export function isOperatorAssignablePlanItem(
+  item: Pick<LineBalancePlanItem, 'station_operation_mode'>,
+): boolean {
+  return item.station_operation_mode !== 'machine_only';
+}
 
 export interface PlanAssignmentDisplayRow<T extends LineBalancePlanItem & { client_key: string }> {
   item: T;
@@ -85,6 +92,8 @@ const ISSUE_LABELS: Record<string, string> = {
   'walk-route-required': '走动起点或终点尚未选择',
   'unknown-station': '计划工位不在当前任务中',
   'unknown-operator': '计划 OP 不存在',
+  'machine-only-requires-machine-time': '纯设备工位只能包含 Machine 作业',
+  'machine-only-operator-assignment': '纯设备作业不能分配 OP 或要求人员看守',
   'station-order-collision': '工位顺序重复且未正确设置并行组',
   'operator-order-collision': 'OP 顺序重复且未正确设置并行组',
   'operator-parallel-conflict': '同一 OP 的人员作业发生并行冲突',
@@ -190,6 +199,8 @@ export function planCumulativeCtByItemKey(
     station_code: string | null;
     time_category: LineBalancePlanItem['time_category'];
     standard_time_s: LineBalancePlanItem['standard_time_s'];
+    source_actor_kind?: LineBalancePlanItem['source_actor_kind'];
+    station_operation_mode?: LineBalancePlanItem['station_operation_mode'];
   }[],
 ): Map<string, number | null> {
   const totalByCode = new Map<string, number>();
@@ -198,7 +209,9 @@ export function planCumulativeCtByItemKey(
     const code = row.station_code?.trim();
     const groupKey = code ? `code:${code}` : `item:${row.client_key}`;
     const rawTime = Number(row.standard_time_s);
-    const rowTime = ['work', 'walk', 'wait'].includes(row.time_category ?? '')
+    const rowTime = (row.station_operation_mode === 'machine_only'
+      ? row.time_category === 'machine'
+      : ['work', 'walk', 'wait'].includes(row.time_category ?? ''))
       && Number.isFinite(rawTime)
       && rawTime > 0
       ? rawTime
@@ -216,7 +229,8 @@ export function assignPlanItemsToOperator<T extends AssignableItem>(
   selectedKeys: ReadonlySet<string>,
 ): { items: T[]; assignedKeys: string[] } {
   const selected = items.filter((item) => (
-    selectedKeys.size > 0 ? selectedKeys.has(item.client_key) : !item.op_code
+    isOperatorAssignablePlanItem(item)
+      && (selectedKeys.size > 0 ? selectedKeys.has(item.client_key) : !item.op_code)
   ));
   const pairByKey = parallelMachinePairs(items);
   const targetKeys = new Set(selected.map((item) => item.client_key));
@@ -232,7 +246,8 @@ export function assignPlanItemsToOperator<T extends AssignableItem>(
   for (const item of items) {
     if (!targetKeys.has(item.client_key) || consumed.has(item.client_key)) continue;
     const pair = pairByKey.get(item.client_key);
-    const unit = pair?.filter((member) => targetKeys.has(member.client_key)) ?? [item];
+    const unit = pair?.filter((member) =>
+      targetKeys.has(member.client_key) && isOperatorAssignablePlanItem(member)) ?? [item];
     unit.forEach((member) => consumed.add(member.client_key));
     if (unit.some((member) => member.op_code !== operatorCode)) targetUnits.push(unit);
   }
@@ -262,7 +277,7 @@ export function movePlanItemWithinOperator<T extends AssignableItem>(
   direction: -1 | 1,
 ): T[] {
   const target = items.find((item) => item.client_key === clientKey);
-  if (!target?.op_code) return [...items];
+  if (!target?.op_code || !isOperatorAssignablePlanItem(target)) return [...items];
   const orderBlocks = [...new Set(items
     .filter((item) => item.op_code === target.op_code)
     .map((item) => Number(item.op_order)))].sort((a, b) => a - b);

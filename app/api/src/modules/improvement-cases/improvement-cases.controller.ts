@@ -151,7 +151,7 @@ export class ImprovementCasesController {
     return this.cases.updatePending(id, body, user.username);
   }
 
-  /** 效果验证：回填 after_ct / 确认实际效果 */
+  /** 人工效果确认：仅确认实际措施与实绩，不回填工位 CT */
   @Post(':id/verify')
   @HttpCode(200)
   @RequirePermission('suggestion:status')

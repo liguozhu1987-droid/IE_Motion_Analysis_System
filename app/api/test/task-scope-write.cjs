@@ -55,7 +55,7 @@ async function main() {
       for (const [key, name] of [['t1', 'Phase3契约测试-写入侧A'], ['t2', 'Phase3契约测试-写入侧B']]) {
         const r = await postJson('/api/tasks', {
           line_id: lineId, name, period_start: '2026-11-01', period_end: '2026-11-05',
-          round_type: 'baseline', station_ids: [stationId],
+          round_type: 'baseline', station_ids: [stationId], no_project: true,
         }, token);
         assert.equal(r.status, 201, `创建任务失败 ${r.status}: ${JSON.stringify(r.data)}`);
         assert.match(r.data.task_no, /^DT-\d{4}-\d{3}$/);

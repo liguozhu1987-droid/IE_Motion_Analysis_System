@@ -13,6 +13,7 @@ export interface LineScenarioRow {
   station_name: string;
   seq_no: number;
   baseline_version: number;
+  baseline_origin: 'task' | 'original';
   after_version: number;
   status: 'retested' | 'reused';
   before: LineScenarioSide;
@@ -42,6 +43,41 @@ export interface LineScenarioSummary {
   va_pct: number;
   rnva_pct: number;
   nva_pct: number;
+}
+
+export interface TaskLineBenefit {
+  saved_s_per_unit: number;
+  annual_volume: number;
+  volume_year: number;
+  annual_saved_hours: number;
+  rate_yuan_per_hour: number | null;
+  annual_yuan: number | null;
+  formula: string;
+}
+
+export function estimateTaskLineBenefit(
+  savedSecondsPerUnit: number,
+  annualVolume: number,
+  hourlyRate: number | null,
+  volumeYear: number,
+): TaskLineBenefit {
+  if (!Number.isFinite(savedSecondsPerUnit)
+    || !Number.isFinite(annualVolume) || annualVolume < 0
+    || (hourlyRate !== null && (!Number.isFinite(hourlyRate) || hourlyRate <= 0))
+    || !Number.isInteger(volumeYear)) {
+    throw new RangeError('任务级收益参数无效');
+  }
+  return {
+    saved_s_per_unit: round2(savedSecondsPerUnit),
+    annual_volume: annualVolume,
+    volume_year: volumeYear,
+    annual_saved_hours: round2((savedSecondsPerUnit * annualVolume) / 3600),
+    rate_yuan_per_hour: hourlyRate,
+    annual_yuan: hourlyRate === null
+      ? null
+      : round2((savedSecondsPerUnit / 3600) * hourlyRate * annualVolume),
+    formula: '年节省工时 = 瓶颈 CT 节省秒数 × CBCO 年度 Volume ÷ 3600；年化收益 = 年节省工时 × 工厂小时费率',
+  };
 }
 
 function summarize(rows: LineScenarioRow[], side: 'before' | 'after'): LineScenarioSummary {

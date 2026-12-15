@@ -1,4 +1,5 @@
 import { ELEMENT_TYPES, HANDS, VA_CLASSES, VA_MARKER_RE, round1, round2, stripVaMarker } from '../../core/shared/util';
+import type { StationOperationMode } from './cycle-metrics';
 
 /** 标准工时 = 实测时长 × 评比 × (1+宽放)（MVP computeStd，口径零变化） */
 export function computeStd(durS: number, rating: number, allowance: number): number {
@@ -27,6 +28,60 @@ export interface ValidateInput {
 }
 
 export type TypeBucketResolver = (type: string) => string;
+
+export function validateElementsForOperationMode(
+  elements: Array<{
+    seq?: number;
+    actor_kind?: string | null;
+    type?: string | null;
+    machine_enabled?: boolean;
+    machine_desc?: string | null;
+    machine_start_ms?: number | null;
+    machine_end_ms?: number | null;
+  }>,
+  operationMode: StationOperationMode,
+): ValidationIssue[] {
+  const issues: ValidationIssue[] = [];
+  for (const element of elements) {
+    const seq = Number(element.seq);
+    const label = Number.isInteger(seq) ? `要素#${seq}` : '动作要素';
+    const actorKind = element.actor_kind === 'machine' ? 'machine' : 'person';
+    const hasAuxiliaryMachineTime = element.machine_enabled === true
+      || element.machine_desc != null
+      || element.machine_start_ms != null
+      || element.machine_end_ms != null;
+
+    if (operationMode === 'person_only' && actorKind === 'machine') {
+      issues.push({
+        code: 'M1',
+        element_seq: Number.isInteger(seq) ? seq : null,
+        message: `${label}：纯人工工位不能包含设备主体动作`,
+      });
+    }
+    if (operationMode === 'person_only' && actorKind === 'person' && hasAuxiliaryMachineTime) {
+      issues.push({
+        code: 'M1',
+        element_seq: Number.isInteger(seq) ? seq : null,
+        message: `${label}：纯人工工位不能记录设备自主运行区间`,
+      });
+    }
+    if (operationMode === 'machine_only' && actorKind !== 'machine') {
+      issues.push({
+        code: 'M1',
+        element_seq: Number.isInteger(seq) ? seq : null,
+        message: `${label}：纯设备工位只允许设备主体动作`,
+      });
+    }
+    if (operationMode === 'machine_only' && actorKind === 'machine' && hasAuxiliaryMachineTime) {
+      issues.push({
+        code: 'M1',
+        element_seq: Number.isInteger(seq) ? seq : null,
+        message: `${label}：纯设备工位的设备时间应记录在动作起止时间，不应另填辅助设备区间`,
+      });
+    }
+  }
+  return issues;
+}
 
 /** 类型 → 描述格式模板（如「拿取 +对象于 +位置 +距离」）；用于判定该类型是否要求「对象」字段。
  *  由调用方从 motion_standard 规则集注入（单一来源），缺省时退化为「仅查空」的旧口径。 */
@@ -83,8 +138,14 @@ export function validateSubmission(
     if (actorKind === 'person' && !HANDS.includes(el.hand)) {
       errors.push({ code: 'V1', element_seq: seq, message: `${label}：手别必须是 L/R/B` });
     }
+    if (actorKind === 'person' && el.type === '机器自动') {
+      errors.push({ code: 'V1', element_seq: seq, message: `${label}：类型“机器自动”必须使用设备作业主体` });
+    }
     if (!ELEMENT_TYPES.includes(el.type)) errors.push({ code: 'V1', element_seq: seq, message: `${label}：要素类型不在动作词表（经典动素+公司动作标准）内` });
     if (!String(el.desc ?? '').trim()) errors.push({ code: 'V1', element_seq: seq, message: `${label}：描述不能为空` });
+    if (!VA_CLASSES.includes(el.va_class)) {
+      errors.push({ code: 'V1', element_seq: seq, message: `${label}：VA类别必须是 VA/RNVA/NVA` });
+    }
     // v3.56 描述完整性（用户反馈：多处「拿取」只有类型动词、无操作对象/内容漏填入库）：
     // 描述退化为纯动词（=类型名本身）时，若该类型格式要求「对象」字段 → 拦截；否则仅提示。
     else if (isBareVerb(el.type, el.desc)) {
@@ -109,9 +170,6 @@ export function validateSubmission(
       if (el.activity_kind === 'periodic') {
         errors.push({ code: 'V1', element_seq: seq, message: `${label}：独立设备作业必须关联到视频观察循环，不能作为周期作业` });
       }
-      if (el.va_class !== 'NVA') {
-        errors.push({ code: 'V1', element_seq: seq, message: `${label}：设备作业主体的 VA 类别必须是 NVA` });
-      }
       if (el.machine_enabled === true || el.machine_desc != null || el.machine_start_ms != null || el.machine_end_ms != null) {
         errors.push({ code: 'V1', element_seq: seq, message: `${label}：独立设备作业不应再填写辅助设备区间，请使用动作起止时间` });
       }
@@ -121,8 +179,6 @@ export function validateSubmission(
       if (el.rating != null || el.allowance != null) {
         errors.push({ code: 'V1', element_seq: seq, message: `${label}：独立设备作业不使用人员评比或宽放` });
       }
-    } else if (!VA_CLASSES.includes(el.va_class)) {
-      errors.push({ code: 'V1', element_seq: seq, message: `${label}：VA类别必须是 VA/RNVA/NVA` });
     }
     if (Number(el.outlier_flag) === 1 && !String(el.outlier_reason ?? '').trim()) {
       errors.push({ code: 'V1', element_seq: seq, message: `${label}：标记为异常要素时必须填写异常原因` });

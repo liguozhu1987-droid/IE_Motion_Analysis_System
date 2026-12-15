@@ -13,15 +13,24 @@ import { DecompositionSegment } from '../../entities/decomposition-segment.entit
 import { computeStd } from '../elements/validation';
 import {
   aggregateCycleElements,
+  computeCycleMetrics,
   elementsWithPeriodicUnitTime,
 } from '../elements/cycle-metrics';
 import { aggregateStationSegments } from '../elements/segment-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 import { TasksService } from '../decomposition-tasks/tasks.service';
+import { resolveTaskProjectNumber } from '../decomposition-tasks/task-project-number';
 import { RulesService } from '../../core/rules/rules.service';
 import { buildBolWorkbook, type BolAction, type BolStation } from './bol-template-workbook';
 import { makeBucketResolver } from './time-buckets';
-import { machineDetailFromElement, type MachineDetailRow } from './machine-details';
+import {
+  machineActorDetailFromElement,
+  machineDetailFromElement,
+  machineTimeBySampleElementId,
+  machineTimeForAction,
+  type MachineDetailRow,
+} from './machine-details';
+import { selectPlanningSourceElements } from '../line-balance-planning/planning-source-elements';
 
 const MAX_STATIONS = 200;
 const MAX_ACTIONS = 496;
@@ -150,6 +159,7 @@ export class BolCurrentExportService {
     }
 
     const actionsByStation = new Map<string, BolAction[]>();
+    const machineCtByStation = new Map<string, number>();
     const machineDetails: MachineDetailRow[] = [];
     for (const stationId of stationIds) {
       const stationElements = currentManualElements.filter((element) =>
@@ -158,12 +168,23 @@ export class BolCurrentExportService {
       const stationSegments = segmentsByStation.get(stationId) ?? [];
       const link = linkByStation.get(stationId)!;
       const station = stationById.get(stationId)!;
+      const operationMode = link.operation_mode ?? 'person_only';
       const cycleNoById = new Map(stationCycles.map((cycle) => [String(cycle.cycle_id), Number(cycle.cycle_no)]));
+      const planningSources = selectPlanningSourceElements(stationElements, stationCycles);
+      const machineTimeBySampleId = machineTimeBySampleElementId(planningSources);
       for (const element of stationElements) {
         const detail = machineDetailFromElement({
           stationCode: String(link.station_code_snapshot || station.station_code),
           stationName: String(link.station_name_snapshot || station.name),
           cycleNo: cycleNoById.get(String(element.cycle_id)) ?? null,
+          element,
+        });
+        if (detail) machineDetails.push(detail);
+      }
+      for (const element of planningSources) {
+        const detail = machineActorDetailFromElement({
+          stationCode: String(link.station_code_snapshot || station.station_code),
+          stationName: String(link.station_name_snapshot || station.name),
           element,
         });
         if (detail) machineDetails.push(detail);
@@ -174,7 +195,7 @@ export class BolCurrentExportService {
         std_time: standardTime(element),
       }));
       const segmented = aggregateStationSegments(
-        stationCycles, metricElements, templateActions, stationSegments,
+        stationCycles, metricElements, templateActions, stationSegments, operationMode,
       );
       if (segmented) {
         for (const element of segmented.actions) {
@@ -182,6 +203,8 @@ export class BolCurrentExportService {
             description: `${element.is_cycle_variation ? '【循环变体】' : ''}${String(element.desc ?? '')}`,
             timeBucket: resolveBucket(String(element.type ?? '')),
             standardTime: Number(element.std_time),
+            machineTime: machineTimeForAction(element, machineTimeBySampleId),
+            sequence: Number(element.seq),
           });
         }
       } else if (stationCycles.length) {
@@ -191,6 +214,8 @@ export class BolCurrentExportService {
             description: `${element.is_cycle_variation ? '【循环变体】' : ''}${String(element.desc ?? '')}`,
             timeBucket: resolveBucket(String(element.type ?? '')),
             standardTime: Number(element.std_time),
+            machineTime: machineTimeForAction(element, machineTimeBySampleId),
+            sequence: Number(element.seq),
           });
         }
       } else {
@@ -199,10 +224,29 @@ export class BolCurrentExportService {
             description: String(element.desc ?? ''),
             timeBucket: resolveBucket(String(element.type ?? '')),
             standardTime: standardTime(element),
+            machineTime: machineTimeForAction(element, machineTimeBySampleId),
+            sequence: Number(element.seq),
           });
         }
       }
+      for (const element of planningSources) {
+        if (element.actor_kind !== 'machine') continue;
+        const machineTime = machineTimeForAction(element, machineTimeBySampleId);
+        if (machineTime === undefined) continue;
+        actions.push({
+          description: String(element.desc ?? ''),
+          timeBucket: 'machine',
+          standardTime: machineTime,
+          sequence: Number(element.seq),
+        });
+      }
+      actions.sort((left, right) => Number(left.sequence) - Number(right.sequence));
       if (actions.length) actionsByStation.set(stationId, actions);
+      if (operationMode === 'machine_only') {
+        const machineCt = segmented?.standard_ct_average
+          ?? computeCycleMetrics(stationCycles, metricElements, templateActions, operationMode).standard_ct_average;
+        machineCtByStation.set(stationId, Number(machineCt));
+      }
     }
     const populatedStationCount = actionsByStation.size;
     const actionCount = [...actionsByStation.values()].reduce((sum, actions) => sum + actions.length, 0);
@@ -214,7 +258,7 @@ export class BolCurrentExportService {
     const line = await this.ds.getRepository(Line).findOne({
       where: { tenant_id: user.tenantId, line_id: task.line_id },
     });
-    const projectNumber = String(task.project_no_snapshot || line?.product_project || '').trim();
+    const projectNumber = resolveTaskProjectNumber(task.project_no_snapshot, line?.product_project) ?? '';
     const cmcRows = projectNumber && !['待补充', '-'].includes(projectNumber)
       ? await this.ds.query(
         `SELECT TOP 1 program_number, program_description, customer, topline_status, irs_location
@@ -238,6 +282,8 @@ export class BolCurrentExportService {
         code: String(link.station_code_snapshot || station.station_code),
         name: String(link.station_name_snapshot || station.name),
         actions: actionsByStation.get(stationId) ?? [],
+        operationMode: link.operation_mode ?? 'person_only',
+        machineCt: machineCtByStation.get(stationId) ?? null,
       };
     });
     const buffer = await buildBolWorkbook(findTemplatePath(), {

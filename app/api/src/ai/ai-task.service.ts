@@ -124,6 +124,9 @@ export class AiTaskService implements OnModuleInit, OnModuleDestroy {
           this.log.warn(`任务 ${t.task_id} 失败（第 ${retries} 次）：${(e as Error).message}`);
         }
       }
+    } catch (e) {
+      // 后台轮询的查询超时/连接瞬断不得升级为进程级失败（2026-12-14 实锤：领取任务超时导致整个 API 退出）
+      this.log.warn(`领取 AI 任务失败，下轮重试：${(e as Error).message}`);
     } finally {
       this.running = false;
     }

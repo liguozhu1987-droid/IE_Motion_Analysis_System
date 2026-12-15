@@ -84,6 +84,7 @@ export class ImprovementCase {
   @Column({ type: 'datetime', nullable: true }) actual_completed_at: Date | null;
   /** 用户回填的实际节省秒数（与 est_save_s 并存） */
   @Column({ type: 'decimal', precision: 10, scale: 2, nullable: true }) actual_save_s: number | null;
+  /** 人工实绩确认或版本复测验证；结合 after_ct 是否为空区分确认类型 */
   @Column({ length: 32, nullable: true }) verified_by: string | null;
   @Column({ type: 'datetime', nullable: true }) verified_at: Date | null;
   /** 复测前后 CT（系统回填） */

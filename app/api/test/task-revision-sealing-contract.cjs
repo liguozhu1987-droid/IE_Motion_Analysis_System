@@ -41,6 +41,7 @@ async function main() {
   const task = await request('POST', '/tasks', token, {
     line_id: station.data.line_id,
     name: `Revision sealing ${Date.now()}`,
+    no_project: true,
     station_ids: ['L01-ST01'],
   });
   expectStatus('create draft task', task, 201);
@@ -151,6 +152,25 @@ async function main() {
     task_id: taskId, bol_version: 2, cycle_count: 15, cv: 0.05, elements,
   });
   expectStatus('empty retest revision accepts its first submission', retestSubmit, 201);
+  const taskVersions = await request(
+    'GET',
+    `/stations/L01-ST01/versions?task_id=${taskPath}`,
+    token,
+  );
+  expectStatus('task version list includes submitted retest revision', taskVersions, 200);
+  const listedRetest = taskVersions.data?.find((version) => Number(version.version) === 2);
+  if (!listedRetest || Number(listedRetest.element_count) !== elements.length || !listedRetest.is_current) {
+    throw new Error(`expected task v2 to be listed as the current submitted revision, got ${JSON.stringify(taskVersions.data)}`);
+  }
+  const revisedLineOptions = await request(
+    'GET',
+    `/stations/L01-ST01/compare/line-options?task_id=${taskPath}`,
+    token,
+  );
+  expectStatus('line scenario exposes submitted retest revision', revisedLineOptions, 200);
+  if (!revisedLineOptions.data?.stations?.[0]?.available_versions?.includes(2)) {
+    throw new Error(`expected task line comparison to offer v2, got ${JSON.stringify(revisedLineOptions.data?.stations?.[0]?.available_versions)}`);
+  }
   const retestOverwrite = await request('POST', '/stations/L01-ST01/elements/submit', token, {
     task_id: taskId, bol_version: 2, cycle_count: 15, cv: 0.05, elements: elements.slice(0, 2),
   });

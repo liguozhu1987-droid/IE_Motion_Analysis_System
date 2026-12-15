@@ -1120,6 +1120,7 @@ const MIGRATIONS: string[] = [
   `IF COL_LENGTH('t_task_station','withdrawn_at') IS NULL ALTER TABLE t_task_station ADD withdrawn_at DATETIME2 NULL`,
   `IF COL_LENGTH('t_task_station','withdrawn_by') IS NULL ALTER TABLE t_task_station ADD withdrawn_by NVARCHAR(32) NULL`,
   `IF COL_LENGTH('t_task_station','withdrawal_reason') IS NULL ALTER TABLE t_task_station ADD withdrawal_reason NVARCHAR(256) NULL`,
+  `IF COL_LENGTH('t_task_station','operation_mode') IS NULL ALTER TABLE t_task_station ADD operation_mode NVARCHAR(24) NOT NULL CONSTRAINT DF_task_station_operation_mode DEFAULT 'person_only'`,
   `IF COL_LENGTH('t_improvement_case','decision_reason') IS NULL ALTER TABLE t_improvement_case ADD decision_reason NVARCHAR(256) NULL`,
   `IF COL_LENGTH('t_improvement_case','after_bol_version') IS NULL ALTER TABLE t_improvement_case ADD after_bol_version INT NULL`,
   `IF COL_LENGTH('t_improvement_case','element_mapping_json') IS NULL ALTER TABLE t_improvement_case ADD element_mapping_json NVARCHAR(MAX) NULL`,

@@ -1,10 +1,12 @@
 import type { PlanTimeCategory, PlanWaitMode } from '../../entities/line-balance-plan-item.entity';
+import type { TaskStationOperationMode } from '../../entities/task-station.entity';
 
 export interface PlanningStation {
   station_id: string;
   station_code: string;
   station_name: string;
   seq_no: number;
+  operation_mode?: TaskStationOperationMode;
 }
 
 export interface PlanningOperator {
@@ -26,6 +28,8 @@ export interface PlanningItem {
   walk_from_station_id?: string | null;
   walk_to_station_id?: string | null;
   operator_required: number;
+  source_actor_kind?: 'person' | 'machine' | null;
+  station_operation_mode?: TaskStationOperationMode;
 }
 
 export interface PlanningIssue {
@@ -70,18 +74,27 @@ const CATEGORIES: PlanTimeCategory[] = ['work', 'machine', 'walk', 'wait'];
 const round2 = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
 const emptyBuckets = (): Record<PlanTimeCategory, number> => ({ work: 0, machine: 0, walk: 0, wait: 0 });
 
-function isOperatorTime(item: PlanningItem): boolean {
+export function isOperatorTime(item: Pick<
+  PlanningItem,
+  'time_category' | 'wait_mode' | 'operator_required' | 'station_operation_mode'
+>): boolean {
+  if (item.station_operation_mode === 'machine_only') return false;
   if (item.time_category === 'work' || item.time_category === 'walk') return true;
   if (item.time_category === 'wait') return item.wait_mode === 'must_attend';
   return item.time_category === 'machine' && Number(item.operator_required) === 1;
 }
 
+type PlanningDependencyItem = Pick<
+  PlanningItem,
+  'item_id' | 'station_id' | 'station_order' | 'op_code' | 'op_order'
+> & Pick<PlanningItem, 'station_operation_mode'>;
+
 export function buildPlanningDependencies(
-  items: Pick<PlanningItem, 'item_id' | 'station_id' | 'station_order' | 'op_code' | 'op_order'>[],
+  items: PlanningDependencyItem[],
 ): PlanningDependency[] {
   const pairs = new Set<string>();
-  const addSequence = (rows: typeof items, orderKey: 'station_order' | 'op_order') => {
-    const grouped = new Map<number, typeof items>();
+  const addSequence = (rows: PlanningDependencyItem[], orderKey: 'station_order' | 'op_order') => {
+    const grouped = new Map<number, PlanningDependencyItem[]>();
     for (const row of rows) grouped.set(row[orderKey], [...(grouped.get(row[orderKey]) ?? []), row]);
     const ordered = [...grouped.entries()].sort((a, b) => a[0] - b[0]);
     for (let index = 1; index < ordered.length; index += 1) {
@@ -90,11 +103,13 @@ export function buildPlanningDependencies(
       }
     }
   };
-  const byStation = new Map<string, typeof items>();
-  const byOperator = new Map<string, typeof items>();
+  const byStation = new Map<string, PlanningDependencyItem[]>();
+  const byOperator = new Map<string, PlanningDependencyItem[]>();
   for (const item of items) {
     byStation.set(item.station_id, [...(byStation.get(item.station_id) ?? []), item]);
-    byOperator.set(item.op_code, [...(byOperator.get(item.op_code) ?? []), item]);
+    if (item.station_operation_mode !== 'machine_only' && item.op_code.trim()) {
+      byOperator.set(item.op_code, [...(byOperator.get(item.op_code) ?? []), item]);
+    }
   }
   for (const rows of byStation.values()) addSequence(rows, 'station_order');
   for (const rows of byOperator.values()) addSequence(rows, 'op_order');
@@ -132,16 +147,24 @@ export function analyzeLineBalancePlan(
     if (item.time_category === 'walk' && (!item.walk_from_station_id || !item.walk_to_station_id)) {
       addIssue('walk-route-required', [item], `「${item.item_id}」的走动必须指定起点与终点工位。`);
     }
+    if (item.station_operation_mode === 'machine_only' && item.time_category !== 'machine') {
+      addIssue('machine-only-requires-machine-time', [item], `纯设备工位「${item.item_id}」只能包含 Machine 作业。`);
+    }
+    if (item.station_operation_mode === 'machine_only' && Number(item.operator_required) === 1) {
+      addIssue('machine-only-operator-assignment', [item], `纯设备作业「${item.item_id}」不能分配给 OP 或要求人员看守。`);
+    }
     if (!stations.some((station) => station.station_id === item.station_id)) {
       addIssue('unknown-station', [item], `「${item.item_id}」关联的工位不在当前方案任务内。`);
     }
-    if (!operators.some((operator) => operator.op_code === item.op_code)) {
+    if (isOperatorTime(item) && !operators.some((operator) => operator.op_code === item.op_code)) {
       addIssue('unknown-operator', [item], `「${item.item_id}」关联的 OP 不在当前方案内。`);
     }
     const stationKey = `${item.station_id}\u0000${item.station_order}`;
-    const operatorKey = `${item.op_code}\u0000${item.op_order}`;
     byStationStep.set(stationKey, [...(byStationStep.get(stationKey) ?? []), item]);
-    byOperatorStep.set(operatorKey, [...(byOperatorStep.get(operatorKey) ?? []), item]);
+    if (item.station_operation_mode !== 'machine_only' && item.op_code.trim()) {
+      const operatorKey = `${item.op_code}\u0000${item.op_order}`;
+      byOperatorStep.set(operatorKey, [...(byOperatorStep.get(operatorKey) ?? []), item]);
+    }
   }
 
   for (const rows of byStationStep.values()) {
@@ -228,6 +251,7 @@ export function analyzeLineBalancePlan(
     for (const rows of steps.values()) {
       const byOp = new Map<string, number>();
       let otherDuration = 0;
+      let independentMachineDuration = 0;
       for (const row of rows) {
         const time = Math.max(0, Number(row.standard_time_s) || 0);
         const category = row.time_category;
@@ -236,9 +260,16 @@ export function analyzeLineBalancePlan(
           labor += time;
           byOp.set(row.op_code, (byOp.get(row.op_code) ?? 0) + time);
         }
-        if (category !== 'machine') otherDuration = Math.max(otherDuration, time);
+        if (category === 'machine' && station.operation_mode === 'machine_only') {
+          independentMachineDuration = Math.max(independentMachineDuration, time);
+        }
+        if (category !== 'machine' && station.operation_mode !== 'machine_only') {
+          otherDuration = Math.max(otherDuration, time);
+        }
       }
-      ct += Math.max(0, ...byOp.values(), otherDuration);
+      ct += station.operation_mode === 'machine_only'
+        ? independentMachineDuration
+        : Math.max(0, ...byOp.values(), otherDuration);
     }
     return {
       station_id: station.station_id,

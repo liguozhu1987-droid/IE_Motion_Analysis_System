@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { api, ApiError, videoFileUrl, videoFileReadable, ensureMediaToken, mediaTokenLeftSec, AUTH_REFRESHED_EVENT, refreshTokens, type CycleMetrics, type CycleObservation, type CycleTemplate, type Element, type Station, type StationVersion, type ValidationIssue, type WorkSegmentRecord, type SubmitPayload } from '../api';
+import { api, ApiError, videoFileUrl, videoFileReadable, ensureMediaToken, mediaTokenLeftSec, AUTH_REFRESHED_EVENT, refreshTokens, STATION_OPERATION_MODE_LABELS, type CycleMetrics, type CycleObservation, type CycleTemplate, type Element, type Station, type StationOperationMode, type StationVersion, type ValidationIssue, type WorkSegmentRecord, type SubmitPayload } from '../api';
 import { videoDerivatives, type DerivativeMeta } from '../video/derivatives';
 import { uploadVideo } from '../video/chunkedUpload';
 import { useVideoEngine } from '../video/useVideoEngine';
@@ -12,12 +12,27 @@ import {
 import { carryLevel, extractObject, isNewCycleBreak, objectFieldName } from '../actionCarryover';
 import { buildWorkbenchDraftCsv } from '../workbench-csv';
 import { orderStationReuse } from '../workbench-reuse-order';
-import { calculateWorkbenchStandardBreakdown, calculateWorkbenchStationBreakdown } from '../workbench-cycle-metrics';
 import {
-  rippleResizeEnd, rippleDelete, rippleInsert, shiftMachineIntervalForStartChange,
+  assessWorkbenchSampleAdequacy, calculateWorkbenchStandardBreakdown, calculateWorkbenchStationBreakdown,
+  effectiveWorkbenchCycles, parseWorkbenchCycleSamplePolicy, type WorkbenchCycleSamplePolicy,
+} from '../workbench-cycle-metrics';
+import {
+  getWorkbenchGuidance, readWorkbenchModePreference, writeWorkbenchModePreference,
+  WORKBENCH_MODE_STORAGE_KEY,
+} from '../workbench-guidance';
+import {
+  checkWorkbenchDraftBackupCompatibility, clearWorkbenchDraft, createWorkbenchDraftBackup, listPreviousWorkbenchDrafts,
+  parseWorkbenchDraftBackup, readWorkbenchDraft, writeWorkbenchDraft,
+  type DraftWriteResult, type StoredWorkbenchDraft, type WorkbenchDraftContext,
+} from '../workbench-draft';
+import {
+  previousMachineDescription, rippleResizeEnd, rippleDelete, rippleInsert, shiftMachineIntervalForStartChange,
   shiftMachineIntervalsForMovedElements, syncMachineIntervalWithActionEdit, type RippleShift,
 } from '../workbench-timeline-edit';
-import { attachWorkbenchKeyboardHandlers, type WorkbenchKeyboardHandlers } from '../workbench-keyboard';
+import {
+  attachWorkbenchKeyboardHandlers, focusedMachineTimelineKey, resolveTimelineEditKey,
+  shouldYieldSpaceToTimelineBlock, type WorkbenchKeyboardHandlers,
+} from '../workbench-keyboard';
 import SelectMenu from '../components/SelectMenu';
 import TypeSelect from '../components/TypeSelect';
 import AutoBanner from '../components/AutoBanner';
@@ -65,8 +80,23 @@ interface Draft {
   rated?: 'batch' | 'hand';
 }
 
+function operationModeMismatch(element: Draft, mode: StationOperationMode): string | null {
+  const isMachine = element.actor_kind === 'machine';
+  const hasAuxiliaryMachineTime = element.machine_enabled === true
+    || element.machine_desc != null
+    || element.machine_start_ms != null
+    || element.machine_end_ms != null;
+  if (!isMachine && element.type === '机器自动') return '“机器自动”类型必须使用设备主体';
+  if (mode === 'person_only' && isMachine) return '纯人工模式不能包含设备主体动作';
+  if (mode === 'person_only' && hasAuxiliaryMachineTime) return '纯人工模式不能记录设备自主运行区间';
+  if (mode === 'machine_only' && !isMachine) return '纯设备模式只允许设备主体动作';
+  if (mode === 'machine_only' && hasAuxiliaryMachineTime) return '纯设备模式应使用动作起止时间记录设备作业';
+  return null;
+}
+
 interface Loaded {
   station: Station;
+  operationMode: StationOperationMode | null;
   elements: Element[];
   cycles: CycleDraft[];
   versions: StationVersion[];
@@ -136,7 +166,8 @@ function draftFromElement(el: Element): Draft {
     activity_kind: el.activity_kind ?? 'cycle',
     frequency_qty: Number(el.frequency_qty ?? 1),
     frequency_unit: el.frequency_unit ?? 'piece',
-    machine_enabled: Boolean(el.machine_desc || el.machine_start_ms != null || el.machine_end_ms != null),
+    machine_enabled: el.actor_kind !== 'machine'
+      && Boolean(el.machine_desc || el.machine_start_ms != null || el.machine_end_ms != null),
     machine_desc: el.machine_desc ?? '',
     machine_start_ms: el.machine_start_ms ?? undefined,
     machine_end_ms: el.machine_end_ms ?? undefined,
@@ -190,13 +221,15 @@ function reindexByStart<T extends { start_ms: number; seq: number }>(list: T[]):
  */
 const DRAFT_PREFIX = 'ie-wb-draft:';
 const SEGMENT_PREFIX = 'ie-wb-segments:';
-interface StoredDraft {
-  v: 1; stationVersion: number; savedAt: string; elements: Draft[]; cycles: number; cv: number;
-  cycle_observations?: CycleDraft[]; sample_override_reason?: string;
-}
+type StoredDraft = StoredWorkbenchDraft<Draft, CycleDraft>;
+type DraftSaveState = DraftWriteResult | 'no-task' | 'clean' | 'saving';
 
 function draftKeyOf(stationId: string, taskId: string, segmentId?: string): string {
   return `${DRAFT_PREFIX}${encodeURIComponent(taskId)}:${stationId}${segmentId ? `:segment:${segmentId}` : ''}`;
+}
+
+function draftContext(stationId: string, taskId: string, segmentId?: string): WorkbenchDraftContext {
+  return { taskId, stationId, segmentId };
 }
 
 function segmentManifestKey(stationId: string, taskId: string): string {
@@ -217,17 +250,52 @@ function writeStoredSegments(stationId: string, taskId: string | undefined, segm
   try { localStorage.setItem(segmentManifestKey(stationId, taskId), JSON.stringify(segments)); } catch { /* ignore */ }
 }
 
-type DraftWriteResult = 'saved' | 'no-task' | 'too-large' | 'unavailable';
+/* 任务模式下「开始复测」不写库，只按 max+1 计算候选版本；这里把它按任务+工位
+   记在本机，刷新或切页回来仍能自动打开该版本，否则会退回已封存的分析依据版本。 */
+const PENDING_RETEST_PREFIX = 'ie.pendingRetest.';
 
-function readStoredDraft(stationId: string, taskId?: string, segmentId?: string): StoredDraft | null {
+function pendingRetestKey(stationId: string, taskId: string): string {
+  return `${PENDING_RETEST_PREFIX}${encodeURIComponent(taskId)}:${stationId}`;
+}
+
+function readPendingRetestVersion(stationId: string, taskId?: string): number | null {
   if (!taskId) return null;
   try {
-    const raw = localStorage.getItem(draftKeyOf(stationId, taskId, segmentId));
-    if (!raw) return null;
-    const d = JSON.parse(raw) as StoredDraft;
-    if (d?.v !== 1 || !Array.isArray(d.elements)) return null;
-    return d;
+    const version = Number(localStorage.getItem(pendingRetestKey(stationId, taskId)));
+    return Number.isSafeInteger(version) && version >= 2 ? version : null;
   } catch { return null; }
+}
+
+function writePendingRetestVersion(stationId: string, taskId: string | undefined, version: number): void {
+  if (!taskId || !Number.isSafeInteger(version) || version < 2) return;
+  try { localStorage.setItem(pendingRetestKey(stationId, taskId), String(version)); } catch { /* ignore */ }
+}
+
+function clearPendingRetestVersion(stationId: string, taskId: string | undefined): void {
+  if (!taskId) return;
+  try { localStorage.removeItem(pendingRetestKey(stationId, taskId)); } catch { /* ignore */ }
+}
+
+function readStoredDraft(
+  stationId: string,
+  taskId: string | undefined,
+  segmentId: string | undefined,
+  stationVersion: number,
+): StoredDraft | null {
+  if (!taskId) return null;
+  try { return readWorkbenchDraft(localStorage, draftContext(stationId, taskId, segmentId), stationVersion); }
+  catch { return null; }
+}
+
+function listPreviousStoredDrafts(
+  stationId: string,
+  stationVersion: number,
+  taskId: string | undefined,
+  segmentId?: string,
+): StoredDraft[] {
+  if (!taskId) return [];
+  try { return listPreviousWorkbenchDrafts(localStorage, draftContext(stationId, taskId, segmentId), stationVersion); }
+  catch { return []; }
 }
 
 function writeStoredDraft(
@@ -240,23 +308,31 @@ function writeStoredDraft(
   cycleObservations: CycleDraft[] = [],
   sampleOverrideReason = '',
   segmentId?: string,
-): DraftWriteResult {
+): DraftWriteResult | 'no-task' {
   if (!taskId) return 'no-task';
   try {
-    const payload: StoredDraft = {
-      v: 1, stationVersion, savedAt: new Date().toISOString(), elements, cycles, cv,
-      cycle_observations: cycleObservations, sample_override_reason: sampleOverrideReason,
-    };
-    const s = JSON.stringify(payload);
-    if (s.length > 900_000) return 'too-large'; // 防配额爆炸；正常工位远低于此
-    localStorage.setItem(draftKeyOf(stationId, taskId, segmentId), s);
-    return 'saved';
+    return writeWorkbenchDraft(localStorage, draftContext(stationId, taskId, segmentId), {
+      v: 1,
+      stationVersion,
+      savedAt: new Date().toISOString(),
+      elements,
+      cycles,
+      cv,
+      cycle_observations: cycleObservations,
+      sample_override_reason: sampleOverrideReason,
+    });
   } catch { return 'unavailable'; }
 }
 
-function clearStoredDraft(stationId: string, taskId?: string, segmentId?: string): void {
+function clearStoredDraft(
+  stationId: string,
+  taskId: string | undefined,
+  stationVersion: number,
+  segmentId?: string,
+): void {
   if (!taskId) return;
-  try { localStorage.removeItem(draftKeyOf(stationId, taskId, segmentId)); } catch { /* ignore */ }
+  try { clearWorkbenchDraft(localStorage, draftContext(stationId, taskId, segmentId), stationVersion); }
+  catch { /* Storage may be unavailable in private browsing. */ }
 }
 
 function newCycleId(): string {
@@ -511,8 +587,9 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   useEffect(() => { setLastReusedCandidateId(null); }, [stationId, taskId]);
   const [error, setError] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
-  const [draftSaveState, setDraftSaveState] = useState<DraftWriteResult | 'clean' | 'saving'>('clean');
+  const [draftSaveState, setDraftSaveState] = useState<DraftSaveState>('clean');
   const [draftSavedAt, setDraftSavedAt] = useState<string | null>(null);
+  const [previousDrafts, setPreviousDrafts] = useState<StoredDraft[]>([]);
   const [submitted, setSubmitted] = useState(false);
   const [issues, setIssues] = useState<ValidationIssue[]>([]);
   const [warnings, setWarnings] = useState<ValidationIssue[]>([]);
@@ -532,6 +609,17 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [showHelp, setShowHelp] = useState(false);
+  const [modePreference, setModePreference] = useState(() =>
+    readWorkbenchModePreference(() => localStorage.getItem(WORKBENCH_MODE_STORAGE_KEY)));
+  const beginnerMode = modePreference.mode === 'guided';
+  const toggleBeginnerMode = () => {
+    const mode = beginnerMode ? 'efficient' : 'guided';
+    const persistenceAvailable = writeWorkbenchModePreference(
+      mode,
+      (value) => localStorage.setItem(WORKBENCH_MODE_STORAGE_KEY, value),
+    );
+    setModePreference({ mode, persistenceAvailable });
+  };
   const [panelTab, setPanelTab] = useState<'timeline' | 'list'>('timeline');
   const [durationEdit, setDurationEdit] = useState<{ key: string; value: string } | null>(null);
   /* 时间线条默认展开：与属性检查器同屏并存（填属性、拖边界互不遮挡）；要更大画面时一键收起 */
@@ -637,13 +725,14 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     const value = parseAllowanceText(batchAllowanceText);
     if (value !== null) pickAllowance(value);
   };
-  const unratedCount = draft.filter((d) => !d.rated).length;
-  const batchCount = draft.filter((d) => d.rated === 'batch').length;
-  const handRatedCount = draft.filter((d) => d.rated === 'hand').length;
+  const personDraft = draft.filter((d) => d.actor_kind !== 'machine');
+  const unratedCount = personDraft.filter((d) => !d.rated).length;
+  const batchCount = personDraft.filter((d) => d.rated === 'batch').length;
+  const handRatedCount = personDraft.filter((d) => d.rated === 'hand').length;
   /** 范围=全部且将命中手工评定值 → 面板内联警示（不弹窗） */
   const batchOverwrite = batchScope === 'all' && handRatedCount > 0;
   const applyBatch = () => {
-    const cover = batchScope === 'all' ? draft : draft.filter((d) => !d.rated);
+    const cover = batchScope === 'all' ? personDraft : personDraft.filter((d) => !d.rated);
     if (cover.length === 0) { setFlash('没有可应用的要素'); setTimeout(() => setFlash(null), 2000); return; }
     const rating = parseRatingText(batchRatingText);
     const allowance = parseAllowanceText(batchAllowanceText);
@@ -672,6 +761,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   useEffect(() => { fpsSampled.current = false; setFps(serverFpsRef.current ?? 30); }, [videoUrl]);
   const [cycles, setCycles] = useState(3);
   const [cv, setCv] = useState(0.1);
+  const [samplePolicyState, setSamplePolicyState] = useState<
+    | { status: 'loading' }
+    | { status: 'ready'; policy: WorkbenchCycleSamplePolicy }
+    | { status: 'unavailable'; message: string }
+  >({ status: 'loading' });
   const [sampleParamsDraftKey, setSampleParamsDraftKey] = useState<string | null>(null);
   const [cycleObservations, setCycleObservations] = useState<CycleDraft[]>([]);
   const [cyclePanelOpen, setCyclePanelOpen] = useState(false);
@@ -681,6 +775,34 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const [sampleOverrideReason, setSampleOverrideReason] = useState('');
   const [cycleTemplates, setCycleTemplates] = useState<CycleTemplate[]>([]);
   const [cycleMetrics, setCycleMetrics] = useState<CycleMetrics | null>(null);
+  const canReadSamplePolicy = can('rule:read');
+  useEffect(() => {
+    let active = true;
+    if (!canReadSamplePolicy) {
+      setSamplePolicyState({
+        status: 'unavailable',
+        message: '当前账号不能读取样本规则；提交校验时由服务器判定门槛。',
+      });
+      return () => { active = false; };
+    }
+
+    setSamplePolicyState({ status: 'loading' });
+    api.rules.content('cycle_sample_policy')
+      .then((result) => {
+        const policy = parseWorkbenchCycleSamplePolicy(result.content);
+        if (!policy) throw new Error('活动循环样本规则内容无效。');
+        if (active) setSamplePolicyState({ status: 'ready', policy });
+      })
+      .catch((cause: unknown) => {
+        if (!active) return;
+        const message = cause instanceof Error ? cause.message : '未知错误';
+        setSamplePolicyState({
+          status: 'unavailable',
+          message: `读取活动循环样本规则失败：${message}`,
+        });
+      });
+    return () => { active = false; };
+  }, [canReadSamplePolicy]);
   useEffect(() => { setShowPeriodicModal(false); }, [stationId, taskId]);
   /**
    * 新片段默认时长（秒，v3.26 用户反馈：连续生成时新片段需有合理默认时长且可按需调整）。
@@ -750,6 +872,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   /** 最新草稿镜像：pointerup 等非渲染时机也能按当前数据计算右缘 */
   const draftRef = useRef<Draft[]>([]);
   const fileRef = useRef<HTMLInputElement>(null);
+  const draftBackupFileRef = useRef<HTMLInputElement>(null);
   /**
    * v3.28 格式兼容回退三件套：
    *  - pendingFileRef：当前载入的文件引用——浏览器直播失败（MediaError 3/4）时上传后端转码
@@ -782,10 +905,22 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     : null;
   const manualWasteQuery = `?source=manual${taskId ? `&task_id=${encodeURIComponent(taskId)}` : ''}`;
 
-  const load = useCallback(async (opts?: { discardLocal?: boolean }) => {
-    const [station, elementRes, versions, templates] = await Promise.all([
+  const load = useCallback(async (opts?: { discardLocal?: boolean; version?: number }) => {
+    setPreviousDrafts([]);
+    const [station, taskDetail] = await Promise.all([
       api.station(stationId, taskId),
-      api.elements(stationId, undefined, taskId),
+      taskId ? api.taskDetail(taskId) : Promise.resolve(null),
+    ]);
+    const taskStationLink = taskDetail?.stations.find((link) => link.station_id === stationId);
+    const selectedVersion = Number(taskStationLink?.bol_version) || station.version;
+    let requestedVersion = opts?.version;
+    if (!requestedVersion && taskId) {
+      const pending = readPendingRetestVersion(stationId, taskId);
+      if (pending && pending > selectedVersion) requestedVersion = pending;
+      else if (pending) clearPendingRetestVersion(stationId, taskId);
+    }
+    const [elementRes, versions, templates] = await Promise.all([
+      api.elements(stationId, requestedVersion, taskId),
       api.stationVersions(stationId, taskId),
       api.cycleTemplates(stationId, taskId),
     ]);
@@ -844,6 +979,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       : legacyFallback ? elementRes.cycles ?? [] : []).map(cycleDraftFromObservation);
     const nextLoaded: Loaded = {
       station: { ...station, version: elementRes.version },
+      // 作业模式属于任务-工位本身：复测修订沿用同一工位性质，不因版本切换回落到“未指定”
+      operationMode: taskStationLink ? taskStationLink.operation_mode ?? 'person_only' : null,
       elements: stageElements,
       cycles: serverCycles,
       versions,
@@ -862,9 +999,10 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
        提交成功后调用方传 discardLocal:true（此时草稿已清除，双保险）。 */
     const local = opts?.discardLocal
       ? null
-      : readStoredDraft(stationId, taskId, activeSegment.segment_id)
-        ?? (legacyFallback ? readStoredDraft(stationId, taskId) : null);
-    const restore = !!local && local.stationVersion === station.version;
+      : readStoredDraft(stationId, taskId, activeSegment.segment_id, elementRes.version)
+        ?? (legacyFallback ? readStoredDraft(stationId, taskId, undefined, elementRes.version) : null);
+    setPreviousDrafts(listPreviousStoredDrafts(stationId, elementRes.version, taskId, activeSegment.segment_id));
+    const restore = !!local && local.stationVersion === elementRes.version;
     if (restore) {
       /* 草稿只存人工编辑内容；服务端已有的 AI 要素必须并回来（AI 成果不可丢），
          合并后按起点重排 seq——seq 只是序号，提交时服务端会按排序重赋。 */
@@ -933,7 +1071,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     const target = segments.find((segment) => segment.segment_id === segmentId);
     if (!target) return;
     const cached = segmentWorkspaceRef.current.get(segmentId);
-    const stored = cached ? null : readStoredDraft(stationId, taskId, segmentId);
+    const stored = cached ? null : readStoredDraft(stationId, taskId, segmentId, loaded.station.version);
+    setPreviousDrafts(listPreviousStoredDrafts(stationId, loaded.station.version, taskId, segmentId));
     const restoreLocal = Boolean(stored && stored.stationVersion === loaded.station.version);
     const nextDraft = cached?.draft
       ?? (restoreLocal ? stored!.elements : target.elements.map(draftFromElement));
@@ -1031,7 +1170,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     const next = remaining[0];
     activateSegment(next.segment_id, remaining);
     segmentWorkspaceRef.current.delete(activeSegment.segment_id);
-    clearStoredDraft(stationId, taskId, activeSegment.segment_id);
+    clearStoredDraft(stationId, taskId, loaded.station.version, activeSegment.segment_id);
     clearStoredVideo(stationId, activeSegment.segment_id);
     if (taskId) {
       writeStoredSegments(stationId, taskId, remaining.map((segment) => ({
@@ -1111,6 +1250,14 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   }, [stationId, restoreStoredVideo]);
 
   const selectedElement = draft.find((d) => d.key === selected) ?? null;
+  const fixedActorKind: Draft['actor_kind'] = loaded?.operationMode === 'machine_only'
+    ? 'machine'
+    : loaded?.operationMode === 'person_only' ? 'person' : undefined;
+  const selectedActorKind = selectedElement
+    ? fixedActorKind ?? selectedElement.actor_kind ?? 'person'
+    : null;
+  const selectedActorMismatch = Boolean(selectedElement && fixedActorKind
+    && (selectedElement.actor_kind ?? 'person') !== fixedActorKind);
   const matchCandidates = useMemo(() => {
     if (!selectedElement) return [];
     const cycleNoById = new Map(cycleObservations.map((cycle) => [cycle.cycle_id, cycle.cycle_no]));
@@ -1126,6 +1273,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
           sequence: element.seq,
           type: element.type,
           desc: element.desc,
+          actor_kind: element.actor_kind ?? 'person',
           hand: element.hand,
           va_class: element.va_class,
           cycle_action_key: element.cycle_action_key,
@@ -1142,6 +1290,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         sequence: element.step_no,
         type: element.type,
         desc: element.desc,
+        actor_kind: element.type === '机器自动' ? 'machine' : 'person',
         hand: element.hand,
         va_class: element.va_class,
         cycle_action_key: element.cycle_action_key,
@@ -1176,6 +1325,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       const el = byId.get(d.key);
       if (!el) return true;
       if (d.seq !== el.seq || d.start_ms !== el.start_ms || d.dur_s !== el.dur_s
+        || (d.actor_kind ?? 'person') !== (el.actor_kind ?? 'person')
         || d.hand !== el.hand || d.type !== el.type || d.desc !== el.desc
         || d.va_class !== el.va_class || d.outlier_flag !== el.outlier_flag
         || (d.outlier_reason ?? '') !== (el.outlier_reason ?? '')
@@ -1203,6 +1353,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     ? '请从任务进入后保存'
     : !canWrite
       ? '只读模式'
+      : previousDrafts.length > 0 && !hasUnsavedLocalDraft
+        ? `旧版本草稿 ${previousDrafts.length} 份已保留`
       : !hasUnsavedLocalDraft
         ? '无待保存修改'
         : draftSaveState === 'saving'
@@ -1227,7 +1379,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   useEffect(() => {
     if (!loaded) return;
     if (!hasUnsavedLocalDraft) {
-      clearStoredDraft(stationId, taskId, activeSegmentId ?? undefined);
+      clearStoredDraft(stationId, taskId, loaded.station.version, activeSegmentId ?? undefined);
       setDraftSaveState('clean');
       setDraftSavedAt(null);
       return;
@@ -1256,14 +1408,24 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     setDraftSaveState(result);
     setDraftSavedAt(result === 'saved' ? new Date().toISOString() : null);
     if (result === 'saved') setMsg('草稿已保存到本机，尚未提交到服务器。');
-    else if (result === 'too-large') setError('草稿内容过大，未能保存到本机；请先导出 CSV 备份。');
+    else if (result === 'too-large') setError('草稿内容过大，未能保存到本机；请下载 JSON 备份。');
     else if (result === 'no-task') setError('当前没有任务上下文，无法保存本地草稿。');
-    else setError('浏览器本地存储不可用，草稿未保存；请先导出 CSV 备份。');
+    else setError('浏览器本地存储不可用，草稿未保存；请下载 JSON 备份。');
   };
 
   /* ---- 公司动作分解标准（motion_standard 规则集，DB 发布版优先、内置兜底）----
      类型下拉按一级分组、二级直选；结构化描述字段由所选类型的描述格式动态生成 */
   const motionStd = useMotionStandard();
+  const showHandLanes = loaded?.operationMode !== 'machine_only';
+  const operationModeAllowsAuxMachine = !loaded?.operationMode || loaded.operationMode === 'human_machine';
+  const motionGroupsForMode = useMemo(() => loaded?.operationMode === 'person_only'
+    ? motionStd.groups
+      .filter((group) => group.time_bucket !== 'machine' && group.level1 !== '机器自动')
+      .map((group) => ({
+        ...group,
+        subs: group.subs.filter((entry) => entry.time_bucket !== 'machine' && entry.type !== '机器自动'),
+      }))
+    : motionStd.groups, [loaded?.operationMode, motionStd.groups]);
   const sdEntry: MotionEntry | null = selectedElement ? (motionStd.byType[selectedElement.type] ?? null) : null;
   const fallbackTimeBuckets: Record<string, string> = {
     走动: 'walk', 移物: 'walk', 移动: 'walk', 机器自动: 'machine',
@@ -1275,14 +1437,16 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const timeBucketLabel: Record<string, string> = {
     manual: 'Work Time', machine: 'Machine Time', walk: 'Walk Time', wait: 'Wait Time',
   };
-  const selectedTimeCategoryLabel = selectedElement?.machine_enabled === true && selectedTimeBucket !== 'machine'
-    ? `${timeBucketLabel[selectedTimeBucket] ?? 'Work Time'} + Machine Time`
-    : timeBucketLabel[selectedTimeBucket] ?? 'Work Time';
+  const selectedTimeCategoryLabel = selectedActorKind === 'machine'
+      ? 'Machine Time'
+      : selectedElement?.machine_enabled === true && selectedTimeBucket !== 'machine'
+        ? `${timeBucketLabel[selectedTimeBucket] ?? 'Work Time'} + Machine Time`
+        : timeBucketLabel[selectedTimeBucket] ?? 'Work Time';
   const customActionSelected = selectedElement?.type === '其他';
   const sdFields = customActionSelected
     ? parseFormat(CUSTOM_ACTION_FORMAT, sdCustomVerb || '自定义动作')
     : sdEntry?.format ? parseFormat(sdEntry.format, selectedElement?.type ?? '') : [];
-  const waitModeControl = selectedElement && selectedTimeBucket === 'wait' ? (
+  const waitModeControl = selectedElement && selectedActorKind !== 'machine' && selectedTimeBucket === 'wait' ? (
     <fieldset className="wb-wait-set wb-sd-wait">
       <legend>等待时人员状态 <b aria-hidden="true">*</b></legend>
       <div className="wb-wait-options">
@@ -1324,13 +1488,13 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
      判定与数据源都在 actionCarryover.ts；这里只做取数与写入。 */
   /** 时间线上的前一要素（继承预填的来源：新片段拼接在它之后） */
   const prevElementOf = (key: string): Draft | null => {
-    const sorted = draft.filter((element) => element.activity_kind !== 'periodic')
+    const sorted = draft.filter((element) => element.activity_kind !== 'periodic' && element.actor_kind !== 'machine')
       .sort((a, b) => a.start_ms - b.start_ms);
     const idx = sorted.findIndex((d) => d.key === key);
     return idx > 0 ? sorted[idx - 1] : null;
   };
   const previousMachineDesc = selectedElement
-    ? prevElementOf(selectedElement.key)?.machine_desc?.trim() ?? ''
+    ? previousMachineDescription(draft, selectedElement.key)
     : '';
   /** 取上一要素的对象值：优先从其描述文本解析（稳定，不依赖用户刚才编辑过谁）；失败回退当前字段草稿 */
   const resolveCarryObject = (prevEl: Draft | null): string | null => {
@@ -1572,6 +1736,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       start_ms: cycle.start_ms + Number(element.offset_ms),
       dur_s: durToGrid(Number(element.dur_s)),
       hand: element.hand as Draft['hand'],
+      actor_kind: element.type === '机器自动' ? 'machine' : 'person',
       type: element.type,
       desc: element.desc,
       va_class: element.va_class,
@@ -1706,13 +1871,52 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     setSubmitted(false);
   };
 
+  const repairSelectedActor = () => {
+    if (!selectedElement || !fixedActorKind || !selectedActorMismatch) return;
+    if (fixedActorKind === 'machine' && selectedElement.activity_kind === 'periodic') {
+      setShowPeriodicModal(true);
+      return;
+    }
+    const type = fixedActorKind === 'machine'
+      ? '机器自动'
+      : selectedElement.type === '机器自动' ? '拿取' : selectedElement.type;
+    update(selectedElement.key, {
+      actor_kind: fixedActorKind,
+      hand: fixedActorKind === 'machine' ? 'B' : handMemo,
+      type,
+      va_class: typeDefaultOf(type),
+      va_reason: '',
+      machine_enabled: false,
+      machine_desc: undefined,
+      machine_start_ms: undefined,
+      machine_end_ms: undefined,
+      wait_mode: undefined,
+      rating: 1,
+      allowance: 0.02,
+      rated: undefined,
+    });
+    if (fixedActorKind === 'machine') {
+      setSdCustomVerb('');
+      setSdValues({});
+      setSdReach('');
+    }
+    setFlash(`已将要素 #${selectedElement.seq} 主体修正为${fixedActorKind === 'machine' ? '设备' : '人员'}；提交后生效`);
+    window.setTimeout(() => setFlash(null), 3000);
+  };
+
   const reuseSingleCandidate = (candidate: (typeof matchCandidates)[number]) => {
     if (!selectedElement) return;
     update(selectedElement.key, {
       type: candidate.type,
       desc: candidate.desc,
       hand: candidate.hand as Draft['hand'],
+      actor_kind: candidate.actor_kind as Draft['actor_kind'],
       va_class: candidate.va_class,
+      machine_enabled: candidate.actor_kind === 'machine' ? false : selectedElement.machine_enabled,
+      machine_desc: candidate.actor_kind === 'machine' ? undefined : selectedElement.machine_desc,
+      machine_start_ms: candidate.actor_kind === 'machine' ? undefined : selectedElement.machine_start_ms,
+      machine_end_ms: candidate.actor_kind === 'machine' ? undefined : selectedElement.machine_end_ms,
+      wait_mode: candidate.actor_kind === 'machine' ? undefined : selectedElement.wait_mode,
       cycle_action_key: candidate.cycle_id === selectedElement.cycle_id
         ? selectedElement.cycle_action_key
         : candidate.cycle_action_key ?? selectedElement.cycle_action_key,
@@ -1725,20 +1929,22 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
 
   /** 当前段即时指标；用于当前段的动作编辑和循环/时间线反馈。 */
   const stats = useMemo(() => {
-    const breakdown = calculateWorkbenchStandardBreakdown(cycleObservations, draft, cycleTemplates);
+    const breakdown = calculateWorkbenchStandardBreakdown(
+      cycleObservations, draft, cycleTemplates, loaded?.operationMode ?? 'person_only',
+    );
     const { ct, va, rnva, nva, outliers } = breakdown;
     return {
       ct, va, rnva, nva, outliers,
       vaPct: ct > 0 ? Math.round((va / ct) * 1000) / 10 : 0,
     };
-  }, [cycleObservations, cycleTemplates, draft]);
+  }, [cycleObservations, cycleTemplates, draft, loaded?.operationMode]);
   const stationStats = useMemo(() => {
     if (!loaded) return calculateWorkbenchStationBreakdown([]);
     const segments = loaded.segments.map((segment) => {
       const isActive = segment.segment_id === activeSegmentId;
       const cached = isActive ? undefined : segmentWorkspaceRef.current.get(segment.segment_id);
       const stored = !isActive && !cached
-        ? readStoredDraft(stationId, taskId, segment.segment_id)
+        ? readStoredDraft(stationId, taskId, segment.segment_id, loaded.station.version)
         : null;
       const storedCurrent = stored?.stationVersion === loaded.station.version ? stored : null;
       const serverElements = segment.elements.map(draftFromElement);
@@ -1754,8 +1960,35 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         templates: cycleTemplates,
       };
     });
-    return calculateWorkbenchStationBreakdown(segments);
+    return calculateWorkbenchStationBreakdown(segments.map((segment) => ({
+      ...segment,
+      operation_mode: loaded?.operationMode ?? 'person_only',
+    })));
   }, [activeSegmentId, cycleObservations, cycleTemplates, draft, loaded, stationId, taskId]);
+  const operationModeIssues = useMemo(() => {
+    const operationMode = loaded?.operationMode;
+    if (!operationMode) return [];
+    const segments = loaded.segments.length
+      ? loaded.segments.map((segment) => {
+        const isActive = segment.segment_id === activeSegmentId;
+        const cached = isActive ? undefined : segmentWorkspaceRef.current.get(segment.segment_id);
+        const stored = !isActive && !cached
+          ? readStoredDraft(stationId, taskId, segment.segment_id, loaded.station.version)
+          : null;
+        const storedCurrent = stored?.stationVersion === loaded.station.version ? stored : null;
+        return {
+          segmentName: segment.segment_name,
+          elements: isActive
+            ? draft
+            : cached?.draft ?? storedCurrent?.elements ?? segment.elements.map(draftFromElement),
+        };
+      })
+      : [{ segmentName: '', elements: draft }];
+    return segments.flatMap((segment) => segment.elements.flatMap((element) => {
+      const reason = operationModeMismatch(element, operationMode);
+      return reason ? [{ seq: element.seq, segmentName: segment.segmentName, reason }] : [];
+    }));
+  }, [activeSegmentId, draft, loaded, stationId, taskId]);
   const periodicAverageGoodQty = useMemo(() => {
     const samples = cycleObservations.filter((cycle) => cycle.include_in_stats
       && cycle.good_qty > 0
@@ -1777,7 +2010,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   }, [draft, periodicAverageGoodQty]);
 
   const localCycleMetrics = useMemo<CycleMetrics | null>(() => {
-    const included = cycleObservations.filter((cycle) => cycle.include_in_stats && cycle.good_qty > 0);
+    const included = effectiveWorkbenchCycles(cycleObservations);
     if (included.length === 0) return null;
     const batchTimes = included.map((cycle) => (cycle.end_ms - cycle.start_ms) / 1000);
     const unitTimes = included.map((cycle, index) => batchTimes[index] / cycle.good_qty);
@@ -1798,11 +2031,49 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       cv: stdev === null || unitMean === 0 ? null : stdev / unitMean,
     };
   }, [cycleObservations, stats.ct]);
+  const sampleAdequacy = useMemo(() => {
+    const sampleCount = cycleObservations.length > 0
+      ? localCycleMetrics?.sample_count ?? 0
+      : Number.isInteger(cycles) && cycles >= 0 ? cycles : null;
+    const sampleCv = cycleObservations.length > 0
+      ? localCycleMetrics?.cv ?? null
+      : Number.isFinite(cv) ? cv : null;
+    const policy = samplePolicyState.status === 'ready' ? samplePolicyState.policy : null;
+    return assessWorkbenchSampleAdequacy(sampleCount, sampleCv, policy);
+  }, [cycleObservations.length, localCycleMetrics, cycles, cv, samplePolicyState]);
+  const activeSamplePolicy = samplePolicyState.status === 'ready' ? samplePolicyState.policy : null;
+  const currentSampleCv = cycleObservations.length > 0 ? localCycleMetrics?.cv ?? null : cv;
+  const sampleStatusText = sampleAdequacy.status === 'met'
+    ? '已达标'
+    : sampleAdequacy.status === 'insufficient'
+      ? `还差 ${sampleAdequacy.remainingCount} 个`
+      : sampleAdequacy.status === 'invalid'
+        ? '样本数无效'
+        : samplePolicyState.status === 'loading' ? '读取门槛中' : '门槛待校验';
+  const sampleStatusClass = sampleAdequacy.status === 'met'
+    ? 't-teal'
+    : sampleAdequacy.status === 'insufficient' ? 't-amber' : 't-gray';
+  const sampleCountLabel = sampleAdequacy.sampleCount === null
+    ? '有效样本数无效'
+    : sampleAdequacy.requiredCount === null
+      ? `${sampleAdequacy.sampleCount} 个有效循环`
+      : `${sampleAdequacy.sampleCount}/${sampleAdequacy.requiredCount} 个有效循环`;
+  const sampleProgressLabel = `${sampleCountLabel} · ${sampleStatusText}`;
+  const beginnerGuidance = useMemo(() => getWorkbenchGuidance({
+    canWrite,
+    hasVideo: Boolean(videoUrl),
+    cycleCount: cycleObservations.length,
+    actionCount: draft.filter((element) => element.activity_kind !== 'periodic').length,
+    sampleStatus: sampleAdequacy.status,
+    sampleCount: sampleAdequacy.sampleCount,
+    requiredCount: sampleAdequacy.requiredCount,
+    remainingCount: sampleAdequacy.remainingCount,
+  }), [canWrite, videoUrl, cycleObservations.length, draft, sampleAdequacy]);
 
   /** 手别分布（空态速览用） */
   const handCount = useMemo(() => {
     const m: Record<string, number> = { L: 0, R: 0, B: 0 };
-    for (const d of draft.filter((element) => element.activity_kind !== 'periodic')) {
+    for (const d of draft.filter((element) => element.activity_kind !== 'periodic' && element.actor_kind !== 'machine')) {
       m[d.hand] = (m[d.hand] ?? 0) + 1;
     }
     return m;
@@ -1822,17 +2093,24 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     .reduce((m, d) => Math.max(m, elEndMs(d), d.machine_enabled ? d.machine_end_ms ?? 0 : 0), 0), [draft]);
 
   const machineTimelineRows = useMemo(() => {
-    const intervals = draft
-      .filter((element) => element.machine_enabled === true
-        && Number.isFinite(element.machine_start_ms)
-        && Number.isFinite(element.machine_end_ms)
-        && Number(element.machine_end_ms) > Number(element.machine_start_ms))
-      .sort((a, b) => Number(a.machine_start_ms) - Number(b.machine_start_ms) || a.seq - b.seq);
+    const intervals = draft.filter((element) => element.activity_kind !== 'periodic'
+      && (element.actor_kind === 'machine'
+        || (element.machine_enabled === true
+          && Number.isFinite(element.machine_start_ms)
+          && Number.isFinite(element.machine_end_ms)
+          && Number(element.machine_end_ms) > Number(element.machine_start_ms))))
+      .sort((a, b) => {
+        const startA = a.actor_kind === 'machine' ? a.start_ms : Number(a.machine_start_ms);
+        const startB = b.actor_kind === 'machine' ? b.start_ms : Number(b.machine_start_ms);
+        return startA - startB || a.seq - b.seq;
+      });
     const lanes: Draft[][] = [];
     for (const element of intervals) {
-      const startMs = Number(element.machine_start_ms);
+      const startMs = element.actor_kind === 'machine' ? element.start_ms : Number(element.machine_start_ms);
       const laneIndex = lanes.findIndex((lane) =>
-        Number(lane[lane.length - 1].machine_end_ms) <= startMs);
+        (lane[lane.length - 1].actor_kind === 'machine'
+          ? elEndMs(lane[lane.length - 1])
+          : Number(lane[lane.length - 1].machine_end_ms)) <= startMs);
       if (laneIndex < 0) lanes.push([element]);
       else lanes[laneIndex].push(element);
     }
@@ -1855,11 +2133,13 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     if (!wrap || draggingRef.current) return;
     const list = draftRef.current;
     if (list.length === 0) return;
-    const rightEdge = (element: Draft) =>
-      Math.max(elEndMs(element), element.machine_enabled ? element.machine_end_ms ?? 0 : 0);
+    const rightEdge = (element: Draft) => Math.max(
+      elEndMs(element),
+      element.actor_kind !== 'machine' && element.machine_enabled ? element.machine_end_ms ?? 0 : 0,
+    );
     const last = list.reduce((best, d) => (rightEdge(d) > rightEdge(best) ? d : best));
     const endMs = rightEdge(last);
-    const machineWidth = last.machine_enabled && last.machine_start_ms != null && last.machine_end_ms != null
+    const machineWidth = last.actor_kind !== 'machine' && last.machine_enabled && last.machine_start_ms != null && last.machine_end_ms != null
       ? ((last.machine_end_ms - last.machine_start_ms) / 1000) * PX_PER_SEC
       : 0;
     const segW = Math.max(10, durToGrid(last.dur_s) * PX_PER_SEC, machineWidth);
@@ -2142,12 +2422,12 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   /** 起播（空格 / 播放按钮 / 点击视频共用；L 连续正放另有独立入口）：选中要素时进入片段模式——
       默认单次：从「起点-预卷0.4s」起播，实际呈现帧到达止点即停，不再回退 seek；
       循环开关开启则回到起点反复播。片段区间随拖拽边界实时生效。 */
-  const startPlay = useCallback((rate?: number) => {
+  const startPlay = useCallback((rate?: number, selectedOverride?: Draft) => {
     const v = videoRef.current;
     if (!v) return;
     const replayFinished = segFinishedRef.current;
     segFinishedRef.current = false;
-    const sel = selRef.current;
+    const sel = selectedOverride ?? selRef.current;
     if (sel) {
       const end = elEndMs(sel);
       const from = Math.max(0, sel.start_ms - PREROLL_MS);
@@ -2167,10 +2447,10 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   }, [speed]);
 
   /** 播放/暂停（空格键与按钮共用；play() 异步需 catch）。 */
-  const togglePlay = useCallback(() => {
+  const togglePlay = useCallback((selectedOverride?: Draft) => {
     const v = videoRef.current;
     if (!v) return;
-    if (v.paused) startPlay();
+    if (v.paused) startPlay(undefined, selectedOverride);
     else v.pause();
   }, [startPlay]);
 
@@ -2309,7 +2589,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const makeContiguous = () => {
     if (!contiguousTarget) return;
     const target = contiguousTarget.el;
-    const sorted = draft.filter((element) => element.activity_kind !== 'periodic')
+    const sorted = draft.filter((element) => element.activity_kind !== 'periodic' && element.actor_kind !== 'machine')
       .sort((a, b) => a.start_ms - b.start_ms);
     const idx = sorted.findIndex((d) => d.key === target.key);
     if (idx <= 0) {
@@ -2349,7 +2629,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       v3.26 连续生成（用户反馈）：时间起点=前一动作要素的止点（首条例外：落播放头）——各片段拼接为连续时间轴，不留空缺；
       默认时长取交付参数区「新要素默认时长」设定（同上新增沿用来源要素时长）。
       v3.65（用户反馈）：选中中间要素后点「新增」，新要素插到**该要素之后**。
-      T143：在当前循环插入不超过 1 秒的新片段，并将本循环所有后续手别动作等长后移；
+      T143：在当前循环插入不超过 1 秒的新片段，并将本循环后续动作等长后移（纯设备模式包含设备动作）；
       插入不改变其它循环/周期作业及循环止点，空间不足时阻止并提示。 */
   const addElement = (dupFrom?: Draft): Draft | null => {
     const key = `new-${Date.now()}`;
@@ -2360,7 +2640,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       .sort((a, b) => a.start_ms - b.start_ms);
     const anchorIdx = !dupFrom && selected ? sorted.findIndex((d) => d.key === selected) : -1;
     const anchor = anchorIdx >= 0 ? sorted[anchorIdx] : null;
-    const timedDraft = draft.filter((element) => element.activity_kind !== 'periodic');
+    const timedDraft = draft.filter((element) => element.activity_kind !== 'periodic'
+      && (loaded?.operationMode === 'machine_only' || element.actor_kind !== 'machine'));
     const prevEnd = timedDraft.reduce((m, d) => Math.max(m, elEndMs(d)), 0);
     const startMs = anchor
       ? Math.round(elEndMs(anchor))
@@ -2371,17 +2652,19 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       next = sorted[anchorIdx + 1] ?? null;
       durS = Math.max(durToGrid(frameMs / 1000), durS);
     }
+    const defaultMachineActor = loaded?.operationMode === 'machine_only';
+    const defaultType = defaultMachineActor ? '机器自动' : '拿取';
     const base: Draft = {
       key,
       seq: 0, // 插入后按时间轴统一重排（见下方 setDraft）
       start_ms: startMs,
       /* v3.29：默认时长量化到 10ms 网格（与 DECIMAL(10,2) 存储一致，杜绝链接/落库舍入错位） */
       dur_s: durS,
-      actor_kind: 'person',
-      hand: dupFrom ? dupFrom.hand : handMemo,
-      type: '拿取',
-      desc: '新要素',
-      va_class: typeDefaultOf('拿取'),
+      actor_kind: defaultMachineActor ? 'machine' : 'person',
+      hand: defaultMachineActor ? 'B' : dupFrom ? dupFrom.hand : handMemo,
+      type: defaultType,
+      desc: defaultMachineActor ? '新设备作业' : '新要素',
+      va_class: typeDefaultOf(defaultType),
       va_reason: '',
       outlier_flag: 0,
       outlier_reason: '',
@@ -2392,7 +2675,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       // 新建要素未评定：界面显"未评定"，督促提交前集中评定（会审 P0-1）
       rated: undefined,
     };
-    if (dupFrom) {
+    if (dupFrom && (!defaultMachineActor || dupFrom.actor_kind === 'machine')) {
       Object.assign(base, {
         actor_kind: dupFrom.actor_kind ?? 'person',
         hand: dupFrom.hand, type: dupFrom.type, va_class: dupFrom.va_class,
@@ -2405,7 +2688,13 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     let shiftedCount = 0;
     if (anchor) {
       const cycleEndMs = cycleObservations.find((cycle) => cycle.cycle_id === anchor.cycle_id)?.end_ms;
-      const plan = rippleInsert(draft, anchor.key, base, cycleEndMs);
+      const plan = rippleInsert(
+        draft,
+        anchor.key,
+        base,
+        cycleEndMs,
+        loaded?.operationMode === 'machine_only',
+      );
       if (!plan) {
         setError(`无法在循环 ${cycleObservations.find((cycle) => cycle.cycle_id === anchor.cycle_id)?.cycle_no ?? ''} 插入 ${durS.toFixed(2)} 秒片段：后续动作将超出已标记循环止点。请先调整循环止点或缩短新要素默认时长。`);
         return null;
@@ -2481,21 +2770,48 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
    * 修正误标的快速回路：←→ 逐帧对准 → 按 I/O 即改——不拖块、不滚检查器、不敲数字。
    * 边界非法（起点≥止点）时自动顺延一帧，时长恒为正（最小时长 = 1 帧）。
    */
-  const setStartAtPlayhead = () => {
-    if (!selected) { setFlash('先在时间线上选中一个要素，再设起点'); setTimeout(() => setFlash(null), 2000); return; }
-    const el = draft.find((d) => d.key === selected);
+  const setStartAtPlayhead = (targetKey?: string | null) => {
+    const key = targetKey ?? selected;
+    if (!key) { setFlash('先在时间线上选中一个要素，再设起点'); setTimeout(() => setFlash(null), 2000); return; }
+    const el = draftRef.current.find((d) => d.key === key);
     if (!el) return;
     const s = Math.max(0, Math.round(playhead));
     const end = elEndMs(el);
     /* v3.29：时长按 10ms 网格量化——止点恒等于 s + round(dur*1000)，与后端存储口径一致 */
-    if (s + frameMs >= end) update(selected, { start_ms: s, dur_s: durToGrid(frameMs / 1000) });
-    else update(selected, { start_ms: s, dur_s: durToGrid((end - s) / 1000) });
+    if (s + frameMs >= end) update(key, { start_ms: s, dur_s: durToGrid(frameMs / 1000) });
+    else update(key, { start_ms: s, dur_s: durToGrid((end - s) / 1000) });
+    setSelected(key);
+    tlPendingFocusMsRef.current = s;
+    setTlFocusRequest((request) => request + 1);
     setFlash(`#${el.seq} 起点 → ${fmtTime(s)}`);
     setTimeout(() => setFlash(null), 2000);
   };
 
   const applyEndTrim = (key: string, requestedEndMs: number) => {
     const element = draftRef.current.find((item) => item.key === key);
+    if (element?.actor_kind === 'machine') {
+      const minimumDurationMs = Math.max(10, Math.ceil(durToGrid(frameMs / 1000) * 1000 / 10) * 10);
+      const requested = Math.max(element.start_ms + minimumDurationMs, Math.round(requestedEndMs / 10) * 10);
+      const cycle = element.cycle_id
+        ? cycleObservations.find((item) => item.cycle_id === element.cycle_id)
+        : undefined;
+      const actualEndMs = cycle ? Math.min(requested, cycle.end_ms) : requested;
+      if (actualEndMs <= element.start_ms) return null;
+      const duration = durToGrid((actualEndMs - element.start_ms) / 1000);
+      const next = draftRef.current.map((item) => item.key === key ? { ...item, dur_s: duration } : item);
+      draftRef.current = next;
+      setDraft(next);
+      setCycleMetrics(null);
+      setSubmitted(false);
+      return {
+        elements: next,
+        actualEndMs: element.start_ms + Math.round(duration * 1000),
+        shiftedCount: 0,
+        machineIntervalSynced: false,
+        cycleEndClamped: actualEndMs < requested,
+        clamped: actualEndMs !== Math.round(requestedEndMs),
+      };
+    }
     const cycleEndMs = element?.cycle_id
       ? cycleObservations.find((cycle) => cycle.cycle_id === element.cycle_id)?.end_ms
       : undefined;
@@ -2534,8 +2850,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     return `${shifted}${limited}`;
   };
 
-  const setEndAtPlayhead = () => {
-    const key = selected;
+  const setEndAtPlayhead = (targetKey?: string | null) => {
+    const key = targetKey ?? selected;
     if (!key) { setFlash('先在时间线上选中一个要素，再设止点'); setTimeout(() => setFlash(null), 2000); return; }
     const el = draftRef.current.find((d) => d.key === key);
     if (!el) { setFlash('当前选中的动作已变化，请重新选择后再设止点'); setTimeout(() => setFlash(null), 2400); return; }
@@ -2562,21 +2878,24 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
    * 不拖块、不滚检查器、不敲数字。拖拽只适合粗调（40px/s 刻度下 1 帧≈1.3px，鼠标不可能准），
    * 精修必须走键盘——这是 Premiere/Resolve/剪映的共同答案。非法边界自动顺延一帧（最小时长 1 帧）。
    */
-  const nudgeEdge = (side: 'start' | 'end', dir: -1 | 1, frames = 1) => {
-    if (!selected) { setFlash('先在时间线上选中一个要素，再微调边界'); setTimeout(() => setFlash(null), 2000); return; }
-    const el = draft.find((d) => d.key === selected);
+  const nudgeEdge = (side: 'start' | 'end', dir: -1 | 1, frames = 1, targetKey?: string | null) => {
+    const key = targetKey ?? selected;
+    if (!key) { setFlash('先在时间线上选中一个要素，再微调边界'); setTimeout(() => setFlash(null), 2000); return; }
+    const el = draftRef.current.find((d) => d.key === key);
     if (!el) return;
     const step = frameMs * frames;
     const end = elEndMs(el);
     /* v3.29：边界取整到整数毫秒、时长量化到 10ms 网格——止点恒等于 start + round(dur*1000) */
     if (side === 'start') {
       const s = Math.round(Math.max(0, Math.min(el.start_ms + dir * step, end - frameMs)));
-      update(selected, { start_ms: s, dur_s: durToGrid((end - s) / 1000) });
+      update(key, { start_ms: s, dur_s: durToGrid((end - s) / 1000) });
+      setSelected(key);
       setFlash(`#${el.seq} 起点 ${dir < 0 ? '−' : '+'}${frames} 帧 → ${fmtTime(s)}`);
     } else {
       const requestedEnd = Math.round(Math.max(el.start_ms + frameMs, end + dir * step));
-      const result = applyEndTrim(selected, requestedEnd);
+      const result = applyEndTrim(key, requestedEnd);
       if (!result) return;
+      setSelected(key);
       setFlash(`#${el.seq} 止点 ${dir < 0 ? '−' : '+'}${frames} 帧 → ${fmtTime(result.actualEndMs)}${rippleSummary(result, end)}`);
     }
     setTimeout(() => setFlash(null), 2000);
@@ -2599,6 +2918,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   };
 
   const addPeriodicElement = () => {
+    if (loaded?.operationMode === 'machine_only') {
+      setFlash('纯设备工位不支持人员周期作业');
+      window.setTimeout(() => setFlash(null), 2200);
+      return;
+    }
     const startMs = draft
       .filter((element) => element.activity_kind !== 'periodic')
       .reduce((latest, element) => Math.max(latest, elEndMs(element)), 0);
@@ -2695,6 +3019,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       if (typeMenuOpenRef.current) return;
       const target = e.target as HTMLElement | null;
       const inField = Boolean(target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName));
+      const focusedMachineKey = focusedMachineTimelineKey(target);
+      const timelineEditKey = resolveTimelineEditKey(selected, focusedMachineKey);
 
       // Ctrl/Cmd+Enter = 完成·下一个：输入框聚焦时同样生效（描述框内回车已单触，这里防重）
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -2708,6 +3034,16 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         setToolboxOpen((v) => !v);
         return;
       }
+      if (e.key === ' ' && e.shiftKey && focusedMachineKey) {
+        e.preventDefault();
+        const machineElement = draftRef.current.find((element) => element.key === focusedMachineKey);
+        if (machineElement) {
+          if (selected !== focusedMachineKey) setSelected(focusedMachineKey);
+          togglePlay(machineElement);
+        }
+        return;
+      }
+      if (shouldYieldSpaceToTimelineBlock(e.key, target)) return;
       if (typeBtnFocusRef.current && e.key !== 'Escape') return;
       if (inField && e.key !== 'Escape') return;
 
@@ -2761,17 +3097,17 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       if (k === 's' || k === 'S') { splitAtPlayhead(); return; }
       if (k === 'n' || k === 'N') { addElement(); return; }
       if (k === 'd' || k === 'D') { addSameAsLast(); return; }
-      if ((k === 'Delete' || k === 'Backspace') && selected) {
+      if ((k === 'Delete' || k === 'Backspace') && timelineEditKey) {
         e.preventDefault();
-        deleteElement(selected);
+        deleteElement(timelineEditKey);
         return;
       }
       if (k === '1') { setHandOfSelected('L'); return; }
       if (k === '2') { setHandOfSelected('R'); return; }
       if (k === '3') { setHandOfSelected('B'); return; }
       // 设起点 / 设止点（剪辑软件 I/O 惯例）：边界落到播放头，逐帧对准后一键修正
-      if (k === 'i' || k === 'I') { setStartAtPlayhead(); return; }
-      if (k === 'o' || k === 'O') { e.preventDefault(); setEndAtPlayhead(); return; }
+      if (k === 'i' || k === 'I') { setStartAtPlayhead(timelineEditKey); return; }
+      if (k === 'o' || k === 'O') { e.preventDefault(); setEndAtPlayhead(timelineEditKey); return; }
       // 边界微调（NLE Trim 惯例，v3.19）：, . [ ] 按帧拧选中要素的起/止点，Shift = ×10 帧。
       // 拖拽只适合粗调（40px/s 下 1 帧≈1.3px，鼠标不可能准）；精修走键盘，边看边拧不掉焦点。
       // Shift 变体（美式键盘 Shift+, = '<' 等）同样识别，frames 由 shiftKey 决定，与具体字符无关。
@@ -2779,10 +3115,10 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       if (trimKey) {
         e.preventDefault();
         const frames = e.shiftKey ? 10 : 1;
-        if (trimKey === 'start-') nudgeEdge('start', -1, frames);
-        else if (trimKey === 'start+') nudgeEdge('start', 1, frames);
-        else if (trimKey === 'end-') nudgeEdge('end', -1, frames);
-        else nudgeEdge('end', 1, frames);
+        if (trimKey === 'start-') nudgeEdge('start', -1, frames, timelineEditKey);
+        else if (trimKey === 'start+') nudgeEdge('start', 1, frames, timelineEditKey);
+        else if (trimKey === 'end-') nudgeEdge('end', -1, frames, timelineEditKey);
+        else nudgeEdge('end', 1, frames, timelineEditKey);
         return;
       }
     };
@@ -2924,14 +3260,14 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         /* v3.29：传输前量化到 10ms 网格——线上前端任何入口（含手输）都不会把
            非网格时长送上接口，校验/落库/自动链三方口径恒等 */
         dur_s: durToGrid(d.dur_s),
-        hand: d.hand,
+        actor_kind: d.actor_kind ?? 'person',
+        hand: d.actor_kind === 'machine' ? 'B' : d.hand,
         type: d.type,
         desc,
         va_class: d.va_class,
         outlier_flag: d.outlier_flag,
         outlier_reason: d.outlier_reason,
-        rating: d.rating,
-        allowance: d.allowance,
+        ...(d.actor_kind === 'machine' ? {} : { rating: d.rating, allowance: d.allowance }),
         /* v3.47 双线隔离：来源必须显式回传。AI 自动分解写入的要素保持 'ai_assisted'，
            其余一律 'manual'。不传会被 elements.service 兜底成 manual，造成 AI 成果静默降级。 */
         source: d.source === 'ai_assisted' ? ('ai_assisted' as const) : ('manual' as const),
@@ -2941,11 +3277,13 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         activity_kind: d.activity_kind ?? 'cycle',
         frequency_qty: Number(d.frequency_qty ?? 1),
         frequency_unit: d.frequency_unit ?? 'piece',
-        machine_enabled: d.machine_enabled === true,
-        machine_desc: d.machine_enabled ? d.machine_desc?.trim() ?? '' : null,
-        machine_start_ms: d.machine_enabled ? d.machine_start_ms ?? null : null,
-        machine_end_ms: d.machine_enabled ? d.machine_end_ms ?? null : null,
-        wait_mode: timeBucketOf(d.type) === 'wait' ? d.wait_mode ?? 'free_to_leave' : null,
+        ...(d.actor_kind === 'machine' ? {} : {
+          machine_enabled: d.machine_enabled === true,
+          machine_desc: d.machine_enabled ? d.machine_desc?.trim() ?? '' : null,
+          machine_start_ms: d.machine_enabled ? d.machine_start_ms ?? null : null,
+          machine_end_ms: d.machine_enabled ? d.machine_end_ms ?? null : null,
+          wait_mode: timeBucketOf(d.type) === 'wait' ? d.wait_mode ?? 'free_to_leave' : null,
+        }),
       };
     });
     const serializeCycles = (items: CycleDraft[]) => items.map((cycle) => ({
@@ -3060,6 +3398,112 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     }
   };
 
+  const exportDraftBackup = () => {
+    if (!loaded || !taskId || !activeSegment) {
+      setError('当前缺少任务或作业段信息，无法导出草稿备份。');
+      return;
+    }
+    try {
+      const context = draftContext(stationId, taskId, activeSegment.segment_id);
+      const payload: StoredDraft = {
+        v: 1,
+        stationVersion: loaded.station.version,
+        savedAt: new Date().toISOString(),
+        elements: draft,
+        cycles,
+        cv,
+        cycle_observations: cycleObservations,
+        sample_override_reason: sampleOverrideReason,
+      };
+      const backup = createWorkbenchDraftBackup(context, activeSegment.segment_name, payload, previousDrafts);
+      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const safeName = [taskId, loaded.station.station_code, activeSegment.segment_name]
+        .filter(Boolean)
+        .join('-')
+        .replace(/[\\/:*?"<>|]/g, '_');
+      a.href = url;
+      a.download = `workbench-draft-${safeName}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setFlash(`已导出 JSON 草稿备份（${draft.length} 条，含循环与样本参数）`);
+      window.setTimeout(() => setFlash(null), 2500);
+    } catch (err) {
+      setError(`JSON 备份导出失败：${(err as Error).message}`);
+    }
+  };
+
+  const importDraftBackup = async (file?: File) => {
+    if (!file) return;
+    if (!loaded || !taskId || !activeSegment || !canWrite) {
+      if (draftBackupFileRef.current) draftBackupFileRef.current.value = '';
+      return;
+    }
+    try {
+      const parsed = parseWorkbenchDraftBackup<Draft, CycleDraft>(await file.text());
+      if (!parsed.ok) {
+        const messages = {
+          'too-large': '备份文件超过 10 MB，无法导入。',
+          'invalid-json': '备份文件不是有效的 JSON。',
+          'invalid-format': '文件不是本工作台生成的 JSON 草稿备份。',
+          'invalid-data': '备份数据不完整或格式不受支持。',
+        } as const;
+        throw new Error(messages[parsed.reason]);
+      }
+      const backup = parsed.backup;
+      const compatibility = checkWorkbenchDraftBackupCompatibility(
+        backup, draftContext(stationId, taskId, activeSegment.segment_id), loaded.station.version,
+      );
+      if (!compatibility.ok) {
+        throw new Error(compatibility.reason === 'context-mismatch'
+          ? '备份所属任务、工位或作业段与当前页面不一致。'
+          : `备份属于工位版本 v${backup.draft.stationVersion}，当前为 v${loaded.station.version}；为避免覆盖新版本，未恢复。`);
+      }
+      const context = draftContext(stationId, taskId, activeSegment.segment_id);
+      const existing = readWorkbenchDraft(localStorage, context, loaded.station.version);
+      if ((hasUnsavedLocalDraft || existing) && !window.confirm('导入将替换当前作业段的未提交草稿。是否继续？')) return;
+
+      for (const previous of backup.previousVersions) {
+        if (previous.stationVersion === loaded.station.version) continue;
+        const currentPrevious = readWorkbenchDraft(localStorage, context, previous.stationVersion);
+        if (!currentPrevious) {
+          const result = writeWorkbenchDraft(localStorage, context, previous);
+          if (result !== 'saved') {
+            throw new Error(result === 'too-large'
+              ? `旧版本 v${previous.stationVersion} 草稿过大，未能恢复全部备份。`
+              : `旧版本 v${previous.stationVersion} 草稿无法保存到本机。`);
+          }
+        }
+      }
+      const saved = writeWorkbenchDraft(localStorage, context, backup.draft);
+      if (saved !== 'saved') {
+        throw new Error(saved === 'too-large'
+          ? '草稿超过本机保存上限；备份文件仍完整，请保留该文件。'
+          : '浏览器本地存储不可用；备份文件仍完整，请保留该文件。');
+      }
+      setDraft(backup.draft.elements);
+      setCycles(backup.draft.cycles);
+      setCv(backup.draft.cv);
+      setCycleObservations(backup.draft.cycle_observations ?? loaded.cycles);
+      setSampleOverrideReason(backup.draft.sample_override_reason ?? '');
+      if (currentDraftKey) setSampleParamsDraftKey(currentDraftKey);
+      setPreviousDrafts(listPreviousStoredDrafts(
+        stationId, loaded.station.version, taskId, activeSegment.segment_id,
+      ));
+      setDraftSaveState('saved');
+      setDraftSavedAt(backup.draft.savedAt);
+      setError(null);
+      setMsg(`已从 JSON 备份恢复 ${backup.draft.elements.length} 条动作及循环样本；尚未提交到服务器。`);
+    } catch (err) {
+      setError(`草稿恢复失败：${(err as Error).message}`);
+    } finally {
+      if (draftBackupFileRef.current) draftBackupFileRef.current.value = '';
+    }
+  };
+
   const runValidate = async () => {
     setBusy(true); setError(null); setIssues([]); setWarnings([]); setMsg(null); setSubmitted(false);
     try {
@@ -3076,6 +3520,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   };
 
   const submit = async () => {
+    if (!loaded) return;
     const hasPeriodicJob = draft.some((element) => element.activity_kind === 'periodic'
       && element.desc.trim().length > 0
       && Number.isFinite(Number(element.dur_s)) && Number(element.dur_s) > 0
@@ -3092,9 +3537,9 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       setWarnings(res.warnings ?? []);
       setSubmitted(true);
       for (const segment of loaded?.segments ?? []) {
-        clearStoredDraft(stationId, taskId, segment.segment_id);
+        clearStoredDraft(stationId, taskId, loaded.station.version, segment.segment_id);
       }
-      clearStoredDraft(stationId, taskId);
+      clearStoredDraft(stationId, taskId, loaded.station.version);
       if (taskId) {
         try { localStorage.removeItem(segmentManifestKey(stationId, taskId)); } catch { /* ignore */ }
       }
@@ -3102,7 +3547,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       setSampleParamsDraftKey(null);
       setDraftSaveState('clean');
       setDraftSavedAt(null);
-      await load({ discardLocal: true });
+      clearPendingRetestVersion(stationId, taskId);
+      await load({ discardLocal: true, version: res.version });
     } catch (err) {
       if (err instanceof ApiError && err.status === 400 && (err.errors?.length ?? 0) > 0) {
         setIssues(err.errors!);
@@ -3119,7 +3565,42 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     }
   };
 
+  /**
+   * 复测开新版本时重建作业段 ID：作业段记录按版本独立，旧 ID 已绑定被封存版本，
+   * 直接沿用会让服务端判为「已属于其他任务、工位或版本」。各段的本地草稿随新 ID 搬到新版本。
+   */
+  const carrySegmentsToNewVersion = (version: number): Map<string, string> => {
+    const stored = readStoredSegments(stationId, taskId);
+    const source: StoredSegmentMetadata[] = stored.length
+      ? stored
+      : (loaded?.segments ?? []).map((segment) => ({
+        segment_id: segment.segment_id,
+        segment_no: segment.segment_no,
+        segment_name: segment.segment_name,
+        segment_kind: segment.segment_kind,
+        video_id: segment.video_id,
+        is_required: segment.is_required,
+        include_in_ct: segment.include_in_ct,
+      }));
+    const ids = new Map<string, string>();
+    const next = source.map((segment) => {
+      const segmentId = newCycleId();
+      ids.set(segment.segment_id, segmentId);
+      return { ...segment, segment_id: segmentId };
+    });
+    writeStoredSegments(stationId, taskId, next);
+    for (const segment of source) {
+      const draft = readStoredDraft(stationId, taskId, segment.segment_id, loaded!.station.version);
+      const segmentId = ids.get(segment.segment_id);
+      if (!draft || !segmentId) continue;
+      writeStoredDraft(stationId, taskId, version, draft.elements, draft.cycles, draft.cv,
+        draft.cycle_observations ?? [], draft.sample_override_reason ?? '', segmentId);
+    }
+    return ids;
+  };
+
   const startRetest = async () => {
+    if (!loaded) return;
     // v3.19：空版本护栏的客户端预检（服务端同样校验，双保险）——当前版本无要素时复测无意义，
     // 且旧实现缺此护栏，"开始复测"被误点/测试点击会无限堆积空壳版本（L01-ST01 曾积到 v45）
     if (committedElements.length === 0) {
@@ -3130,17 +3611,23 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     setBusy(true); setError(null);
     try {
       const res = await api.startRetest(stationId, taskId);
+      writePendingRetestVersion(stationId, taskId, res.version);
+      const segmentIds = carrySegmentsToNewVersion(res.version);
       /* 未提交的本地草稿跟到新版本：复测封存的是服务端版本，不应连带丢掉用户正在做的人工分解 */
-      const carried = readStoredDraft(stationId, taskId, activeSegmentId ?? undefined);
-      if (carried && carried.elements.length > 0) {
+      const carried = readStoredDraft(stationId, taskId, activeSegmentId ?? undefined, loaded.station.version);
+      const carriedSegmentId = activeSegmentId ? segmentIds.get(activeSegmentId) : undefined;
+      if (carried && carried.elements.length > 0 && carriedSegmentId) {
         writeStoredDraft(
           stationId, taskId, res.version, carried.elements, carried.cycles, carried.cv,
           carried.cycle_observations ?? cycleObservations, carried.sample_override_reason ?? sampleOverrideReason,
-          activeSegmentId ?? undefined,
+          carriedSegmentId,
         );
       }
-      setMsg(`已封存 v${loaded?.station.version}，当前版本 v${res.version}${carried && carried.elements.length > 0 ? '（本地草稿已带到新版本）' : ''}`);
-      await load();
+      const carriedNote = carried && carried.elements.length > 0 ? '（本地草稿已带到新版本）' : '';
+      setMsg(res.version === loaded.station.version
+        ? `当前版本 v${res.version} 仍是未提交的复测修订，作业段已按本机草稿重新整理${carriedNote}——点「提交分解」才会写入服务端`
+        : `已封存 v${loaded.station.version}，当前版本 v${res.version}${carriedNote}`);
+      await load({ version: res.version });
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -3153,6 +3640,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     setBusy(true); setError(null);
     try {
       const res = await api.cancelRetest(stationId, taskId);
+      clearPendingRetestVersion(stationId, taskId);
       setMsg(`已作废复测，当前版本回退为 v${res.version}`);
       await load();
     } catch (err) {
@@ -3528,9 +4016,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     { id: 'add', group: '录入加速', label: '新增要素', hint: '选中要素后插入到其后；未选中追加到末尾（初始时长按「新要素默认时长」设定）', kbd: 'N', run: () => addElement(), disabled: !canWrite },
     { id: 'add-same', group: '录入加速', label: '同上新增', hint: '沿用末条属性（重复动作免重设），片段仍拼接连续', kbd: 'D', run: addSameAsLast, disabled: !canWrite },
     { id: 'sd-clear', group: '录入加速', label: '清空结构化字段草稿', hint: '清掉跨要素延续的描述/行程草稿', run: () => { setSdCustomVerb(''); setSdValues({}); setSdReach(''); } },
-    { id: 'hand-l', group: '录入加速', label: '手别：左手', hint: '选定后新要素沿用', kbd: '1', run: () => setHandOfSelected('L'), disabled: !selected || !canWrite },
-    { id: 'hand-r', group: '录入加速', label: '手别：右手', kbd: '2', run: () => setHandOfSelected('R'), disabled: !selected || !canWrite },
-    { id: 'hand-b', group: '录入加速', label: '手别：双手', hint: '左右手同时完成的合并口径', kbd: '3', run: () => setHandOfSelected('B'), disabled: !selected || !canWrite },
+    ...(loaded.operationMode === 'machine_only' ? [] : [
+      { id: 'hand-l', group: '录入加速', label: '手别：左手', hint: '选定后新要素沿用', kbd: '1', run: () => setHandOfSelected('L'), disabled: !selected || !canWrite },
+      { id: 'hand-r', group: '录入加速', label: '手别：右手', kbd: '2', run: () => setHandOfSelected('R'), disabled: !selected || !canWrite },
+      { id: 'hand-b', group: '录入加速', label: '手别：双手', hint: '左右手同时完成的合并口径', kbd: '3', run: () => setHandOfSelected('B'), disabled: !selected || !canWrite },
+    ]),
     // —— 播放与帧 ——
     { id: 'play', group: '播放与帧', label: '播放 / 暂停', hint: '选中要素时 = 片段播放（默认单次）', kbd: 'Space', run: togglePlay },
     { id: 'shuttle-f', group: '播放与帧', label: '按住 L 前进播放', hint: '连续正放（不受片段止点拦截），松开即停；变速用倍率按钮', kbd: 'L', run: () => undefined, disabled: true },
@@ -3605,6 +4095,14 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               <>{effVersions.length === 1 ? '首个版本' : `${loaded.versions.length} 个版本`}</>
             )}{' '}
             <i>·</i> {loaded.station.line_id}
+            {taskId && (
+              <>
+                <i>·</i> 作业模式：
+                <b className="wb-mode-badge">
+                  {loaded.operationMode ? STATION_OPERATION_MODE_LABELS[loaded.operationMode] : '当前版本未配置'}
+                </b>
+              </>
+            )}
           </div>
         </div>
         {activeSegment && (
@@ -3715,6 +4213,16 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
             </label>
           )}
           <button className="wb-top-btn icon" onClick={() => setToolboxOpen(true)} title="快捷工具箱（Ctrl+K）——全部操作一处唤起，输入即过滤" aria-label="快捷工具箱"><IconToolbox /></button>
+          <button
+            type="button"
+            className={`wb-top-btn wb-mode-toggle${beginnerMode ? ' on' : ''}`}
+            aria-pressed={beginnerMode}
+            aria-label={`新手辅助，当前${beginnerMode ? '开启' : '关闭'}`}
+            title={beginnerMode ? '关闭新手辅助，返回熟练模式' : '开启新手辅助；熟练模式为默认模式'}
+            onClick={toggleBeginnerMode}
+          >
+            新手辅助 <span>{beginnerMode ? '开' : '关'}</span>
+          </button>
           <button className="wb-top-btn" onClick={() => setShowHelp(true)}
             title="查看动作分解步骤、循环复用和周期作业维护方法" aria-label="动作分解作业指导">作业指导</button>
           <button className="wb-top-btn icon" onClick={() => void toggleFullscreen()}
@@ -3722,6 +4230,25 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
             aria-label="全屏切换">{isFull ? '⤡' : '⤢'}</button>
         </div>
       </header>
+      {!modePreference.persistenceAvailable && (
+        <div className="wb-mode-save-warning" role="status">
+          新手辅助设置无法保存在此浏览器；当前选择仅在本次页面打开期间有效。
+        </div>
+      )}
+      {beginnerMode && (
+        <section className="wb-guidance-strip no-print" aria-label="新手操作引导">
+          <div className="wb-guidance-content">
+            <span className="wb-guidance-step">
+              {beginnerGuidance.step === 0 ? '只读模式' : `步骤 ${beginnerGuidance.step}/${beginnerGuidance.totalSteps}`}
+            </span>
+            <strong>{beginnerGuidance.title}</strong>
+            <span>{beginnerGuidance.detail}</span>
+          </div>
+          <button type="button" className="wb-top-btn" onClick={() => setShowHelp(true)}>
+            完整作业指导
+          </button>
+        </section>
+      )}
       {aiCount > 0 && (
         <div className="wb-ai-notice no-print" role="status">
           <span>当前是 <b>A-{String(loaded.lineNo).padStart(2, '0')}</b>（AI 自动分解版本，{aiCount} 条）</span>
@@ -3731,6 +4258,21 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               复测并继续
             </button>
           )}
+        </div>
+      )}
+      {taskId && !loaded.operationMode && (
+        <div className="wb-mode-notice no-print" role="status">
+          当前 BOL v{loaded.station.version} 尚未绑定为本任务分析依据或未配置作业模式；CT 预览暂按纯人工口径。
+          <a className="btn sm ghost" href={`#/tasks/${encodeURIComponent(taskId)}`}>确认分析版本与模式</a>
+        </div>
+      )}
+      {taskId && loaded.operationMode && operationModeIssues.length > 0 && (
+        <div className="wb-mode-notice error no-print" role="region" aria-label="作业模式兼容性提示">
+          <span>
+            {STATION_OPERATION_MODE_LABELS[loaded.operationMode]}模式与 {operationModeIssues.length} 条要素不匹配
+            （首条 #{operationModeIssues[0].seq}{operationModeIssues[0].segmentName ? ` · ${operationModeIssues[0].segmentName}` : ''}：{operationModeIssues[0].reason}）；提交会被服务端拒绝。
+          </span>
+          <a className="btn sm ghost" href={`#/tasks/${encodeURIComponent(taskId)}`}>检查任务模式</a>
         </div>
       )}
 
@@ -3866,7 +4408,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                     }, 500);
                   }
                 }}
-                onClick={togglePlay}
+                onClick={() => togglePlay()}
               />
               </div>
             ) : (
@@ -3893,7 +4435,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
           {/* 单条控制栏：传输（播放/帧进/时间码/速度）与记录（分割/新增/同上）合并为一行，
               比旧的三条工具条少占约 46px 竖向空间——全部让给视频画面 */}
           <div className="wb-controls">
-            <button className="wb-play" onClick={togglePlay} title={playing ? '暂停（K）' : (selectedElement ? `播放片段 #${selectedElement.seq}（${segLoop ? '循环' : '单次，播完即停'}；Esc / 再点一次该块取消）` : '播放（Space；K 为播放/暂停，按住 L 为连续正放）')} aria-label={playing ? '暂停' : '播放'}>              {playing ? <IconPause /> : <IconPlay />}
+            <button className="wb-play" onClick={() => togglePlay()} title={playing ? '暂停（K）' : (selectedElement ? `播放片段 #${selectedElement.seq}（${segLoop ? '循环' : '单次，播完即停'}；Esc / 再点一次该块取消）` : '播放（Space；K 为播放/暂停，按住 L 为连续正放）')} aria-label={playing ? '暂停' : '播放'}>              {playing ? <IconPause /> : <IconPlay />}
             </button>
             <div className="wb-tp-group">
               <button className="wb-tp-btn" title={`后退一帧（${frameMs.toFixed(1)}ms @ ${fps}fps）`} aria-label="后退一帧"
@@ -3929,11 +4471,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                     此前 ＋新增 排第 4，窄舞台被 overflow 裁切到几乎不可见 */}
                 <button className="wb-rec-btn" onClick={() => addElement()} title="新增要素：选中要素时插入到该要素之后，未选中时追加到末尾（快捷键 N）">＋<span className="lbl">新增</span></button>
                 {/* 起止点快捷标记（剪辑软件 I/O 惯例）：逐帧对准播放头后一键落边界，修正误标不拖块 */}
-                <button className="wb-rec-btn io" onClick={setStartAtPlayhead}
+                <button className="wb-rec-btn io" onClick={() => setStartAtPlayhead()}
                   title="设起点：把选中要素的起点移到播放头（快捷键 I）——先用 ←→ 逐帧对准，再按 I 即修正；也可用 , / . 按帧拧">
                   <span className="io-k">I</span><span className="lbl">起点</span>
                 </button>
-                <button className="wb-rec-btn io" onClick={setEndAtPlayhead}
+                <button className="wb-rec-btn io" onClick={() => setEndAtPlayhead()}
                   title="设止点：把选中要素的止点移到播放头（快捷键 O）——先用 ←→ 逐帧对准，再按 O 即修正；也可用 [ / ] 按帧拧">
                   <span className="io-k">O</span><span className="lbl">止点</span>
                 </button>
@@ -4051,12 +4593,15 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   className="wb-desc"
                   list="wb-desc-hints"
                   value={selectedElement.desc}
+                  aria-label={selectedActorKind === 'machine' ? '设备作业内容' : '动作描述'}
                   onChange={(e) => update(selectedElement.key, { desc: e.target.value })}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) { e.preventDefault(); commitAndNext(); }
                   }}
-                  placeholder="动作描述（回车 = 完成并下一个）"
-                  maxLength={50}
+                  placeholder={selectedActorKind === 'machine'
+                    ? '设备作业内容（回车 = 完成并下一个）'
+                    : '动作描述（回车 = 完成并下一个）'}
+                  maxLength={selectedActorKind === 'machine' ? 120 : 50}
                 />
                 <button className="wb-icon" title="在播放头分割该要素" aria-label="分割" onClick={() => splitAtPlayhead(selectedElement.key)}><IconSplit /></button>
                 <button className="wb-icon danger" title="删除该要素（30 秒内可撤销）" aria-label="删除" onClick={() => deleteElement(selectedElement.key)}><IconTrash /></button>
@@ -4067,11 +4612,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                     type="button"
                     className="wb-reuse-next"
                     onClick={() => reuseSingleCandidate(matchCandidates[0])}
-                    title={`复用后自动轮到下一项：${matchCandidates[0].source} · ${matchCandidates[0].hand}手 · ${matchCandidates[0].type}：${matchCandidates[0].desc}。点击会替换当前选中要素的类型、描述和手别。`}
+                    title={`复用后自动轮到下一项：${matchCandidates[0].source} · ${matchCandidates[0].type}：${matchCandidates[0].desc}。点击会替换当前选中要素的主体、类型和描述。`}
                   >
                     <span className="wb-reuse-next-label">顺序复用下一项</span>
                     <span className="wb-reuse-next-desc">{matchCandidates[0].desc}</span>
-                    <span className="wb-reuse-next-meta">{matchCandidates[0].source} · {matchCandidates[0].hand}手</span>
+                    <span className="wb-reuse-next-meta">{matchCandidates[0].source} · {matchCandidates[0].actor_kind === 'machine' ? '设备' : `${matchCandidates[0].hand}手`}</span>
                   </button>
                   <button
                     type="button"
@@ -4084,12 +4629,60 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                 </div>
               )}
 
+              {selectedActorMismatch && fixedActorKind && (
+                <div className="wb-mode-repair">
+                  <span>当前动作主体与工位模式不符</span>
+                  {fixedActorKind === 'machine' && selectedElement.activity_kind === 'periodic' ? (
+                    <button type="button" className="btn sm ghost" onClick={() => setShowPeriodicModal(true)}>
+                      管理周期作业
+                    </button>
+                  ) : (
+                    <button type="button" className="btn sm ghost" disabled={!canWrite} onClick={repairSelectedActor}>
+                      转为{fixedActorKind === 'machine' ? '设备' : '人员'}动作
+                    </button>
+                  )}
+                </div>
+              )}
               {/* 结构化描述（v3.18）：按描述语序布置——动作要素（句首动词）→ 对象 → 位置 → 行程，
                   全部收在「结构化描述」小节内、紧挨标题行，比旧版（类型在头部行）更紧凑。
                   字段集合由所选类型的「描述格式」动态决定：拿取 → 对象·于·位置·距离（+行程部位）；
                   目检 → 对象·属性；转身 → 角度；弯腰 → 对象·程度；走动 → 步数。
                   选择/填写后自动写入上方描述框（标题处）；手改描述 / 改判标记永远优先，自动同步即停。
                   填写提示见《动作标准与填写说明》文档，不在界面内堆叠 */}
+              {selectedActorKind === 'machine' ? (
+                <div className="wb-sec wb-machine-actor-note">
+                  <div className="wb-sec-t">独立设备作业<span className="wb-sec-t-sub">设备泳道 · 不计人员评比/宽放</span></div>
+                  <p>填写上方设备作业内容，并在下方设置设备起止时间。</p>
+                  {loaded.operationMode === 'human_machine' && (
+                    <button
+                      type="button"
+                      className="btn sm ghost"
+                      disabled={!canWrite}
+                      onClick={() => {
+                        update(selectedElement.key, {
+                          actor_kind: 'person',
+                          type: '拿取',
+                          va_class: typeDefaultOf('拿取'),
+                          va_reason: '',
+                          machine_enabled: false,
+                          machine_desc: undefined,
+                          machine_start_ms: undefined,
+                          machine_end_ms: undefined,
+                          wait_mode: undefined,
+                          rating: 1,
+                          allowance: 0.02,
+                          rated: undefined,
+                        });
+                        setSdCustomVerb('');
+                        setSdValues({});
+                        setSdReach('');
+                      }}
+                    >
+                      改为人员动作
+                    </button>
+                  )}
+                </div>
+              ) : (
               <div className="wb-sec">
                 <div className="wb-sec-t">结构化描述<span className="wb-sec-t-sub">{customActionSelected ? '自定义动词 + 对象 + 位置 + 距离' : sdEntry?.format ? '按标准格式自动写入' : '该类型无标准格式（描述手写）'}</span></div>
                 <div className="wb-sd">
@@ -4097,8 +4690,10 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                     <span>动作要素</span>
                     <TypeSelect
                       value={selectedElement.type}
-                      groups={motionStd.groups}
-                      classicOptions={THERBLIG_GROUPS.flatMap((g) => g.types).filter((t) => !motionStd.byType[t]).concat('其他')}
+                      groups={motionGroupsForMode}
+                      classicOptions={THERBLIG_GROUPS.flatMap((g) => g.types)
+                        .filter((t) => !motionStd.byType[t] && !(loaded.operationMode === 'person_only' && t === '机器自动'))
+                        .concat('其他')}
                       byType={motionStd.byType}
                       onOpenChange={(o) => { typeMenuOpenRef.current = o; }}
                       onFocusChange={(f) => { typeBtnFocusRef.current = f; }}
@@ -4118,8 +4713,22 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                           setFlash('新对象/新循环？已从空白开始录入');
                           setTimeout(() => setFlash(null), 2000);
                         }
+                        const nextActorKind = type === '机器自动' ? 'machine' : 'person';
+                        const actorChanged = loaded.operationMode === 'human_machine'
+                          && selectedActorKind !== nextActorKind;
                         update(selectedElement.key, {
                           type,
+                          ...(loaded.operationMode === 'human_machine' ? { actor_kind: nextActorKind } : {}),
+                          ...(actorChanged ? {
+                            machine_enabled: false,
+                            machine_desc: undefined,
+                            machine_start_ms: undefined,
+                            machine_end_ms: undefined,
+                            wait_mode: undefined,
+                            rating: 1,
+                            allowance: 0.02,
+                            rated: undefined,
+                          } : {}),
                           va_class: typeDefaultOf(type),
                           va_reason: '',
                           desc: stripVaMarker(selectedElement.desc),
@@ -4265,8 +4874,9 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   <button className="btn sm danger" onClick={() => deleteElement(selectedElement.key)}>删除</button>
                 </div>
               </div>
+              )}
 
-              {sdEntry && sdEntry.sp && (
+              {selectedActorKind !== 'machine' && sdEntry && sdEntry.sp && (
                 <div className="wb-boundary" title={`影响因素：${sdEntry.factors ?? '—'}`}>
                   <span className="wb-bd-t">分界</span>
                   <span className="wb-bd-item"><b>起</b>{sdEntry.sp}</span>
@@ -4276,7 +4886,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                 </div>
               )}
 
-              <div className="wb-sec">
+              {selectedActorKind !== 'machine' && <div className="wb-sec">
                 <div className="wb-sec-t">手别</div>
                 <div className="wb-seg">
                   {(['L', 'R', 'B'] as const).map((h) => (
@@ -4286,7 +4896,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                     </button>
                   ))}
                 </div>
-                {selectedElement.activity_kind !== 'periodic' && (
+              </div>
+              }
+
+              {selectedActorKind === 'person' && selectedElement.activity_kind !== 'periodic' && operationModeAllowsAuxMachine && (
+                <div className="wb-machine-run-inline">
                   <label className="wb-machine-toggle">
                     <input
                       type="checkbox"
@@ -4294,6 +4908,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                       disabled={!canWrite}
                       aria-expanded={selectedElement.machine_enabled === true}
                       aria-controls={`machine-fields-${selectedElement.key}`}
+                      aria-describedby={`machine-run-hint-${selectedElement.key}`}
                       onChange={(event) => {
                         const enabled = event.target.checked;
                         update(selectedElement.key, {
@@ -4319,101 +4934,100 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                         }
                       }}
                     />
-                    <span>本动作同时有设备自主运行</span>
+                    <span>设备同时运行</span>
+                    <span id={`machine-run-hint-${selectedElement.key}`} className="wb-machine-note">
+                      内容沿用上次；起止默认复制本动作
+                    </span>
                   </label>
-                )}
-              </div>
-
-              {selectedElement.activity_kind !== 'periodic' && (
-                <div className="wb-sec">
-                  <div className="wb-sec-t">
-                    设备与等待
-                    <span className="wb-sec-t-sub">自动归类：{selectedTimeCategoryLabel}</span>
-                  </div>
                   <div
                     id={`machine-fields-${selectedElement.key}`}
                     className="wb-machine-fields"
                     hidden={selectedElement.machine_enabled !== true}
                   >
-                      <label className="wb-field" hidden={selectedTimeBucket === 'wait'}>
-                        <span>设备作业内容 <b aria-hidden="true">*</b></span>
-                        <input
-                          value={selectedElement.machine_desc ?? ''}
-                          maxLength={120}
-                          disabled={!canWrite}
-                          required={selectedElement.machine_enabled === true}
-                          onChange={(event) => update(selectedElement.key, { machine_desc: event.target.value })}
-                          placeholder="描述设备自主完成的作业"
-                        />
-                      </label>
-                      <div className="wb-machine-time">
-                        <TimecodeField
-                          label="设备起点 *"
-                          value={selectedElement.machine_start_ms ?? selectedElement.start_ms}
-                          disabled={!canWrite}
-                          required={selectedElement.machine_enabled === true}
-                          onCommit={(ms) => update(selectedElement.key, { machine_start_ms: ms })}
-                        />
-                        <TimecodeField
-                          label="设备止点 *"
-                          value={selectedElement.machine_end_ms ?? elEndMs(selectedElement)}
-                          disabled={!canWrite}
-                          required={selectedElement.machine_enabled === true}
-                          onCommit={(ms) => update(selectedElement.key, { machine_end_ms: ms })}
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        className="wb-machine-copy"
+                    {selectedTimeBucket === 'wait' && (
+                      <p className="wb-machine-note">等待动作请在下方「设备动作」字段填写内容（只录一次）。</p>
+                    )}
+                    <label className="wb-field" hidden={selectedTimeBucket === 'wait'}>
+                      <span>设备作业内容 <b aria-hidden="true">*</b></span>
+                      <input
+                        value={selectedElement.machine_desc ?? ''}
+                        maxLength={120}
                         disabled={!canWrite}
-                        onClick={() => update(selectedElement.key, {
-                          machine_start_ms: selectedElement.start_ms,
-                          machine_end_ms: elEndMs(selectedElement),
-                        })}
-                      >
-                        复制人员动作起止时间
-                      </button>
-                      <p className="wb-machine-note">设备区间可与人员动作重叠；按原始实测时间记录，不套用人员评比或宽放。</p>
+                        required={selectedElement.machine_enabled === true}
+                        onChange={(event) => update(selectedElement.key, { machine_desc: event.target.value })}
+                        placeholder="默认沿用上次设备作业内容，可修改"
+                      />
+                    </label>
+                    <div className="wb-machine-time">
+                      <TimecodeField
+                        label="设备起点 *"
+                        value={selectedElement.machine_start_ms ?? selectedElement.start_ms}
+                        disabled={!canWrite}
+                        required={selectedElement.machine_enabled === true}
+                        onCommit={(ms) => update(selectedElement.key, { machine_start_ms: ms })}
+                      />
+                      <TimecodeField
+                        label="设备止点 *"
+                        value={selectedElement.machine_end_ms ?? elEndMs(selectedElement)}
+                        disabled={!canWrite}
+                        required={selectedElement.machine_enabled === true}
+                        onCommit={(ms) => update(selectedElement.key, { machine_end_ms: ms })}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="wb-machine-copy"
+                      disabled={!canWrite}
+                      onClick={() => update(selectedElement.key, {
+                        machine_start_ms: selectedElement.start_ms,
+                        machine_end_ms: elEndMs(selectedElement),
+                      })}
+                    >
+                      复制人员动作起止时间
+                    </button>
+                    <p className="wb-machine-note">设备区间可与人员动作重叠；按实测时间记录，不套用人员评比或宽放。</p>
                   </div>
                 </div>
               )}
 
               <div className="wb-sec">
-                <div className="wb-sec-t">标记<span className="wb-sec-t-sub">选类型即自动判定 VA 类别；手动改判须填理由（≥5字），提交自动备注 [VA改判] 标记</span></div>
-                <div className="wb-seg va">
-                  {(['VA', 'RNVA', 'NVA'] as const).map((v) => (
-                    <button key={v} type="button" className={`${v.toLowerCase()}${selectedElement.va_class === v ? ' on' : ''}`}
-                      onClick={() => {
-                        const def = typeDefaultOf(selectedElement.type);
-                        if (v !== def) {
-                          // 手动改判：理由留模板预填（用户补完），提交时自动追加改判备注标记
-                          update(selectedElement.key, {
-                            va_class: v,
-                            va_reason: selectedElement.va_reason || `类型${selectedElement.type}默认${def}，改判${v}因`,
-                          });
-                          setFlash(`#${selectedElement.seq} 改判 ${v}：请补完改判理由（提交时自动备注标记）`);
-                          setTimeout(() => setFlash(null), 2800);
-                        } else {
-                          update(selectedElement.key, { va_class: v });
-                        }
-                      }}
-                      title={`${VA_CLASS_LABEL[v].full} — ${VA_CLASS_LABEL[v].hint}`}>{v}</button>
-                  ))}
-                </div>
-                {selectedElement.va_class !== typeDefaultOf(selectedElement.type) && (
-                  <label className="wb-field" style={{ marginTop: 8 }}>
-                    <span>改判理由</span>
-                    <input value={selectedElement.va_reason} onChange={(e) => update(selectedElement.key, { va_reason: e.target.value })}
-                      placeholder="如：治具已定向（≥5字，提交时写入标记）" />
-                  </label>
+                {selectedActorKind !== 'machine' && (
+                  <>
+                    <div className="wb-sec-t">标记<span className="wb-sec-t-sub">选类型即自动判定 VA 类别；手动改判须填理由（≥5字），提交自动备注 [VA改判] 标记</span></div>
+                    <div className="wb-seg va">
+                      {(['VA', 'RNVA', 'NVA'] as const).map((v) => (
+                        <button key={v} type="button" className={`${v.toLowerCase()}${selectedElement.va_class === v ? ' on' : ''}`}
+                          onClick={() => {
+                            const def = typeDefaultOf(selectedElement.type);
+                            if (v !== def) {
+                              update(selectedElement.key, {
+                                va_class: v,
+                                va_reason: selectedElement.va_reason || `类型${selectedElement.type}默认${def}，改判${v}因`,
+                              });
+                              setFlash(`#${selectedElement.seq} 改判 ${v}：请补完改判理由（提交时自动备注标记）`);
+                              setTimeout(() => setFlash(null), 2800);
+                            } else {
+                              update(selectedElement.key, { va_class: v });
+                            }
+                          }}
+                          title={`${VA_CLASS_LABEL[v].full} — ${VA_CLASS_LABEL[v].hint}`}>{v}</button>
+                      ))}
+                    </div>
+                    {selectedElement.va_class !== typeDefaultOf(selectedElement.type) && (
+                      <label className="wb-field" style={{ marginTop: 8 }}>
+                        <span>改判理由</span>
+                        <input value={selectedElement.va_reason} onChange={(e) => update(selectedElement.key, { va_reason: e.target.value })}
+                          placeholder="如：治具已定向（≥5字，提交时写入标记）" />
+                      </label>
+                    )}
+                    {sdEntry?.vaNote && (
+                      <div className="wb-va-note" title="来自公司 VA/N-VA 判定表，可在「动作标准库」配置页维护">
+                        <b>判定依据</b>{sdEntry.vaNote}
+                      </div>
+                    )}
+                  </>
                 )}
-              {/* 条件判定说明（动作标准 MS）：插/压/推/拉 等按作业对象区分增值性 */}
-              {sdEntry?.vaNote && (
-                <div className="wb-va-note" title="来自公司 VA/N-VA 判定表，可在「动作标准库」配置页维护">
-                  <b>判定依据</b>{sdEntry.vaNote}
-                </div>
-              )}
-              <div className="wb-mark-row">
+                <div className="wb-mark-row">
                   <label className="wb-check">
                     <input type="checkbox" checked={selectedElement.outlier_flag === 1}
                       onChange={(e) => update(selectedElement.key, { outlier_flag: e.target.checked ? 1 : 0 })} />
@@ -4431,7 +5045,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                 <div className="wb-sec-t">时间与工时</div>
                 <div className="wb-row2">
                   <TimecodeField
-                    label="起点"
+                    label={selectedActorKind === 'machine' ? '设备起点' : '起点'}
                     value={selectedElement.start_ms}
                     onCommit={(ms) => {
                       const end = elEndMs(selectedElement);
@@ -4441,7 +5055,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                     }}
                   />
                   <TimecodeField
-                    label="止点"
+                    label={selectedActorKind === 'machine' ? '设备止点' : '止点'}
                     value={elEndMs(selectedElement)}
                     onCommit={(ms) => {
                       if (ms <= selectedElement.start_ms) { setFlash(`止点需大于起点（${fmtTime(selectedElement.start_ms)}）`); setTimeout(() => setFlash(null), 2400); return; }
@@ -4454,7 +5068,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                     }}
                   />
                   <label className="wb-field">
-                    <span>时长 s</span>
+                    <span>{selectedActorKind === 'machine' ? '设备时长 s' : '时长 s'}</span>
                     <input type="number" step="0.01"
                       value={durationEdit?.key === selectedElement.key ? durationEdit.value : String(selectedElement.dur_s)}
                       onFocus={() => setDurationEdit({ key: selectedElement.key, value: String(selectedElement.dur_s) })}
@@ -4472,6 +5086,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                         setDurationEdit(null);
                       }} />
                   </label>
+                  {selectedActorKind !== 'machine' && <>
                   <label className={`wb-field${selectedElement.rated ? '' : ' unrated'}`}>
                     <span>评比系数{selectedElement.rated === 'batch' && <em className="rt-tag batch">批量</em>}</span>
                     <input type="number" step="0.01" value={selectedElement.rating}
@@ -4486,11 +5101,17 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                       onChange={(e) => update(selectedElement.key, { allowance: Number(e.target.value), rated: 'hand' })} />
                     {!selectedElement.rated && <em className="rt-tag unrated">未评定</em>}
                   </label>
+                  </>}
                 </div>
-                <div className="wb-st">
+                {selectedActorKind === 'machine' ? (
+                  <div className="wb-st">
+                    <span>设备作业时间（原始）</span>
+                    <b>{Number(selectedElement.dur_s).toFixed(2)}<i>s</i></b>
+                  </div>
+                ) : <div className="wb-st">
                   <span title="时长 × 评比 × (1+宽放)">标准工时{!selectedElement.rated && <em className="rt-tag unrated" title="按默认 1.00/0.02 预估，提交前请批量或逐要素评定">默认值预估</em>}</span>
                   <b>{stdTime(selectedElement.dur_s, selectedElement.rating, selectedElement.allowance)}<i>s</i></b>
-                </div>
+                </div>}
               </div>
 
               </>
@@ -4523,8 +5144,14 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   <tbody>
                     <tr><td className="muted">预览 CT</td><td className="num">{stationStats.ct}s</td><td className="muted">VA 占比</td><td className="num">{stationStats.vaPct}%</td></tr>
                     <tr><td className="muted">节拍 TT</td><td className="num">{loaded.station.tt ?? '—'}s</td><td className="muted">异常要素</td><td className={`num${stationStats.outliers ? ' t-red' : ''}`}>{stationStats.outliers}</td></tr>
-                    <tr><td className="muted">左手 L</td><td className="num">{stationStats.handCount.L}</td><td className="muted">右手 R</td><td className="num">{stationStats.handCount.R}</td></tr>
-                    <tr><td className="muted">双手 B</td><td className="num">{stationStats.handCount.B}</td><td className="muted">去分析</td><td className="num"><a href={`#/analysis/${encodeURIComponent(loaded.station.station_id)}${taskQuery}`}>结果 →</a></td></tr>
+                    {loaded.operationMode === 'machine_only' ? (
+                      <tr><td className="muted">分析</td><td colSpan={3} className="num"><a href={`#/analysis/${encodeURIComponent(loaded.station.station_id)}${taskQuery}`}>结果 →</a></td></tr>
+                    ) : (
+                      <>
+                        <tr><td className="muted">左手 L</td><td className="num">{stationStats.handCount.L}</td><td className="muted">右手 R</td><td className="num">{stationStats.handCount.R}</td></tr>
+                        <tr><td className="muted">双手 B</td><td className="num">{stationStats.handCount.B}</td><td className="muted">去分析</td><td className="num"><a href={`#/analysis/${encodeURIComponent(loaded.station.station_id)}${taskQuery}`}>结果 →</a></td></tr>
+                      </>
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -4561,7 +5188,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       {/* 时间线条（通栏 · 默认展开）：与属性检查器同屏并存，填属性/拖边界互不遮挡。
           时间线/清单只是条内视图切换——不再有"关面板→切模式→再切回"的往返操作 */}
       <section className={`wb-tlstrip${tlOpen ? '' : ' closed'}`}>
-          <div className="wb-tlstrip-head">
+          <div className={`wb-tlstrip-head${loaded.operationMode === 'machine_only' && panelTab === 'timeline' ? ' has-machine-shortcuts' : ''}`}>
             <div className="wb-tabs">
               <button type="button" className={panelTab === 'timeline' ? 'on' : ''} onClick={() => { setPanelTab('timeline'); setTlOpen(true); }}>时间线</button>
               <button type="button" className={panelTab === 'list' ? 'on' : ''} onClick={() => { setPanelTab('list'); setTlOpen(true); }}>
@@ -4577,6 +5204,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                     title="取消片段循环，恢复全片播放（Esc / 再点一次该块 同效）">↻ 循环中 · 取消</button>
                 )}
               </div>
+            )}
+            {loaded.operationMode === 'machine_only' && panelTab === 'timeline' && (
+              <span className="wb-machine-shortcut-hint">
+                选中设备块：Space · I/O 设起止 · , . [ ] 微调 · K 播放 · J/L 穿梭
+              </span>
             )}
             <div className="wb-legend" title="当前作业段的 VA / RNVA / NVA 工时结构">
               <span><i className="va" />VA {stats.va}s</span>
@@ -4596,7 +5228,12 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
             </button>
           </div>
           {tlOpen && (
-          <div className={`wb-tlstrip-body${panelTab === 'list' ? ' is-list' : ''}`}>
+          <div
+            className={`wb-tlstrip-body${panelTab === 'list' ? ' is-list' : ''}`}
+            style={loaded.operationMode === 'machine_only' && panelTab === 'timeline'
+              ? { height: `${16 + machineTimelineRows.length * 28 + 9}px`, flex: '0 0 auto' }
+              : undefined}
+          >
             {panelTab === 'timeline' ? (
           <div className="timeline-wrap wb-tl" ref={tlWrapRef}>
             <div className="timeline" style={{ width: widthPx }}>
@@ -4605,7 +5242,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   <span key={ms} style={{ left: 44 + (ms / 1000) * PX_PER_SEC }}>{(ms / 1000).toFixed(0)}s</span>
                 ))}
               </div>
-              {(['L', 'R', 'B'] as const).map((hand) => (
+              {showHandLanes && (['L', 'R', 'B'] as const).map((hand) => (
                 <div className="tl-row" key={hand}>
                   <div className="tl-label">{HAND_LABEL[hand]}</div>
                   <div
@@ -4642,11 +5279,17 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                         title={`循环 ${cycle.cycle_no} 止点 ${fmtTimecode(cycle.end_ms)} · ${cycle.status}`}
                       />
                     ))}
-                    {draft.filter((d) => d.activity_kind !== 'periodic' && d.hand === hand).map((element) => (
-                      <div
+                    {draft.filter((d) => d.activity_kind !== 'periodic'
+                      && d.actor_kind !== 'machine' && d.hand === hand).map((element) => (
+                      <button
+                        type="button"
                         key={element.key}
                         className={`block ${element.va_class === 'VA' ? 'va' : element.va_class === 'RNVA' ? 'rnva' : 'nva'} ${selected === element.key ? 'selected' : ''} ${element.outlier_flag === 1 ? 'outlier' : ''}`}
                         style={{ left: (element.start_ms / 1000) * PX_PER_SEC, width: Math.max(10, element.dur_s * PX_PER_SEC - 2) }}
+                        data-wb-timeline-block
+                        aria-label={`#${element.seq} ${element.desc}, ${element.dur_s} 秒`}
+                        aria-pressed={selected === element.key}
+                        aria-keyshortcuts="Enter Space"
                         onPointerDown={(event) => {
                           event.stopPropagation();
                           // v3.48 时间线点击联动（用户需求）：单击要素块 = 选中/取消选中，
@@ -4659,7 +5302,13 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                           setSelected(element.key);
                           seek(element.start_ms);
                         }}
-                        onClick={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (event.detail !== 0) return;
+                          if (selected === element.key) { setSelected(null); return; }
+                          setSelected(element.key);
+                          seek(element.start_ms);
+                        }}
                         onContextMenu={(event) => {
                           event.preventDefault();
                           event.stopPropagation();
@@ -4677,12 +5326,12 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                             seek(Math.max(0, Math.round((event.clientX - rect.left) / PX_PER_SEC * 1000)));
                           }
                         }}
-                        title={`#${element.seq} ${element.desc} ${element.dur_s}s（单击选中并跳到片段起点；双击定位播放头到点击处；再点一次取消选中；右键使时间段连续）`}
+                        title={`#${element.seq} ${element.desc} ${element.dur_s}s（Enter/空格选中；选中后可用现有快捷键编辑；单击选中并跳到片段起点；双击定位播放头到点击处；再点一次取消选中；右键使时间段连续）`}
                       >
                         <span className="grip l" onPointerDown={(event) => startDrag(event, element, 'l')} />
                         <span className="blk-seq">#{element.seq}</span> {element.desc}
                         <span className="grip r" onPointerDown={(event) => startDrag(event, element, 'r')} />
-                      </div>
+                      </button>
                     ))}
                     <div className="playhead" style={{ left: (playhead / 1000) * PX_PER_SEC }} />
                     {dragInfo?.snapMs != null && (
@@ -4708,24 +5357,61 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                       />
                     ))}
                     {lane.map((element) => {
-                      const startMs = Number(element.machine_start_ms);
-                      const endMs = Number(element.machine_end_ms);
+                      const independentMachine = element.actor_kind === 'machine';
+                      const startMs = independentMachine ? element.start_ms : Number(element.machine_start_ms);
+                      const endMs = independentMachine ? elEndMs(element) : Number(element.machine_end_ms);
                       const duration = (endMs - startMs) / 1000;
-                      const label = `设备：${element.machine_desc?.trim() || '未填写'}，${fmtTimecode(startMs)}–${fmtTimecode(endMs)}，${duration.toFixed(3)} 秒；关联动作 #${element.seq} ${element.desc}`;
+                      const description = independentMachine ? element.desc.trim() : element.machine_desc?.trim() || '未填写';
+                      const label = independentMachine
+                        ? `设备 · ${description || '未填写'}，${fmtTimecode(startMs)}–${fmtTimecode(endMs)}，${duration.toFixed(3)} 秒`
+                        : `设备 · ${description}，${fmtTimecode(startMs)}–${fmtTimecode(endMs)}，${duration.toFixed(3)} 秒；关联动作 #${element.seq} ${element.desc}`;
                       return (
-                        <div
+                        <button
+                          type="button"
                           key={`machine-${element.key}`}
-                          className="wb-machine-block"
+                          className={`wb-machine-block${selected === element.key ? ' selected' : ''}`}
+                          data-wb-timeline-block
+                          data-wb-machine-element-key={element.key}
                           style={{
                             left: (startMs / 1000) * PX_PER_SEC,
                             width: Math.max(10, duration * PX_PER_SEC - 2),
                           }}
-                          role="img"
                           aria-label={label}
-                          title={label}
+                          aria-pressed={selected === element.key}
+                          aria-keyshortcuts="Enter Space Shift+Space I O K J L ArrowLeft ArrowRight"
+                          title={`${label}；拖动左右边缘调整设备起止，也可在右侧编辑`}
+                          onClick={() => {
+                            if (selected === element.key) { setSelected(null); return; }
+                            setSelected(element.key);
+                            seek(startMs);
+                          }}
                         >
-                          <span>{`设备 · ${element.machine_desc?.trim() || '未填写'}`}</span>
-                        </div>
+                          {canWrite && (
+                            <>
+                              <span
+                                className="grip l"
+                                aria-hidden="true"
+                                onPointerDown={(event) => {
+                                  setSelected(element.key);
+                                  startDrag(event, element, 'l');
+                                }}
+                                onClick={(event) => event.stopPropagation()}
+                              />
+                            </>
+                          )}
+                          <span>{`设备 · ${description || '未填写'}`}</span>
+                          {canWrite && (
+                            <span
+                              className="grip r"
+                              aria-hidden="true"
+                              onPointerDown={(event) => {
+                                setSelected(element.key);
+                                startDrag(event, element, 'r');
+                              }}
+                              onClick={(event) => event.stopPropagation()}
+                            />
+                          )}
+                        </button>
                       );
                     })}
                     <div className="playhead" style={{ left: (playhead / 1000) * PX_PER_SEC }} />
@@ -4739,7 +5425,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
             <table>
               <thead>
                 <tr>
-                  <th className="num">#</th><th>手别</th><th>类型</th><th>描述</th>
+                  <th className="num">#</th><th>{loaded.operationMode === 'machine_only' ? '作业主体' : '主体/手别'}</th><th>类型</th><th>描述</th>
                   <th className="num">起点</th><th className="num">止点</th><th className="num">时长 s</th><th className="num">ST s</th><th>VA</th><th>设备/等待</th><th>异常</th>
                   {canWrite && <th>操作</th>}
                 </tr>
@@ -4749,7 +5435,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   .sort((a, b) => a.start_ms - b.start_ms).map((element) => (
                   <tr key={element.key} className={selected === element.key ? 'on' : ''} onClick={() => setSelected(element.key)}>
                     <td className="num">{element.seq}</td>
-                    <td>{HAND_LABEL[element.hand]}</td>
+                    <td>{element.actor_kind === 'machine' ? '设备' : HAND_LABEL[element.hand]}</td>
                     <td>{element.type}</td>
                     <td>
                       {isBareVerbDesc(element.type, element.desc) ? (
@@ -4763,9 +5449,15 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                     <td className="num mono" title={`起点 ${element.start_ms} ms`}>{fmtTimecode(element.start_ms)}</td>
                     <td className="num mono" title={`止点 ${elEndMs(element)} ms`}>{fmtTimecode(elEndMs(element))}</td>
                     <td className="num">{element.dur_s}</td>
-                    <td className="num">{stdTime(element.dur_s, element.rating, element.allowance)}</td>
+                    <td className="num">{element.actor_kind === 'machine' ? '—' : stdTime(element.dur_s, element.rating, element.allowance)}</td>
                     <td><span className={`tag ${element.va_class === 'VA' ? 't-teal' : element.va_class === 'RNVA' ? 't-amber' : 't-red'}`}>{element.va_class}</span></td>
                     <td className="wb-machine-list-cell">
+                      {element.actor_kind === 'machine' && (
+                        <span className="wb-machine-list-detail">
+                          <strong>设备 · {element.desc}</strong>
+                          <span>{fmtTimecode(element.start_ms)} – {fmtTimecode(elEndMs(element))} · {element.dur_s}s</span>
+                        </span>
+                      )}
                       {element.machine_enabled && (
                         <span className="wb-machine-list-detail">
                           <strong>{element.machine_desc?.trim() || '设备内容未填写'}</strong>
@@ -4785,7 +5477,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                           等待时人员：{element.wait_mode === 'must_attend' ? '必须守候' : '可离岗'}
                         </span>
                       )}
-                      {!element.machine_enabled && timeBucketOf(element.type) !== 'wait' && '—'}
+                      {!element.machine_enabled && element.actor_kind !== 'machine' && timeBucketOf(element.type) !== 'wait' && '—'}
                     </td>
                     <td className="muted">{element.outlier_flag === 1 ? element.outlier_reason : '—'}</td>
                     {canWrite && (
@@ -4817,8 +5509,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
           <strong>作业循环划分与产量</strong>
           <span className="muted">
             · {cycleObservations.length
-              ? `已划分 ${cycleObservations.length} 段 · 纳入实测 ${localCycleMetrics?.sample_count ?? 0} 段`
-              : '尚未划分，展开后按循环起点标记'}
+              ? `已划分 ${cycleObservations.length} 段 · 有效样本 ${sampleProgressLabel}`
+              : `尚未划分 · 未标记样本 ${sampleProgressLabel}`}
           </span>
           <span className="wb-cycle-summary-action">{cyclePanelOpen ? '收起' : '查看循环说明与操作'}</span>
         </summary>
@@ -4859,6 +5551,40 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               </button>
             </div>
           )}
+          <div className={`wb-sample-meter ${sampleAdequacy.status}`} role="group" aria-label="循环样本充分度">
+            <strong>样本充分度</strong>
+            {sampleAdequacy.requiredCount !== null && sampleAdequacy.sampleCount !== null ? (
+              <>
+                <progress
+                  max={sampleAdequacy.requiredCount}
+                  value={Math.min(sampleAdequacy.sampleCount, sampleAdequacy.requiredCount)}
+                  aria-label={sampleProgressLabel}
+                />
+                <b>{sampleProgressLabel}</b>
+                <span className={`tag ${sampleStatusClass}`}>{sampleStatusText}</span>
+                {currentSampleCv !== null && activeSamplePolicy && (
+                  <span className={`wb-sample-cv${currentSampleCv > activeSamplePolicy.cv_threshold ? ' high' : ''}`}>
+                    CV {(currentSampleCv * 100).toFixed(1)}%
+                    {currentSampleCv > activeSamplePolicy.cv_threshold
+                      ? ` · 高于阈值 ${(activeSamplePolicy.cv_threshold * 100).toFixed(1)}%`
+                      : ` · 阈值 ${(activeSamplePolicy.cv_threshold * 100).toFixed(1)}%`}
+                  </span>
+                )}
+              </>
+            ) : (
+              <>
+                <b>{sampleProgressLabel}</b>
+                <span className={`tag ${sampleStatusClass}`}>{sampleStatusText}</span>
+                <span className="wb-sample-rule-note" title={samplePolicyState.status === 'unavailable' ? samplePolicyState.message : undefined}>
+                  {samplePolicyState.status === 'loading'
+                    ? '正在读取活动规则…'
+                    : samplePolicyState.status === 'unavailable'
+                      ? samplePolicyState.message
+                      : '样本数需为非负整数。'}
+                </span>
+              </>
+            )}
+          </div>
           {cycleObservations.length === 0 ? (
             <p className="muted" style={{ marginBottom: 0 }}>
             未逐段标记时，使用交付栏“未标记循环样本数”；此数是样本循环数，不是合格件数。
@@ -5011,7 +5737,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               </div>
               <button type="button" className="btn sm ghost" onClick={() => setShowPeriodicModal(false)}>关闭</button>
             </div>
-            {canWrite && <button type="button" className="btn sm" onClick={addPeriodicElement}>+ 新增周期作业</button>}
+            {canWrite && <button type="button" className="btn sm" onClick={addPeriodicElement}
+              disabled={loaded.operationMode === 'machine_only'}>+ 新增周期作业</button>}
             <div className="wb-periodic-list">
             {draft.filter((element) => element.activity_kind === 'periodic').map((element) => {
               const frequency = Number(element.frequency_qty ?? 1);
@@ -5059,17 +5786,19 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                       onChange={(value) => update(element.key, { frequency_unit: value as Draft['frequency_unit'] })}
                       triggerStyle={{ width: '100%' }} />
                   </label>
-                  <label><span>手别</span>
-                    <SelectMenu ariaLabel="周期作业手别" value={element.hand}
-                      options={[
-                        { value: 'L', label: '左手' },
-                        { value: 'R', label: '右手' },
-                        { value: 'B', label: '双手' },
-                      ]}
-                      disabled={!canWrite}
-                      onChange={(value) => update(element.key, { hand: value as Draft['hand'] })}
-                      triggerStyle={{ width: '100%' }} />
-                  </label>
+                  {loaded.operationMode !== 'machine_only' && (
+                    <label><span>手别</span>
+                      <SelectMenu ariaLabel="周期作业手别" value={element.hand}
+                        options={[
+                          { value: 'L', label: '左手' },
+                          { value: 'R', label: '右手' },
+                          { value: 'B', label: '双手' },
+                        ]}
+                        disabled={!canWrite}
+                        onChange={(value) => update(element.key, { hand: value as Draft['hand'] })}
+                        triggerStyle={{ width: '100%' }} />
+                    </label>
+                  )}
                   <label><span>VA类别</span>
                     <output className="wb-periodic-value">{element.va_class}</output>
                   </label>
@@ -5127,9 +5856,12 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                 </>
               ) : (
                 <span className="tag t-blue">
-                  已划分 {cycleObservations.length} · 纳入实测 {localCycleMetrics?.sample_count ?? 0}
+                  {sampleCountLabel}
                 </span>
               )}
+              <span className={`tag ${sampleStatusClass}`} title={samplePolicyState.status === 'unavailable' ? samplePolicyState.message : undefined}>
+                {sampleStatusText}
+              </span>
               {/* 新增动作要素的默认时长，不代表整个循环或视频片段时长 */}
               <label className="wb-ab-field" title="新增动作要素时预设的片段长度，不是循环时长；新增后可在时间线上拖动边界调整。">
                 <span>新要素默认时长</span>
@@ -5144,7 +5876,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
           )}
           {!canWrite && <span className="muted" style={{ fontSize: 12 }}>只读视图 · 可查看分解结果，无编辑权限</span>}
           <button type="button" className="btn sm" onClick={() => setShowPeriodicModal(true)}
-            title="独立于观察循环的周期作业在此维护">
+            disabled={loaded.operationMode === 'machine_only'}
+            title={loaded.operationMode === 'machine_only' ? '纯设备工位不记录人员周期作业' : '独立于观察循环的周期作业在此维护'}>
             周期作业 {draft.filter((element) => element.activity_kind === 'periodic').length} 项 · {periodicStandardTotal.toFixed(2)}s/件
           </button>
         </div>
@@ -5158,13 +5891,22 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
           )}
           <span className={`wb-draft-status${draftSaveState === 'too-large' || draftSaveState === 'unavailable' ? ' failed' : ''}`}
             role="status"
-            title="草稿保存在当前浏览器本机，刷新或重新进入同一任务/工位可恢复；点击「提交分解」后才写入服务器。">
+            title="草稿按任务、工位、作业段和版本保存在当前浏览器；旧版本草稿不会被新版本覆盖。JSON 备份包含动作、循环和样本参数；点击「提交分解」后才写入服务器。">
             {draftSaveLabel}
           </span>
-          <button className="btn sm ghost" onClick={exportDraftCsv}
-            title="导出当前工作台草稿 CSV，包含未提交修改；不会写入服务器">
-            导出 CSV
-          </button>
+          <details className="wb-more">
+            <summary className="btn sm ghost">草稿备份</summary>
+            <div className="wb-more-menu">
+              <p className="muted">JSON 包含动作、循环与样本参数；仅恢复到相同任务、工位、作业段和版本。</p>
+              <button type="button" className="btn sm" onClick={exportDraftBackup}>下载 JSON 备份</button>
+              <button type="button" className="btn sm" disabled={!canWrite || !taskId || !activeSegment}
+                onClick={() => draftBackupFileRef.current?.click()}>导入 JSON 备份</button>
+              <button type="button" className="btn sm ghost" onClick={exportDraftCsv}>导出 CSV</button>
+              {previousDrafts.length > 0 && (
+                <p className="muted">旧版本 v{previousDrafts.map((item) => item.stationVersion).join('、')} 已单独保留，并包含在 JSON 备份中。</p>
+              )}
+            </div>
+          </details>
           {canWrite && (
             <>
               <button className="btn sm" disabled={busy || draft.length === 0} onClick={runValidate}>校验</button>
@@ -5215,6 +5957,9 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         </div>
       </div>
 
+      <input ref={draftBackupFileRef} type="file" accept=".json,application/json" className="wb-draft-file-input"
+        tabIndex={-1} aria-label="选择工作台 JSON 草稿备份"
+        onChange={(e) => { void importDraftBackup(e.target.files?.[0]); }} />
       <input ref={fileRef} type="file" accept={VIDEO_ACCEPT} style={{ display: 'none' }} onChange={(e) => { pickVideo(e.target.files?.[0]); e.target.value = ''; }} />
 
       {/* 拖拽边界时的光标旁时间提示（position:fixed，不占布局；含吸附状态） */}
@@ -5265,11 +6010,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   className="wb-station-reuse-option"
                   key={candidate.id}
                   onClick={() => reuseSingleCandidate(candidate)}
-                  title={`复用 ${candidate.source} · ${candidate.hand}手 · ${candidate.type}：${candidate.desc}`}
+                  title={`复用 ${candidate.source} · ${candidate.actor_kind === 'machine' ? '设备' : `${candidate.hand}手`} · ${candidate.type}：${candidate.desc}`}
                 >
                   <span className="wb-station-reuse-option-copy">
                     <strong>{candidate.type}：{candidate.desc}</strong>
-                    <small>{candidate.source} · {candidate.hand}手</small>
+                    <small>{candidate.source} · {candidate.actor_kind === 'machine' ? '设备' : `${candidate.hand}手`}</small>
                   </span>
                   <span className="wb-station-reuse-option-action">复用</span>
                 </button>
@@ -5468,7 +6213,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
             <div className="sc-grid">
               <div className="sc-group">
                 <h4>播放</h4>
-                <div className="sc-row"><span>播放 / 暂停<br /><i className="sc-sub">选中要素时 = 片段播放（默认单次：起点前 0.4s → 止点播完即停；控制栏「↻ 循环」开关可改循环）</i></span><kbd>Space</kbd></div>
+                <div className="sc-row"><span>播放 / 暂停<br /><i className="sc-sub">选中要素时 = 片段播放（默认单次：起点前 0.4s → 止点播完即停；控制栏「↻ 循环」开关可改循环；时间块聚焦时 Space 用于选中设备块用 Shift+Space 播放）</i></span><kbd>Space</kbd></div>
+                <div className="sc-row"><span>遍历并选中人员 / 设备时间块</span><span><kbd>Tab</kbd> <kbd>Enter</kbd> <kbd>Space</kbd></span></div>
                 <div className="sc-row"><span>穿梭三键（剪辑软件 JKL 惯例）<br /><i className="sc-sub">按住 L = 连续正放（播到片尾，不受片段止点拦截）、松开即停；K 暂停（帧对齐）；按住 J = 按帧回退倒放（速率随倍率，轻点退数帧，Shift+J = 一步 10 帧）</i></span><span><kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd></span></div>
                 <div className="sc-row"><span>片段循环开关（与倍率同行）<br /><i className="sc-sub">默认关 = 单次播完即停；开 = 到止点回起点反复播，核对动作边界用</i></span><span className="muted mono">↻ 循环</span></div>
                 <div className="sc-row"><span>取消选中（恢复全片）<br /><i className="sc-sub">Esc / 再点一次选中的块 / 视频上的片段浮标</i></span><kbd>Esc</kbd></div>
@@ -5484,8 +6230,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               </div>
               <div className="sc-group">
                 <h4>起止点精修（剪辑软件惯例）</h4>
-                <div className="sc-row"><span>设起点 = 选中要素起点移到播放头<br /><i className="sc-sub">误标修正回路：←→ 逐帧对准 → 按 I 即改，不拖块、不敲数字；起止非法自动顺延一帧</i></span><kbd>I</kbd></div>
-                <div className="sc-row"><span>设止点 = 选中要素止点移到播放头</span><kbd>O</kbd></div>
+                <div className="sc-row"><span>设起点 = 当前要素起点移到播放头<br /><i className="sc-sub">设备块获焦后可直接操作，不依赖检查器选中状态；←→逐帧对准后按 I</i></span><kbd>I</kbd></div>
+                <div className="sc-row"><span>设止点 = 当前要素止点移到播放头<br /><i className="sc-sub">设备块获焦后可直接操作；循环边界仍会限制设备片段止点</i></span><kbd>O</kbd></div>
                 <div className="sc-row"><span>起点 −/+ 1 帧（Shift = 10 帧）<br /><i className="sc-sub">边看边拧，焦点不离开画面；与 I/O 互补</i></span><span><kbd>,</kbd> <kbd>.</kbd></span></div>
                 <div className="sc-row"><span>止点 −/+ 1 帧（Shift = 10 帧）</span><span><kbd>[</kbd> <kbd>]</kbd></span></div>
                 <div className="sc-row"><span>完成·下一个 = 记录本条并跳到下一条<br /><i className="sc-sub">结构化描述区下方「✓ 完成·下一个」按钮同效；描述框内回车亦可</i></span><span><kbd>Ctrl</kbd>+<kbd>↵</kbd></span></div>
@@ -5512,7 +6258,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               </div>
             </div>
             <p className="muted" style={{ fontSize: 12, margin: '10px 0 0' }}>
-              输入框聚焦时单键快捷键不接管（Ctrl+Enter 与 Esc 例外）；无视频时全部导航与记录动作同样可用（基于时间线）。
+              输入框聚焦时单键快捷键不接管（Ctrl+Enter 与 Esc 例外）；纯设备时间块聚焦时 Space 选择、Shift+Space 播放该片段，K 播放/暂停，方向键定位；无视频时全部导航与记录动作同样可用（基于时间线）。
               分割不打断播放——边看边打点是视频分解最省时的做法。
             </p>
           </div>

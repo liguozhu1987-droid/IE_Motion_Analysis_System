@@ -11,6 +11,8 @@ interface CycleLike {
   end_ms?: number;
 }
 
+type StationOperationMode = 'person_only' | 'human_machine' | 'machine_only';
+
 interface ActionLike {
   key: string;
   cycle_id?: string;
@@ -57,6 +59,60 @@ interface ActionEntry {
 }
 
 const MIN_OUTLIER_SAMPLES = 5;
+
+export interface WorkbenchCycleSamplePolicy {
+  min_cycles: number;
+  cv_threshold: number;
+  high_cv_min_cycles: number;
+}
+
+export interface WorkbenchSampleAdequacy {
+  status: 'invalid' | 'unknown' | 'insufficient' | 'met';
+  sampleCount: number | null;
+  requiredCount: number | null;
+  remainingCount: number | null;
+}
+
+export function parseWorkbenchCycleSamplePolicy(content: Record<string, unknown>): WorkbenchCycleSamplePolicy | null {
+  const { min_cycles, cv_threshold, high_cv_min_cycles } = content;
+  if (typeof min_cycles !== 'number' || !Number.isInteger(min_cycles) || min_cycles < 1
+    || typeof cv_threshold !== 'number' || !Number.isFinite(cv_threshold) || cv_threshold < 0
+    || typeof high_cv_min_cycles !== 'number' || !Number.isInteger(high_cv_min_cycles) || high_cv_min_cycles < min_cycles) {
+    return null;
+  }
+  return {
+    min_cycles,
+    cv_threshold,
+    high_cv_min_cycles,
+  };
+}
+
+export function assessWorkbenchSampleAdequacy(
+  sampleCount: number | null,
+  cv: number | null,
+  policy: WorkbenchCycleSamplePolicy | null,
+): WorkbenchSampleAdequacy {
+  if (sampleCount === null || !Number.isInteger(sampleCount) || sampleCount < 0) {
+    return { status: 'invalid', sampleCount, requiredCount: null, remainingCount: null };
+  }
+  if (!policy) return { status: 'unknown', sampleCount, requiredCount: null, remainingCount: null };
+
+  const requiredCount = cv !== null && Number.isFinite(cv) && cv > policy.cv_threshold
+    ? policy.high_cv_min_cycles
+    : policy.min_cycles;
+  return {
+    status: sampleCount >= requiredCount ? 'met' : 'insufficient',
+    sampleCount,
+    requiredCount,
+    remainingCount: Math.max(0, requiredCount - sampleCount),
+  };
+}
+
+export function effectiveWorkbenchCycles<T extends Pick<CycleLike, 'include_in_stats' | 'good_qty'>>(
+  cycles: readonly T[],
+): T[] {
+  return cycles.filter((cycle) => cycle.include_in_stats && cycle.good_qty > 0);
+}
 
 function median(sorted: number[]): number {
   const middle = Math.floor(sorted.length / 2);
@@ -140,6 +196,75 @@ function intervalUnionSeconds(intervals: Array<{ start: number; end: number }>):
   return totalMs / 1000;
 }
 
+function machineCategory(element: ActionLike): 'va' | 'rnva' | 'nva' {
+  const explicitClassification = /\[VA(?:改判|确认)\|/.test(element.desc);
+  if (element.va_class === 'NVA' && !explicitClassification) return 'rnva';
+  if (element.va_class === 'VA') return 'va';
+  if (element.va_class === 'NVA') return 'nva';
+  return 'rnva';
+}
+
+function machineCategoryBreakdown(
+  elements: ActionLike[],
+  cycles: CycleLike[],
+  ct: number,
+): Pick<WorkbenchStandardBreakdown, 'va' | 'rnva' | 'nva'> {
+  const weights = { va: 0, rnva: 0, nva: 0 };
+  const included = cycles.filter((cycle) => cycle.include_in_stats && cycle.good_qty > 0);
+  if (included.length > 0) {
+    const standardCycles = included.filter((cycle) => cycle.status === 'normal' || cycle.status === 'variant');
+    for (const cycle of standardCycles) {
+      const byClass: Record<'va' | 'rnva' | 'nva', Array<{ start: number; end: number }>> = {
+        va: [], rnva: [], nva: [],
+      };
+      for (const element of elements) {
+        if (element.actor_kind !== 'machine' || element.cycle_id !== cycle.cycle_id
+          || Number(element.outlier_flag) === 1) continue;
+        const start = Math.max(Number(cycle.start_ms), Number(element.start_ms));
+        const end = Math.min(Number(cycle.end_ms ?? Number.POSITIVE_INFINITY),
+          Number(element.start_ms) + Math.round(Number(element.dur_s) * 1000));
+        if (end > start) byClass[machineCategory(element)].push({ start, end });
+      }
+      for (const key of Object.keys(byClass) as Array<keyof typeof byClass>) {
+        weights[key] += intervalUnionSeconds(byClass[key]) / Math.max(1, Number(cycle.good_qty));
+      }
+    }
+  } else {
+    const groups = new Map<string, ActionLike[]>();
+    for (const element of elements) {
+      if (element.actor_kind !== 'machine' || Number(element.outlier_flag) === 1) continue;
+      const group = element.cycle_id ?? 'unassigned';
+      groups.set(group, [...(groups.get(group) ?? []), element]);
+    }
+    for (const group of groups.values()) {
+      const byClass: Record<'va' | 'rnva' | 'nva', Array<{ start: number; end: number }>> = {
+        va: [], rnva: [], nva: [],
+      };
+      for (const element of group) {
+        const start = Number(element.start_ms);
+        const end = start + Math.round(Number(element.dur_s) * 1000);
+        if (end > start) byClass[machineCategory(element)].push({ start, end });
+      }
+      for (const key of Object.keys(byClass) as Array<keyof typeof byClass>) {
+        weights[key] += intervalUnionSeconds(byClass[key]) / Math.max(1, groups.size);
+      }
+    }
+  }
+
+  const weightTotal = weights.va + weights.rnva + weights.nva;
+  if (ct <= 0) return { va: 0, rnva: 0, nva: 0 };
+  if (weightTotal <= 0) return { va: 0, rnva: ct, nva: 0 };
+  const result = {
+    va: round2(ct * weights.va / weightTotal),
+    rnva: round2(ct * weights.rnva / weightTotal),
+    nva: round2(ct * weights.nva / weightTotal),
+  };
+  const primary = (Object.keys(weights) as Array<keyof typeof weights>)
+    .sort((left, right) => weights[right] - weights[left])[0];
+  result[primary] = round2(result[primary] + ct - result.va - result.rnva - result.nva);
+  return result;
+}
+
 export interface WorkbenchStandardBreakdown {
   ct: number;
   va: number;
@@ -150,6 +275,7 @@ export interface WorkbenchStandardBreakdown {
 
 export interface WorkbenchSegmentBreakdownInput {
   include_in_ct: boolean | number;
+  operation_mode?: StationOperationMode;
   cycles: CycleLike[];
   elements: ActionLike[];
   templates: TemplateLike[];
@@ -195,6 +321,7 @@ export function calculateWorkbenchStandardBreakdown(
   cycles: CycleLike[],
   elements: ActionLike[],
   templates: TemplateLike[],
+  operationMode: StationOperationMode = 'person_only',
 ): WorkbenchStandardBreakdown {
   let ct = 0;
   let va = 0;
@@ -227,7 +354,17 @@ export function calculateWorkbenchStandardBreakdown(
     const machineAverage = machineTimes.length > 0
       ? machineTimes.reduce((sum, duration) => sum + duration, 0) / machineTimes.length
       : 0;
-    return { ct: round2(Math.max(ct, machineAverage)), va: round2(va), rnva: round2(rnva), nva: round2(nva), outliers };
+    const machineCt = round2(operationMode === 'machine_only' ? machineAverage : ct);
+    const machineBreakdown = operationMode === 'machine_only'
+      ? machineCategoryBreakdown(elements, cycles, machineCt)
+      : { va, rnva, nva };
+    return {
+      ct: machineCt,
+      va: machineBreakdown.va,
+      rnva: machineBreakdown.rnva,
+      nva: machineBreakdown.nva,
+      outliers,
+    };
   }
 
   const included = cycles.filter((cycle) => cycle.include_in_stats && cycle.good_qty > 0);
@@ -354,7 +491,7 @@ export function calculateWorkbenchStandardBreakdown(
     else nva += standardTime;
   }
 
-  const cycleCtSamples = standardCycles.map((cycle) => {
+  const machineTotal = standardCycles.reduce((total, cycle) => {
     const cycleStart = Number(cycle.start_ms);
     const cycleEnd = Number.isFinite(Number(cycle.end_ms)) ? Number(cycle.end_ms) : Number.POSITIVE_INFINITY;
     const machineDuration = intervalUnionSeconds(elements
@@ -364,11 +501,18 @@ export function calculateWorkbenchStandardBreakdown(
       .map((element) => ({
         start: Math.max(cycleStart, Number(element.start_ms)),
         end: Math.min(cycleEnd, Number(element.start_ms) + Math.round(Number(element.dur_s) * 1000)),
-      }))) / Math.max(1, Number(cycle.good_qty));
-    return Math.max(ct, machineDuration);
-  });
-  if (cycleCtSamples.length > 0) {
-    ct = cycleCtSamples.reduce((sum, sample) => sum + sample, 0) / cycleCtSamples.length;
+      })));
+    return {
+      duration: total.duration + machineDuration,
+      goodQty: total.goodQty + (machineDuration > 0 ? Math.max(1, Number(cycle.good_qty)) : 0),
+    };
+  }, { duration: 0, goodQty: 0 });
+  if (operationMode === 'machine_only') {
+    ct = machineTotal.goodQty > 0 ? machineTotal.duration / machineTotal.goodQty : 0;
+    const breakdown = machineCategoryBreakdown(elements, cycles, ct);
+    va = breakdown.va;
+    rnva = breakdown.rnva;
+    nva = breakdown.nva;
   }
 
   return { ct: round2(ct), va: round2(va), rnva: round2(rnva), nva: round2(nva), outliers };
@@ -389,7 +533,9 @@ export function calculateWorkbenchStationBreakdown(
   for (const segment of segments) {
     elementCount += segment.elements.length;
     for (const element of segment.elements) {
-      if (element.activity_kind !== 'periodic' && (element.hand === 'L' || element.hand === 'R' || element.hand === 'B')) {
+      if (element.actor_kind !== 'machine'
+        && element.activity_kind !== 'periodic'
+        && (element.hand === 'L' || element.hand === 'R' || element.hand === 'B')) {
         handCount[element.hand] += 1;
       }
     }
@@ -398,6 +544,7 @@ export function calculateWorkbenchStationBreakdown(
       segment.cycles,
       segment.elements,
       segment.templates,
+      segment.operation_mode,
     );
     outliers += breakdown.outliers;
     if (segment.include_in_ct !== true && Number(segment.include_in_ct) !== 1) continue;
@@ -406,7 +553,8 @@ export function calculateWorkbenchStationBreakdown(
     va += breakdown.va;
     rnva += breakdown.rnva;
     nva += breakdown.nva;
-    unratedCount += segment.elements.filter((element) => !element.rated).length;
+    unratedCount += segment.elements.filter((element) =>
+      element.actor_kind !== 'machine' && !element.rated).length;
   }
 
   const roundedCt = round2(ct);

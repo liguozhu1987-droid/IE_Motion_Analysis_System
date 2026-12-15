@@ -1,5 +1,7 @@
 import { Entity, PrimaryColumn, Column, Index } from 'typeorm';
 
+export type TaskStationOperationMode = 'person_only' | 'human_machine' | 'machine_only';
+
 /**
  * 分解任务—工位关联 / 快照（Phase 2 / 定稿方案 §3.2）。
  *
@@ -19,6 +21,7 @@ export class TaskStation {
   @Column({ length: 64, nullable: true }) station_name_snapshot: string | null;
   /** 任务锁定的要素版本（导出唯一取数版本） */
   @Column({ type: 'int' }) bol_version: number;
+  @Column({ length: 24, default: 'person_only' }) operation_mode: TaskStationOperationMode;
   @Column({ type: 'decimal', precision: 10, scale: 2, nullable: true }) ct_snapshot: number | null;
   @Column({ type: 'decimal', precision: 10, scale: 2, nullable: true }) tt_snapshot: number | null;
   /** 任务内展示顺序（导出按此排序，回落 station_id ASC） */

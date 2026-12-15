@@ -22,8 +22,28 @@ try {
   const {
     rippleResizeEnd, rippleInsert, rippleDelete,
     shiftMachineIntervalForStartChange, shiftMachineIntervalsForMovedElements,
-    syncMachineIntervalWithActionEdit,
+    syncMachineIntervalWithActionEdit, previousMachineDescription,
   } = require(output);
+
+  const machineDescriptionHistory = [
+    action('attached-machine', 0, 1, {
+      machine_enabled: true, machine_desc: '上一道并行设备作业',
+    }),
+    action('person-only', 1000, 1),
+    action('standalone-machine', 2000, 1, {
+      actor_kind: 'machine', desc: '最近一次独立设备作业',
+    }),
+    action('periodic-machine', 2500, 1, {
+      actor_kind: 'machine', activity_kind: 'periodic', desc: '周期作业不应沿用',
+    }),
+    action('current', 3000, 1),
+    action('future-machine', 4000, 1, {
+      actor_kind: 'machine', desc: '未来作业不应沿用',
+    }),
+  ];
+  assert.equal(previousMachineDescription(machineDescriptionHistory, 'current'), '最近一次独立设备作业');
+  assert.equal(previousMachineDescription(machineDescriptionHistory, 'person-only'), '上一道并行设备作业');
+  assert.equal(previousMachineDescription(machineDescriptionHistory, 'missing'), '');
 
   const extended = rippleResizeEnd([
     action('a', 0, 1, { hand: 'L' }),
@@ -147,6 +167,48 @@ try {
   assert.equal(insertedResult.elements.find((item) => item.key === 'other-cycle').start_ms, 1000);
   assert.equal(insertedResult.elements.find((item) => item.key === 'periodic').start_ms, 1000);
   assert.equal(rippleInsert(items, 'anchor', inserted, 1400), null);
+
+  const machineOnlyItems = [
+    action('machine-anchor', 0, 1, { actor_kind: 'machine' }),
+    action('machine-next', 1000, 1, { actor_kind: 'machine' }),
+  ];
+  assert.equal(
+    rippleInsert(
+      machineOnlyItems,
+      'machine-anchor',
+      action('machine-default', 1000, 1, { actor_kind: 'machine' }),
+      4000,
+    ),
+    null,
+  );
+  const firstMachineInsert = rippleInsert(
+    machineOnlyItems,
+    'machine-anchor',
+    action('machine-new-1', 1000, 1, { actor_kind: 'machine' }),
+    4000,
+    true,
+  );
+  assert.ok(firstMachineInsert);
+  assert.equal(firstMachineInsert.elements.find((item) => item.key === 'machine-next').start_ms, 2000);
+  const secondMachineInsert = rippleInsert(
+    firstMachineInsert.elements,
+    'machine-new-1',
+    action('machine-new-2', 2000, 1, { actor_kind: 'machine' }),
+    4000,
+    true,
+  );
+  assert.ok(secondMachineInsert);
+  assert.equal(secondMachineInsert.elements.find((item) => item.key === 'machine-next').start_ms, 3000);
+  assert.equal(
+    rippleInsert(
+      secondMachineInsert.elements,
+      'machine-new-2',
+      action('machine-new-3', 3000, 1, { actor_kind: 'machine' }),
+      4000,
+      true,
+    ),
+    null,
+  );
 
   const deleted = rippleDelete(items, 'anchor');
   assert.equal(deleted.elements.some((item) => item.key === 'anchor'), false);

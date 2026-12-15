@@ -43,9 +43,9 @@ async function main() {
       }, token);
       assert.equal(s.status, 201, `建工位失败 ${s.status}: ${JSON.stringify(s.data)}`);
       for (const [key, payload] of [
-        ['t1', { line_id: lineId, name: 'Phase3契约测试-Diff基准', round_type: 'baseline', station_ids: [stationId] }],
-        ['t2', { line_id: lineId, name: 'Phase3契约测试-Diff改善后', round_type: 'kaizen_after', baseline_task_id: null, station_ids: [stationId] }],
-        ['t3', { line_id: lineId, name: 'Phase3契约测试-Diff第三任务', round_type: 'other', station_ids: [stationId] }],
+        ['t1', { line_id: lineId, name: 'Phase3契约测试-Diff基准', round_type: 'baseline', station_ids: [stationId], no_project: true }],
+        ['t2', { line_id: lineId, name: 'Phase3契约测试-Diff改善后', round_type: 'kaizen_after', baseline_task_id: null, station_ids: [stationId], no_project: true }],
+        ['t3', { line_id: lineId, name: 'Phase3契约测试-Diff第三任务', round_type: 'other', station_ids: [stationId], no_project: true }],
       ]) {
         const r = await postJson('/api/tasks', payload, token);
         assert.equal(r.status, 201, `创建任务失败 ${r.status}: ${JSON.stringify(r.data)}`);

@@ -9,19 +9,15 @@
  *    因此运行时动态 import public/models 下的本地 bundle，并 @vite-ignore。
  * 3) 模型与 wasm 必须离线随包分发：源站经代理仅约 12KB/s，车间内网现拉必然失败。
  */
+import { mapHandednessLabel } from './handedness';
+
+export { FLIP_HANDEDNESS } from './handedness';
 
 /** 采样步长：100ms = 10Hz（ADR-AI-SEG-001 实测 110ms/帧，10Hz 时分析耗时≈视频时长 1~1.5×） */
 export const SAMPLE_MS = 100;
 
 /** 推理画布长边上限，超过则等比下采样（提速，坐标按画布尺寸计算） */
 const MAX_SIDE = 640;
-
-/**
- * MediaPipe handedness 假定输入为镜像图像（前置摄像头语义）。
- * 工位视频通常是普通机位，左右会反 → 默认翻转。
- * 待真实工位视频验证后确认此常量（已列入 DESIGN §12 已知限制）。
- */
-export const FLIP_HANDEDNESS = true;
 
 export interface HandObs {
   /** 掌质心像素坐标（画布坐标系） */
@@ -126,11 +122,12 @@ function seekTo(video: HTMLVideoElement, tSec: number): Promise<void> {
   });
 }
 
-function pickHand(label: string): 'L' | 'R' {
-  const isLeft = label.toLowerCase().indexOf('left') >= 0;
-  const asLeft = FLIP_HANDEDNESS ? !isLeft : isLeft;
-  return asLeft ? 'L' : 'R';
+interface HandednessCategory {
+  categoryName?: string;
+  score?: number;
 }
+
+type HandednessEntry = HandednessCategory | HandednessCategory[];
 
 /** 单帧推理 → FrameObs（纯观测，不含任何切割判断） */
 export async function observeFrame(
@@ -148,14 +145,16 @@ export async function observeFrame(
   const res = lm.detectForVideo(canvas, frameIndex * SAMPLE_MS);
   const out: FrameObs = { t: tMs, L: null, R: null, both: false };
   const lms: any[] = res?.landmarks ?? [];
-  const handed: any[] = res?.handedness ?? res?.handednesses ?? [];
+  const handed: HandednessEntry[] = res?.handedness ?? res?.handednesses ?? [];
 
   for (let i = 0; i < lms.length && i < 2; i += 1) {
     const pts = lms[i];
     if (!pts || pts.length < 21) continue;
-    const conf = Number(handed[i]?.[0]?.score ?? handed[i]?.score ?? 0);
-    const rawLabel = String(handed[i]?.[0]?.categoryName ?? handed[i]?.categoryName ?? 'Right');
-    const side = pickHand(rawLabel);
+    const entry = handed[i];
+    const category = Array.isArray(entry) ? entry[0] : entry;
+    const side = mapHandednessLabel(category?.categoryName);
+    if (!side) continue;
+    const conf = Number(category?.score ?? 0);
 
     const wrist = pts[0];
     const mid = pts[9];

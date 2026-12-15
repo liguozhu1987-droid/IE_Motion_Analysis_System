@@ -15,7 +15,38 @@ esbuild.buildSync({
 });
 
 try {
-  const { calculateWorkbenchStandardBreakdown, calculateWorkbenchStationBreakdown } = require(output);
+  const {
+    assessWorkbenchSampleAdequacy,
+    calculateWorkbenchStandardBreakdown,
+    calculateWorkbenchStationBreakdown,
+    effectiveWorkbenchCycles,
+    parseWorkbenchCycleSamplePolicy,
+  } = require(output);
+  const policy = parseWorkbenchCycleSamplePolicy({
+    min_cycles: 3, cv_threshold: 0.15, high_cv_min_cycles: 3,
+  });
+  assert.deepEqual(policy, { min_cycles: 3, cv_threshold: 0.15, high_cv_min_cycles: 3 });
+  assert.equal(parseWorkbenchCycleSamplePolicy({
+    min_cycles: 0, cv_threshold: 0.15, high_cv_min_cycles: 3,
+  }), null);
+  assert.equal(effectiveWorkbenchCycles([
+    { include_in_stats: true, good_qty: 1 },
+    { include_in_stats: true, good_qty: 0 },
+    { include_in_stats: false, good_qty: 1 },
+  ]).length, 1, 'excluded or zero-output cycles are not effective samples');
+  assert.deepEqual(assessWorkbenchSampleAdequacy(0, null, policy), {
+    status: 'insufficient', sampleCount: 0, requiredCount: 3, remainingCount: 3,
+  });
+  assert.deepEqual(assessWorkbenchSampleAdequacy(1, null, policy), {
+    status: 'insufficient', sampleCount: 1, requiredCount: 3, remainingCount: 2,
+  });
+  assert.deepEqual(assessWorkbenchSampleAdequacy(3, null, policy), {
+    status: 'met', sampleCount: 3, requiredCount: 3, remainingCount: 0,
+  });
+  const variablePolicy = { min_cycles: 3, cv_threshold: 0.15, high_cv_min_cycles: 5 };
+  assert.equal(assessWorkbenchSampleAdequacy(3, 0.16, variablePolicy).requiredCount, 5);
+  assert.equal(assessWorkbenchSampleAdequacy(3, 0.15, variablePolicy).requiredCount, 3);
+  assert.equal(assessWorkbenchSampleAdequacy(1.5, 0.1, policy).status, 'invalid');
   const cycles = [
     { cycle_id: 'c1', cycle_no: 1, start_ms: 0, good_qty: 1, status: 'normal', include_in_stats: true },
     { cycle_id: 'c2', cycle_no: 2, start_ms: 10000, good_qty: 3, status: 'variant', include_in_stats: true },
@@ -95,6 +126,29 @@ try {
   );
   assert.equal(lowSampleResult.outliers, 0);
 
+  const machineParallelResult = calculateWorkbenchStandardBreakdown([
+    { cycle_id: 'machine-c1', cycle_no: 1, start_ms: 0, end_ms: 15000, good_qty: 2, status: 'normal', include_in_stats: true },
+  ], [
+    { key: 'person', cycle_id: 'machine-c1', seq: 1, start_ms: 1000, dur_s: 8, rating: 1, allowance: 0, hand: 'R', type: '装配', desc: '固定零件', va_class: 'VA', outlier_flag: 0 },
+    { key: 'machine-a', actor_kind: 'machine', cycle_id: 'machine-c1', seq: 2, start_ms: 1000, dur_s: 8, rating: 1, allowance: 0, hand: 'B', type: '机器自动', desc: '设备压合', va_class: 'NVA', outlier_flag: 0 },
+    { key: 'machine-b', actor_kind: 'machine', cycle_id: 'machine-c1', seq: 3, start_ms: 5000, dur_s: 8, rating: 1, allowance: 0, hand: 'B', type: '机器自动', desc: '设备压合', va_class: 'NVA', outlier_flag: 0 },
+  ], []);
+  assert.equal(machineParallelResult.ct, 4, 'human-machine auxiliary duration does not increase personnel CT');
+  assert.equal(machineParallelResult.va, 4, 'machine time is not classified as personnel VA/NVA content');
+  const pureMachineResult = calculateWorkbenchStandardBreakdown([
+    { cycle_id: 'machine-c1', cycle_no: 1, start_ms: 0, end_ms: 15000, good_qty: 2, status: 'normal', include_in_stats: true },
+  ], [
+    { key: 'person', cycle_id: 'machine-c1', seq: 1, start_ms: 1000, dur_s: 8, rating: 1, allowance: 0, hand: 'R', type: '装配', desc: '固定零件', va_class: 'VA', outlier_flag: 0 },
+    { key: 'machine-a', actor_kind: 'machine', cycle_id: 'machine-c1', seq: 2, start_ms: 1000, dur_s: 2, rating: 1, allowance: 0, hand: 'B', type: '机器自动', desc: '设备上料', va_class: 'NVA', outlier_flag: 0 },
+    { key: 'machine-b', actor_kind: 'machine', cycle_id: 'machine-c1', seq: 3, start_ms: 5000, dur_s: 4, rating: 1, allowance: 0, hand: 'B', type: '机器自动', desc: '设备压合', va_class: 'VA', outlier_flag: 0 },
+    { key: 'machine-c', actor_kind: 'machine', cycle_id: 'machine-c1', seq: 4, start_ms: 9000, dur_s: 6, rating: 1, allowance: 0, hand: 'B', type: '机器自动', desc: '设备检查[VA改判|原:RNVA|新:NVA]', va_class: 'NVA', outlier_flag: 0 },
+  ], [], 'machine_only');
+  assert.equal(pureMachineResult.ct, 6, 'pure machine CT is interval union normalized by good quantity');
+  assert.equal(pureMachineResult.va, 2);
+  assert.equal(pureMachineResult.rnva, 1, 'legacy unmarked machine NVA uses the old default RNVA category');
+  assert.equal(pureMachineResult.nva, 3, 'explicit machine classification remains NVA');
+  assert.equal(pureMachineResult.va + pureMachineResult.rnva + pureMachineResult.nva, pureMachineResult.ct);
+
   const segmentAction = (key, hand, dur_s, va_class, rated, outlier_flag = 0) => ({
     key, seq: 1, start_ms: 0, dur_s, rating: 1, allowance: 0,
     hand, type: '装配', desc: key, va_class, outlier_flag, rated,
@@ -118,6 +172,18 @@ try {
     elementCount: 3, unratedCount: 1, vaPct: 40,
     handCount: { L: 1, R: 1, B: 1 },
   });
+  const machineStationResult = calculateWorkbenchStationBreakdown([{
+    include_in_ct: true, cycles: [], templates: [],
+    operation_mode: 'machine_only',
+    elements: [
+      segmentAction('person-action', 'L', 2, 'VA', undefined),
+      { ...segmentAction('machine-action', 'B', 5, 'NVA', undefined), actor_kind: 'machine', type: '机器自动' },
+    ],
+  }]);
+  assert.equal(machineStationResult.ct, 5);
+  assert.equal(machineStationResult.rnva, 5, 'legacy machine NVA is reclassified to RNVA');
+  assert.equal(machineStationResult.unratedCount, 1, 'machine actions are excluded from personnel rating counts');
+  assert.deepEqual(machineStationResult.handCount, { L: 1, R: 0, B: 0 }, 'machine主体 is not counted as a hand');
   console.log('Workbench cycle metrics: PASS');
 } finally {
   delete require.cache[require.resolve(output)];

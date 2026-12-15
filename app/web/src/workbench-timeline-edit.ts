@@ -4,10 +4,42 @@ export interface TimelineEditElement {
   start_ms: number;
   dur_s: number;
   hand: string;
+  actor_kind?: 'person' | 'machine';
   cycle_id?: string;
   activity_kind?: string;
   machine_start_ms?: number;
   machine_end_ms?: number;
+}
+
+export interface MachineDescriptionElement {
+  key: string;
+  seq: number;
+  start_ms: number;
+  activity_kind?: string;
+  actor_kind?: 'person' | 'machine';
+  desc?: string;
+  machine_enabled?: boolean;
+  machine_desc?: string;
+}
+
+export function previousMachineDescription(
+  elements: readonly MachineDescriptionElement[],
+  selectedKey: string,
+): string {
+  const ordered = [...elements]
+    .filter((element) => element.activity_kind !== 'periodic')
+    .sort((a, b) => a.start_ms - b.start_ms || a.seq - b.seq);
+  const selectedIndex = ordered.findIndex((element) => element.key === selectedKey);
+  if (selectedIndex < 0) return '';
+
+  for (let index = selectedIndex - 1; index >= 0; index -= 1) {
+    const element = ordered[index];
+    const description = element.actor_kind === 'machine'
+      ? element.desc?.trim()
+      : element.machine_enabled ? element.machine_desc?.trim() : '';
+    if (description) return description;
+  }
+  return '';
 }
 
 export interface RippleShift<T> {
@@ -22,10 +54,11 @@ const endMs = (element: TimelineEditElement) =>
   Math.round(element.start_ms + durationToGrid(element.dur_s, 10) * 1000);
 
 const isCycleAction = (element: TimelineEditElement) =>
-  element.activity_kind !== 'periodic';
+  element.activity_kind !== 'periodic' && element.actor_kind !== 'machine';
 
 const machineIntervalMatchesAction = (element: TimelineEditElement) =>
-  Number.isFinite(element.machine_start_ms)
+  element.actor_kind !== 'machine'
+  && Number.isFinite(element.machine_start_ms)
   && Number(element.machine_start_ms) === element.start_ms
   && Number.isFinite(element.machine_end_ms)
   && Number(element.machine_end_ms) === endMs(element);
@@ -46,7 +79,7 @@ export function shiftMachineIntervalForStartChange<T extends TimelineEditElement
   element: T,
   deltaMs: number,
 ): T {
-  if (!deltaMs) return element;
+  if (!deltaMs || element.actor_kind === 'machine') return element;
   return {
     ...element,
     machine_start_ms: Number.isFinite(element.machine_start_ms)
@@ -151,15 +184,18 @@ export function rippleInsert<T extends TimelineEditElement>(
   anchorKey: string,
   inserted: T,
   cycleEndMs?: number,
+  includeMachineActions = false,
 ): { elements: T[]; shiftedCount: number } | null {
   const anchor = elements.find((element) => element.key === anchorKey);
-  if (!anchor || !isCycleAction(anchor)) return null;
+  const isInsertAction = (element: T) => isCycleAction(element)
+    || (includeMachineActions && element.activity_kind !== 'periodic' && element.actor_kind === 'machine');
+  if (!anchor || !isInsertAction(anchor)) return null;
   const insertAtMs = endMs(anchor);
   const deltaMs = endMs(inserted) - inserted.start_ms;
   if (deltaMs <= 0) return null;
 
   const shifted = elements.map((element) => {
-    if (element.key === anchorKey || !isCycleAction(element)
+    if (element.key === anchorKey || !isInsertAction(element)
       || element.cycle_id !== anchor.cycle_id || element.start_ms < insertAtMs) {
       return element;
     }
@@ -167,7 +203,7 @@ export function rippleInsert<T extends TimelineEditElement>(
   });
   const result = [...shifted, inserted];
   if (cycleEndMs != null && result.some((element) =>
-    isCycleAction(element) && element.cycle_id === anchor.cycle_id && endMs(element) > cycleEndMs)) {
+    isInsertAction(element) && element.cycle_id === anchor.cycle_id && endMs(element) > cycleEndMs)) {
     return null;
   }
   return {

@@ -5,6 +5,8 @@ date: 2026-12-10
 supersedes: 2026-12-10-line-balance-inline-wct-ui.md
 ---
 
+> 2026-12-11 适用范围澄清：独立设备主体 `actor_kind=machine` 以设备单件时间参与工位 CT 上限；人员动作附属设备区间仍不计入 CT。其工位 CT 口径见[独立设备主体与工位节拍决策](./2026-12-11-independent-machine-actor-cycle-time.md)。
+
 已被 [2026-12-10-line-balance-row-ct-cumulative.md](./2026-12-10-line-balance-row-ct-cumulative.md) 替代：计划分配表 CT 改为同一工位 Code 下按可见行序逐行累计。
 
 ## 目标

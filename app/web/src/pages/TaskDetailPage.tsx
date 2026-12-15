@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, ApiError, type Improvement, type LineAnalysis, type LineBalancePlanBundle, type Station, type TaskDetail, type TaskMember, type TaskMemberCandidate, type TaskStationCandidate, type TaskStationLink } from '../api';
+import { api, ApiError, STATION_OPERATION_MODE_LABELS, type Improvement, type LineAnalysis, type LineBalancePlanBundle, type Station, type StationOperationMode, type TaskDetail, type TaskMember, type TaskMemberCandidate, type TaskStationCandidate, type TaskStationLink } from '../api';
 import { useAuth } from '../auth';
 import BatchExportDialog from '../components/BatchExportDialog';
 import CreateStationWizard from '../components/CreateStationWizard';
@@ -64,12 +64,16 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
   const [stationCandidates, setStationCandidates] = useState<TaskStationCandidate[]>([]);
   const [stationCandidatesLoading, setStationCandidatesLoading] = useState(false);
   const [stationCandidatesError, setStationCandidatesError] = useState<string | null>(null);
+  const [pendingOperationModes, setPendingOperationModes] = useState<Record<string, StationOperationMode>>({});
+  const [operationModeErrors, setOperationModeErrors] = useState<Record<string, string>>({});
 
   const loadDetail = useCallback(async () => {
     setError(null);
     try {
       const next = await api.taskDetail(taskId);
       setDetail(next);
+      setPendingOperationModes({});
+      setOperationModeErrors({});
       setCurrentTaskId(taskId);
       return next;
     } catch (err) {
@@ -410,6 +414,28 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
     }
   };
 
+  const updateStationOperationMode = async (
+    stationId: string,
+    bolVersion: number,
+    operationMode: StationOperationMode,
+  ) => {
+    if (busy) return;
+    setBusy(true);
+    setOperationModeErrors((current) => ({ ...current, [stationId]: '' }));
+    setError(null);
+    setMessage(null);
+    try {
+      const result = await api.updateTaskStationOperationMode(taskId, stationId, bolVersion, operationMode);
+      setMessage(`工位 ${stationId} 已设为${STATION_OPERATION_MODE_LABELS[operationMode]}；CT=${result.ct}s。`);
+      await loadDetail();
+    } catch (err) {
+      const message = err instanceof ApiError ? err.message : (err as Error).message;
+      setOperationModeErrors((current) => ({ ...current, [stationId]: message }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (!detail) {
     return (
       <section className="task-page">
@@ -562,6 +588,7 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
               const station = stationMap.get(link.station_id);
               const itemProgress = progress[link.station_id];
               const activeMember = link.membership_status === 'active';
+              const pendingMode = pendingOperationModes[link.station_id] ?? link.operation_mode ?? 'person_only';
               return (
                 <article className={`task-station-card${activeMember ? '' : ' withdrawn'}`} key={link.station_id}>
                   <div className="task-station-main">
@@ -598,6 +625,42 @@ export default function TaskDetailPage({ taskId, stations, company, region }: Pr
                                 : null}
                           </span>
                         ))}
+                      </div>
+                    )}
+                    {activeMember && (
+                      <div className="task-operation-mode">
+                        <label>
+                          <span>作业模式</span>
+                          <select
+                            aria-label={`${link.station_code_snapshot || link.station_id} 作业模式`}
+                            value={pendingMode}
+                            disabled={!canOperateTask || !['draft', 'active'].includes(detail.status) || busy}
+                            onChange={(event) => {
+                              setPendingOperationModes((current) => ({
+                                ...current,
+                                [link.station_id]: event.target.value as StationOperationMode,
+                              }));
+                              setOperationModeErrors((current) => ({ ...current, [link.station_id]: '' }));
+                            }}>
+                            {Object.entries(STATION_OPERATION_MODE_LABELS).map(([value, label]) => (
+                              <option key={value} value={value}>{label}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={!canOperateTask || !['draft', 'active'].includes(detail.status) || busy
+                            || pendingMode === (link.operation_mode ?? 'person_only')}
+                          onClick={() => void updateStationOperationMode(link.station_id, link.bol_version, pendingMode)}>
+                          应用
+                        </button>
+                        <span className="muted">
+                          纯设备按设备 CT；纯人工/人机联合按人工动作与等待计 CT。
+                        </span>
+                        {operationModeErrors[link.station_id] && (
+                          <span className="task-error-inline" role="alert">{operationModeErrors[link.station_id]}</span>
+                        )}
                       </div>
                     )}
                   </div>

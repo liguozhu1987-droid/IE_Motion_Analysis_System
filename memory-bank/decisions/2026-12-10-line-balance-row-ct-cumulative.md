@@ -5,6 +5,8 @@ date: 2026-12-10
 supersedes: 2026-12-10-line-balance-station-ct-display.md
 ---
 
+> 2026-12-11 适用范围补充：本文件排除 Machine 的规则仅指人员动作附属设备区间；独立设备主体来源行按[独立设备主体与工位节拍决策](./2026-12-11-independent-machine-actor-cycle-time.md)计入工位 CT 累计显示。
+
 ## 目标
 
 让作业分配表中的 CT 反映同一工位 Code 下按当前表格行序逐项累计的时间。

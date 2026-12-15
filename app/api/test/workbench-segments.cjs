@@ -107,6 +107,7 @@ async function createTask(token, lineId, stationId, name) {
   const created = await request('POST', '/tasks', token, {
     line_id: lineId,
     name,
+    no_project: true,
     period_start: new Date().toISOString().slice(0, 10),
     period_end: new Date().toISOString().slice(0, 10),
     round_type: 'baseline',

@@ -1,25 +1,94 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, ApiError, type BenefitParamsLine, type CompareResult, type DecompositionTask } from '../api';
+import { api, ApiError, type CompareResult, type DecompositionTask } from '../api';
 import { useAuth } from '../auth';
 import AiCallBanner from '../components/AiCallBanner';
 import SelectMenu from '../components/SelectMenu';
 import { getCurrentTaskId, taskRouteHref } from '../taskContext';
+import '../styles/station-comparison-yamazumi.css';
+
+const seconds = (value: number) => `${Number(value || 0).toFixed(1)}s`;
+
+function StationYamazumi({ data }: { data: CompareResult }) {
+  const maxCt = Math.max(data.prev.ct, data.curr.ct, 1);
+  const sides = [
+    { key: 'prev', label: `改善前 v${data.prev.version}`, metrics: data.prev.metrics },
+    { key: 'curr', label: `改善后 v${data.curr.version}`, metrics: data.curr.metrics },
+  ];
+  const parts = [
+    { key: 'va', label: 'VA', className: 'station-yamazumi-va' },
+    { key: 'rnva', label: 'RNVA', className: 'station-yamazumi-rnva' },
+    { key: 'nva', label: 'NVA', className: 'station-yamazumi-nva' },
+  ] as const;
+
+  return (
+    <section className="card station-yamazumi" aria-labelledby="station-yamazumi-heading">
+      <div className="station-yamazumi-head">
+        <h3 id="station-yamazumi-heading">工位山积图（改善前 / 后）</h3>
+        <div className="station-yamazumi-legend" aria-label="时间类别">
+          {parts.map((part) => <span key={part.key}><i className={part.className} aria-hidden="true" />{part.label}</span>)}
+        </div>
+      </div>
+      <figure aria-describedby="station-yamazumi-caption">
+        <figcaption id="station-yamazumi-caption" className="muted">
+          同一 CT 刻度；柱段表示 VA、RNVA、NVA 标准工时。
+        </figcaption>
+        <div className="station-yamazumi-plot" role="img" aria-label={`改善前 CT ${seconds(data.prev.ct)}，改善后 CT ${seconds(data.curr.ct)}；各柱堆叠显示 VA、RNVA、NVA`}>
+          <div className="station-yamazumi-axis" aria-hidden="true">
+            <span>{seconds(maxCt)}</span><span>0s</span>
+          </div>
+          <div className="station-yamazumi-columns" aria-hidden="true">
+            {sides.map((side) => (
+              <div className="station-yamazumi-column" key={side.key}>
+                <strong>{seconds(side.metrics.ct)}</strong>
+                <div className="station-yamazumi-track">
+                  <div className="station-yamazumi-bar" style={{ height: `${side.metrics.ct / maxCt * 100}%` }}>
+                    {parts.map((part) => (
+                      <span
+                        key={part.key}
+                        className={part.className}
+                        style={{ height: `${side.metrics.ct > 0 ? Math.max(0, side.metrics[part.key] / side.metrics.ct * 100) : 0}%` }}
+                        title={`${part.label} ${seconds(side.metrics[part.key])}`}
+                      />
+                    ))}
+                  </div>
+                </div>
+                <span>{side.label}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </figure>
+      <div className="station-yamazumi-table-wrap" role="region" aria-labelledby="station-yamazumi-table-caption" tabIndex={0}>
+        <table>
+          <caption id="station-yamazumi-table-caption">改善前后工位 CT 构成（秒）</caption>
+          <thead>
+            <tr><th scope="col">项目</th>{sides.map((side) => <th scope="col" key={side.key}>{side.label}</th>)}</tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">CT</th>{sides.map((side) => <td key={side.key}>{seconds(side.metrics.ct)}</td>)}</tr>
+            {parts.map((part) => (
+              <tr key={part.key}>
+                <th scope="row">{part.label}</th>
+                {sides.map((side) => <td key={side.key}>{seconds(side.metrics[part.key])}</td>)}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
 
 /**
- * 改善前后对比 + 收益参数设置（v3.0：benefit-params 按线 lines[] 整体读写）。
- * 保存策略：先拉全量 lines → 替换/追加本线条目 → 整体 POST（后端为整体替换语义）。
+ * 单工位改善前后 CT 与要素对比；货币收益仅在任务级产线场景计算。
  * Phase 3 #107：可选对比任务上下文（compare?task_id=）；不传时行为逐字不变。
  */
 export default function ComparePage({ stationId, taskId: initialTaskId }: { stationId: string; taskId?: string }) {
-  const { can, user } = useAuth();
+  const { can } = useAuth();
   const [data, setData] = useState<CompareResult | null>(null);
   const [needsRetest, setNeedsRetest] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [lineId, setLineId] = useState('');
-  const [form, setForm] = useState({ rate: '', output: '', realization: '' });
-  const [configured, setConfigured] = useState<BenefitParamsLine | null>(null);
   const [interp, setInterp] = useState<{ interpretation: string; regressionWarnings: string[]; generated_by: string } | null>(null);
   /** AI 解读进行态（独立于共享 busy，只控制本按钮文案） */
   const [interpBusy, setInterpBusy] = useState(false);
@@ -31,8 +100,6 @@ export default function ComparePage({ stationId, taskId: initialTaskId }: { stat
   const [availableLines, setAvailableLines] = useState<NonNullable<CompareResult['available_lines']>>([]);
   /** 跨线/混合版本/无复测等来源线阻断：单独展示，不落到“只有 v1”空态 */
   const [blocked, setBlocked] = useState<{ code?: string; message: string } | null>(null);
-
-  const canSaveParams = can('settings:benefit-write');
 
   useEffect(() => {
     setTaskId(initialTaskId ?? getCurrentTaskId());
@@ -50,18 +117,9 @@ export default function ComparePage({ stationId, taskId: initialTaskId }: { stat
     try {
       const res = await api.compare(stationId, undefined, undefined, taskId || undefined, source || undefined);
       setData(res);
-      setLineId(res.station.line_id);
       setNeedsRetest(false);
       setBlocked(null);
       setAvailableLines(res.available_lines ?? []);
-      const p = await api.benefitParams();
-      const entry = p.lines.find((l) => l.line_id === res.station.line_id) ?? null;
-      setConfigured(entry);
-      setForm(entry ? {
-        rate: String(entry.rate_yuan_per_hour),
-        output: String(entry.daily_output),
-        realization: String(entry.land_rate),
-      } : { rate: '', output: '', realization: '' });
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         const code = err.code;
@@ -101,41 +159,6 @@ export default function ComparePage({ stationId, taskId: initialTaskId }: { stat
       setError((err as Error).message);
     } finally {
       setInterpBusy(false);
-    }
-  };
-
-  const saveParams = async () => {
-    if (!lineId) return;
-    const rate = Number(form.rate);
-    const output = Number(form.output);
-    const realization = Number(form.realization);
-    if (!Number.isFinite(rate) || rate < 10 || rate > 500
-      || !Number.isFinite(output) || output < 1 || output > 100000
-      || !Number.isFinite(realization) || realization <= 0 || realization > 1) {
-      setError('请填写有效参数：费率 10–500 元/工时、日产量 1–100000 件、落地率大于 0 且不超过 1。');
-      return;
-    }
-    setBusy(true); setError(null);
-    try {
-      const current = await api.benefitParams();
-      const next: BenefitParamsLine = {
-        line_id: lineId,
-        rate_yuan_per_hour: rate,
-        daily_output: output,
-        land_rate: realization,
-        configured_by: user?.displayName || user?.username || 'IE主管',
-        configured_at: new Date().toISOString().slice(0, 10),
-      };
-      const others = current.lines.filter((l) => l.line_id !== lineId);
-      const res = await api.saveBenefitParams([...others, next]);
-      setConfigured(res.lines.find((l) => l.line_id === lineId) ?? next);
-      setMsg('收益参数已保存（按线一条，公式固定；其他产线参数不受影响）');
-      await load();
-    } catch (err) {
-      if (err instanceof ApiError && err.hint) setError(`${err.message}（${err.hint}）`);
-      else setError((err as Error).message);
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -216,12 +239,12 @@ export default function ComparePage({ stationId, taskId: initialTaskId }: { stat
         <h1>{data.station.name} · 改善前后对比</h1>
         <span className="sub mono">{data.station.station_code ?? data.station.station_id} · v{data.prev.version} → v{data.curr.version} · {data.station.line_id} · {lineLabel}</span>
         <span className="tag t-blue">第 5 步 / 5</span>
-        <span className="muted" style={{ fontSize: 12 }}>产出：同来源线前后验证 / 收益 · 闭环完成</span>
+        <span className="muted" style={{ fontSize: 12 }}>本站 CT 与要素对比；收益仅在任务级产线场景计算</span>
         <div className="spacer" />
         {taskId && <a className="btn sm" href={`#/task-compare/${encodeURIComponent(taskId)}`}>查看任务产线场景</a>}
         <a className="btn sm" href={taskRouteHref(`#/cases/${encodeURIComponent(stationId)}`, taskId)}>回改善闭环</a>
         <button className="btn" onClick={() => window.print()}>打印 / 导出PDF</button>
-        {can('compare:read') && <button className="btn primary" disabled={busy || interpBusy} onClick={runInterpret}>{interpBusy ? '解读中…' : 'AI 解读差异'}</button>}
+        {can('compare:read') && <button className="btn primary" disabled={interpBusy} onClick={runInterpret}>{interpBusy ? '解读中…' : 'AI 解读差异'}</button>}
       </div>
 
       {/* v3.67：来源线选择（AI 与手工分开对比；默认自动选同线最近两版） */}
@@ -253,53 +276,11 @@ export default function ComparePage({ stationId, taskId: initialTaskId }: { stat
         <div className="metric"><div className="v">v{data.curr.version}</div><div className="l">改善后 CT {data.curr.ct}s</div></div>
         <div className="metric"><div className={`v ${delta > 0 ? 'teal' : 'red'}`}>{delta > 0 ? '−' : '+'}{Math.abs(delta)}s</div><div className="l">单件节省（{deltaPct}%）</div></div>
         <div className="metric"><div className="v amber">{data.pairing_rate}%</div><div className="l">要素配对率</div></div>
-        <div className="metric">
-          <div className={`v ${data.benefit ? 'teal' : 'red'}`}>
-            {data.benefit ? `¥${data.benefit.annual_yuan.toLocaleString()}` : '未配置'}
-          </div>
-          <div className="l">年化收益（估算）</div>
-        </div>
       </div>
 
       {data.warnings.length > 0 && <div className="note">{data.warnings.join('；')}</div>}
 
-      <div className="split" style={{ marginBottom: 14 }}>
-        <div className="card">
-          <h3>收益估算（一行公式）</h3>
-          {data.benefit ? (
-            <>
-              <div className="mono" style={{ background: '#f7f9fc', padding: 10, borderRadius: 8 }}>
-                年化收益 = 节省秒数({data.benefit.saved_s_per_unit}) × 日产量({data.benefit.daily_output}) × 365 × 费率({data.benefit.rate_yuan_per_hour}元/工时) ÷ 3600 × 落地率({data.benefit.realization_rate})
-                <br />= <b>¥{data.benefit.annual_yuan.toLocaleString()}/年</b>
-              </div>
-              <div className="muted" style={{ marginTop: 8 }}>参数配置人：{data.benefit.configured_by ?? '—'} · {data.benefit.configured_at ?? ''}（IE主管一次性写入，公式固定）</div>
-            </>
-          ) : (
-            <div className="law"><b>参数未配置，不计算收益（不猜默认值）。</b>请在右侧填写综合费率与日产量。</div>
-          )}
-        </div>
-
-        <div className="card no-print">
-          <div className="row" style={{ justifyContent: 'space-between' }}>
-            <h3 style={{ margin: 0 }}>收益参数（线级：{lineId}）</h3>
-            {canSaveParams && <a className="btn sm ghost" href="#/settings">全部产线 →</a>}
-          </div>
-          <form className="form" aria-label="收益参数配置" onSubmit={(event) => {
-            event.preventDefault();
-            void saveParams();
-          }}>
-            <div className="field"><label htmlFor="compare-rate">综合费率（元/工时，10~500，必填）</label><input id="compare-rate" name="rate" type="number" min="10" max="500" step="any" required value={form.rate} onChange={(e) => setForm({ ...form, rate: e.target.value })} /></div>
-            <div className="field"><label htmlFor="compare-output">日产量（件/日，1~100000，必填）</label><input id="compare-output" name="daily-output" type="number" min="1" max="100000" step="1" required value={form.output} onChange={(e) => setForm({ ...form, output: e.target.value })} /></div>
-            <div className="field"><label htmlFor="compare-realization">落地率（0~1，按已确认口径填写，必填）</label><input id="compare-realization" name="realization-rate" type="number" min="0.01" max="1" step="0.01" required value={form.realization} onChange={(e) => setForm({ ...form, realization: e.target.value })} /></div>
-            {canSaveParams ? (
-              <button type="submit" className="btn primary" disabled={busy}>保存参数</button>
-            ) : (
-              <div className="muted">当前角色无参数保存权限（settings:benefit-write）</div>
-            )}
-            {configured && <div className="muted">当前生效：{configured.rate_yuan_per_hour}元/h · {configured.daily_output}件/日 · {configured.land_rate}</div>}
-          </form>
-        </div>
-      </div>
+      <StationYamazumi data={data} />
 
       <div className="card" style={{ marginBottom: 14 }}>
         <h3>前后要素对比（{data.pairs.length} 组配对）</h3>
@@ -348,7 +329,7 @@ export default function ComparePage({ stationId, taskId: initialTaskId }: { stat
           </tbody>
         </table>
         <div className="muted" style={{ marginTop: 8 }}>
-           ΔCT口径：工位级 CT 差为权威口径（CT=Σ生效且非异常要素ST）；要素级做归因。收益=节省秒数×日产量×365×费率÷3600×落地率，仅为估算，不进财务口径。
+          ΔCT 为本站 CT 差（CT=Σ生效且非异常要素 ST）；本页不计算单工位货币收益。任务级收益按全线改善前后瓶颈 CT 差、工厂小时费率和任务项目下一自然年 CBCO Volume 计算。
         </div>
       </div>
 

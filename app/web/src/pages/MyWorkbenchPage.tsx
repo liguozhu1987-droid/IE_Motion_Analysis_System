@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { api, ApiError, type LineSummaryRow, type TaskStationCandidate, type WorkbenchDigestPreference, type WorkbenchResponse, type WorkbenchTask, type WorkbenchTodo } from '../api';
+import { api, ApiError, type LineSummaryRow, type TaskStationCandidate, type WorkbenchDigestPreference, type WorkbenchResponse, type WorkbenchTask } from '../api';
 import { useAuth } from '../auth';
 import SelectMenu from '../components/SelectMenu';
 import { setCurrentTaskId } from '../taskContext';
@@ -9,6 +9,8 @@ interface Props {
 }
 
 type CmcLine = Awaited<ReturnType<typeof api.cmc.lines>>[number];
+type CmcProject = Awaited<ReturnType<typeof api.cmc.lineProjects>>[number];
+const NO_PROJECT_SELECTION = '__no_project__';
 
 const STATUS_LABEL: Record<string, string> = {
   draft: '草稿',
@@ -40,6 +42,10 @@ export default function MyWorkbenchPage({ lines }: Props) {
   const [cmcLines, setCmcLines] = useState<CmcLine[]>([]);
   const [lineLoading, setLineLoading] = useState(false);
   const [lineLoadError, setLineLoadError] = useState<string | null>(null);
+  const [lineProjects, setLineProjects] = useState<CmcProject[]>([]);
+  const [projectSelection, setProjectSelection] = useState('');
+  const [projectLoading, setProjectLoading] = useState(false);
+  const [projectLoadError, setProjectLoadError] = useState<string | null>(null);
   const [lineStations, setLineStations] = useState<TaskStationCandidate[]>([]);
   const [stationLoading, setStationLoading] = useState(false);
   const [stationLoadError, setStationLoadError] = useState<string | null>(null);
@@ -55,6 +61,17 @@ export default function MyWorkbenchPage({ lines }: Props) {
       hint: `${line.factory_name} · ${line.process_type}`,
     })),
     [cmcLines],
+  );
+  const projectOptions = useMemo(
+    () => [
+      ...lineProjects.map((project) => ({
+        value: project.program_number,
+        label: `${project.name} (${project.program_number})`,
+        hint: [project.customer, project.phase].filter(Boolean).join(' · '),
+      })),
+      { value: NO_PROJECT_SELECTION, label: '不关联 CMC 项目（不计算年收益）' },
+    ],
+    [lineProjects],
   );
   useEffect(() => {
     const dialog = createDialogRef.current;
@@ -84,6 +101,36 @@ export default function MyWorkbenchPage({ lines }: Props) {
       setLineId(lineOptions[0].value);
     }
   }, [lineId, lineOptions]);
+
+  useEffect(() => {
+    if (!createOpen || !lineId) {
+      setLineProjects([]);
+      setProjectSelection('');
+      setProjectLoading(false);
+      setProjectLoadError(null);
+      return;
+    }
+    const selectedLine = cmcLines.find((line) => line.code === lineId);
+    if (!selectedLine) {
+      setLineProjects([]);
+      setProjectSelection('');
+      setProjectLoading(false);
+      setProjectLoadError(null);
+      return;
+    }
+    let alive = true;
+    setLineProjects([]);
+    setProjectSelection('');
+    setProjectLoading(true);
+    setProjectLoadError(null);
+    api.cmc.lineProjects(selectedLine.cmc_line_id)
+      .then((projects) => { if (alive) setLineProjects(projects); })
+      .catch((err: unknown) => {
+        if (alive) setProjectLoadError(err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => { if (alive) setProjectLoading(false); });
+    return () => { alive = false; };
+  }, [createOpen, lineId, cmcLines]);
 
   useEffect(() => {
     if (!createOpen || !lineId) {
@@ -137,17 +184,13 @@ export default function MyWorkbenchPage({ lines }: Props) {
 
   const lineNames = useMemo(() => new Map(lines.map((line) => [line.line_id, line.line_name])), [lines]);
   const totalPages = Math.max(1, Math.ceil((result?.total ?? 0) / PAGE_SIZE));
-  const recentTodoWindowMs = 2 * 24 * 60 * 60 * 1000;
-  const recentTodoTasks = (result?.items ?? [])
-    .filter((task) => {
-      const createdAt = Date.parse(String(task.created_at ?? ''));
-      return Number.isFinite(createdAt) && createdAt >= Date.now() - recentTodoWindowMs;
-    })
-    .sort((a, b) => Date.parse(String(b.created_at)) - Date.parse(String(a.created_at)));
-  const todos = recentTodoTasks
-    .flatMap((task) => task.todo_items.map((todo) => ({ task, todo })))
-    .filter((item, index, all) => all.findIndex((candidate) =>
-      candidate.task.task_id === item.task.task_id) === index)
+  const activityTime = (task: WorkbenchTask) => {
+    const timestamp = Date.parse(String(task.last_activity_at ?? task.created_at ?? ''));
+    return Number.isFinite(timestamp) ? timestamp : 0;
+  };
+  const priorityTasks = (result?.items ?? [])
+    .filter((task) => task.status === 'active' || task.status === 'draft')
+    .sort((a, b) => activityTime(b) - activityTime(a))
     .slice(0, 2);
 
   const submitSearch = (event: FormEvent<HTMLFormElement>) => {
@@ -168,7 +211,17 @@ export default function MyWorkbenchPage({ lines }: Props) {
   const createTask = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!taskName.trim() || !lineOptions.some((option) => option.value === lineId)
-      || lineLoading || lineLoadError || stationLoading || stationLoadError || createBusy) return;
+      || lineLoading || lineLoadError || projectLoading || projectLoadError
+      || stationLoading || stationLoadError || createBusy) return;
+    if (!projectSelection) {
+      setCreateError('请选择该产线的 CMC 项目号，或明确选择无项目任务');
+      return;
+    }
+    if (projectSelection !== NO_PROJECT_SELECTION
+      && !lineProjects.some((project) => project.program_number === projectSelection)) {
+      setCreateError('所选项目已不在该产线的项目清单中，请重新选择');
+      return;
+    }
     if (periodStart && periodEnd && periodStart > periodEnd) {
       setCreateError('观测时间段起始日不能晚于结束日');
       return;
@@ -176,9 +229,13 @@ export default function MyWorkbenchPage({ lines }: Props) {
     setCreateBusy(true);
     setCreateError(null);
     try {
+      const projectBinding = projectSelection === NO_PROJECT_SELECTION
+        ? { no_project: true as const }
+        : { no_project: false as const, project_no_snapshot: projectSelection };
       const created = await api.createTask({
         line_id: lineId,
         name: taskName.trim(),
+        ...projectBinding,
         period_start: periodStart || undefined,
         period_end: periodEnd || undefined,
         station_ids: [...stationIds],
@@ -211,12 +268,6 @@ export default function MyWorkbenchPage({ lines }: Props) {
     if (task.is_legacy) return '历史归集';
     return task.member_role === 'operator' ? '参与者' : '查看者';
   };
-
-  const todoLink = (task: WorkbenchTask, todo: WorkbenchTodo) => (
-    <a className="btn primary sm" href={`#/tasks/${encodeURIComponent(task.task_id)}`} key={`${task.task_id}:${todo.kind}`}>
-      打开任务
-    </a>
-  );
 
   return (
     <section className="my-workbench">
@@ -302,20 +353,26 @@ export default function MyWorkbenchPage({ lines }: Props) {
           <>
             <div className="my-workbench-todo-list">
               <div className="my-workbench-section-title">
-                <h2>优先处理</h2><span className="muted">最近 2 天 · 最多 2 项</span>
+                <h2>优先处理</h2><span className="muted">按最近编辑排序 · 最多 2 项</span>
               </div>
-              {todos.length === 0 ? (
-                <div className="task-empty">最近 2 天没有待处理任务，可在下方任务列表查看完整进展。</div>
-              ) : todos.map(({ task, todo }) => (
-                <article className="my-workbench-todo" key={`${task.task_id}:${todo.kind}`}>
-                  <div>
-                    <a href={`#/tasks/${encodeURIComponent(task.task_id)}`}><strong>{task.task_no}</strong> · {task.name}</a>
-                    <span>{todo.label}{todo.count && todo.count > 1 ? ` · ${todo.count} 个工位/事项` : ''}</span>
-                    {todo.due_date && <small>截止：{todo.due_date}</small>}
-                  </div>
-                  {todoLink(task, todo)}
-                </article>
-              ))}
+              {priorityTasks.length === 0 ? (
+                <div className="task-empty">暂无进行中或草稿任务。</div>
+              ) : priorityTasks.map((task) => {
+                const nextTodo = task.todo_items[0];
+                return (
+                  <article className="my-workbench-todo" key={task.task_id}>
+                    <div>
+                      <a href={`#/tasks/${encodeURIComponent(task.task_id)}`}><strong>{task.task_no}</strong> · {task.name}</a>
+                      <span>{nextTodo?.label ?? '最近有更新'}{nextTodo?.count && nextTodo.count > 1 ? ` · ${nextTodo.count} 个工位/事项` : ''}</span>
+                      {nextTodo?.due_date && <small>截止：{nextTodo.due_date}</small>}
+                    </div>
+                    <a className={`btn ${task.todo_items.length ? 'primary' : 'ghost'} sm`}
+                      href={`#/tasks/${encodeURIComponent(task.task_id)}`}>
+                      {task.todo_items.length ? `打开任务（${task.todo_items.length}项待办）` : '查看任务'}
+                    </a>
+                  </article>
+                );
+              })}
             </div>
 
             <div className="my-workbench-task-list">
@@ -394,6 +451,25 @@ export default function MyWorkbenchPage({ lines }: Props) {
               </small>}
             </label>
             <label className="task-field">
+              <span>CMC 项目号 <b aria-hidden="true">*</b></span>
+              <SelectMenu ariaLabel="CMC 项目号（必填）" value={projectSelection} required
+                onChange={(value) => { setProjectSelection(value); setCreateError(null); }}
+                options={projectOptions}
+                disabled={projectLoading || !!projectLoadError || !lineId}
+                error={!!createError && !projectSelection}
+                ariaDescribedBy={projectLoadError ? 'task-project-load-error'
+                  : createError && !projectSelection ? 'task-project-error' : 'task-project-help'}
+                placeholder={projectLoading ? '正在加载产线项目…' : projectLoadError ? '加载失败' : '请选择项目号或无项目'} />
+              {createError && !projectSelection && <small id="task-project-error" className="task-error-inline">{createError}</small>}
+              {projectLoadError ? (
+                <small id="task-project-load-error" className="task-error-inline" role="alert">
+                  加载 CMC 项目失败：{projectLoadError}。请关闭窗口后重试。
+                </small>
+              ) : (
+                <small id="task-project-help" className="muted">新任务固定保存项目号快照；无项目任务将跳过年度收益计算。</small>
+              )}
+            </label>
+            <label className="task-field">
               <span>开始日期</span>
               <input type="date" value={periodStart} onChange={(event) => setPeriodStart(event.target.value)} />
             </label>
@@ -432,7 +508,8 @@ export default function MyWorkbenchPage({ lines }: Props) {
             <div className="task-create-actions">
               <button className="btn" type="button" onClick={() => setCreateOpen(false)}>取消</button>
               <button className="btn primary" type="submit"
-                disabled={createBusy || lineLoading || !!lineLoadError || stationLoading || !!stationLoadError || !taskName.trim()
+                disabled={createBusy || lineLoading || !!lineLoadError || projectLoading || !!projectLoadError
+                  || stationLoading || !!stationLoadError || !taskName.trim()
                   || !lineOptions.some((option) => option.value === lineId)}>
                 {createBusy ? '创建中…' : '创建草稿任务'}
               </button>

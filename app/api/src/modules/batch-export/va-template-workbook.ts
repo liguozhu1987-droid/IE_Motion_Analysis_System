@@ -10,6 +10,7 @@ const ROUTES = new Set(['手指', '手腕', '前臂', '小臂', '大臂', '肩',
 
 export interface VaTemplateAction extends ExportAction {
   measures: string[];
+  machineDurationS?: number;
 }
 
 export interface VaTemplateNote {
@@ -57,6 +58,13 @@ function totalByCategory(actions: VaTemplateAction[], category: string, timeBuck
 function sumBucket(actions: VaTemplateAction[], timeBucket: TimeBucket): number {
   return actions.reduce((sum, action) =>
     sum + (action.timeBucket === timeBucket ? Number(action.durS) || 0 : 0), 0);
+}
+
+function sumMachineTime(actions: VaTemplateAction[]): number {
+  return actions.reduce((sum, action) =>
+    sum + (action.timeBucket === 'machine'
+      ? Number(action.durS) || 0
+      : Number(action.machineDurationS) || 0), 0);
 }
 
 function setFormula(ws: ExcelJS.Worksheet, address: string, formula: string, result: number | string) {
@@ -132,6 +140,10 @@ export async function buildVaTemplateWorkbook(
     const seconds = Number.isFinite(duration) && duration > 0 ? duration : 0;
     const timeColumn: Record<TimeBucket, number> = { manual: 7, machine: 8, walk: 9, wait: 10 };
     if (seconds > 0) ws.getCell(rowNumber, timeColumn[action.timeBucket]).value = seconds;
+    const machineDuration = Number(action.machineDurationS);
+    if (action.timeBucket !== 'machine' && Number.isFinite(machineDuration) && machineDuration > 0) {
+      ws.getCell(rowNumber, 8).value = machineDuration;
+    }
     const category = categoryLabel(action);
     if (category) ws.getCell(rowNumber, 11).value = category;
     if (action.measures.length > 0) {
@@ -162,13 +174,13 @@ export async function buildVaTemplateWorkbook(
   const nva = totalByCategory(model.actions, 'N-VA', 'manual')
     + sumBucket(model.actions, 'walk')
     + totalByCategory(model.actions, 'N-VA', 'wait');
-  const machine = sumBucket(model.actions, 'machine');
+  const machine = sumMachineTime(model.actions);
   const denominator = va + rnva + nva;
   const formulaLastRow = FORMULA_LAST_ROW;
   setFormula(ws, 'G4', `IF(SUM($G$6:$G$${formulaLastRow})=0,"",SUMIF($K$6:$K$${formulaLastRow},"VA",$G$6:$G$${formulaLastRow}))`, va || '');
   setFormula(ws, 'H4', `IF(SUM($G$6:$G$${formulaLastRow})=0,"",SUMIF($K$6:$K$${formulaLastRow},"N-VA but",$G$6:$G$${formulaLastRow})+SUMIF($K$6:$K$${formulaLastRow},"N-VA but",$J$6:$J$${formulaLastRow}))`, rnva || '');
   setFormula(ws, 'I4', `IF(SUM($G$6:$G$${formulaLastRow})=0,"",SUMIF($K$6:$K$${formulaLastRow},"N-VA",$G$6:$G$${formulaLastRow})+SUM($I$6:$I$${formulaLastRow})+SUMIF($K$6:$K$${formulaLastRow},"N-VA",$J$6:$J$${formulaLastRow}))`, nva || '');
-  setFormula(ws, 'J4', `IF(SUM($H$6:$H$${formulaLastRow})=0,"",SUMIF($K$6:$K$${formulaLastRow},"Machine",$H$6:$H$${formulaLastRow}))`, machine || '');
+  setFormula(ws, 'J4', `IF(SUM($H$6:$H$${formulaLastRow})=0,"",SUM($H$6:$H$${formulaLastRow}))`, machine || '');
   setFormula(ws, 'K4', 'IF(SUM($G$4:$I$4)=0,"",$G$4/SUM($G$4:$I$4))', denominator ? va / denominator : '');
   setFormula(ws, 'L4', 'IF(SUM($G$4:$I$4)=0,"",$I$4/SUM($G$4:$I$4))', denominator ? nva / denominator : '');
   setFormula(ws, 'M4', 'IF(SUM($G$4:$I$4)=0,"",$H$4/SUM($G$4:$I$4))', denominator ? rnva / denominator : '');

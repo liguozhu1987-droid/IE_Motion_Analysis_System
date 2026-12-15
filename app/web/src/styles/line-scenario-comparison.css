@@ -113,32 +113,68 @@
 .lsc-summary-card > b { color: var(--steel); font-family: var(--font-mono); font-size: 13px; font-variant-numeric: tabular-nums; }
 .lsc-summary-card > small { color: var(--ink3); font-size: 10.5px; }
 
+.lsc-benefit {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 18px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--steel);
+  border-radius: 6px;
+  background: var(--card);
+}
+.lsc-benefit h2 { margin: 0; font-size: 14px; }
+.lsc-benefit p { margin: 3px 0 0; color: var(--ink3); font-size: 11.5px; }
+.lsc-benefit-result { display: grid; justify-items: end; gap: 2px; min-width: 0; text-align: right; }
+.lsc-benefit-result > strong { color: var(--steel); font-size: 19px; font-variant-numeric: tabular-nums; }
+.lsc-benefit-result > strong small { margin-inline-start: 3px; color: var(--ink3); font-size: 11px; }
+.lsc-benefit-result > span, .lsc-benefit-result > small { color: var(--ink2); font: 10.5px var(--font-mono); overflow-wrap: anywhere; }
+.lsc-benefit-missing { max-width: 360px; color: var(--amber); text-align: right; }
+
 .lsc-composition { display: grid; gap: 9px; }
-.lsc-legend { display: flex; flex-wrap: wrap; gap: 10px; color: var(--ink2); font-size: 11.5px; }
+.lsc-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 14px; color: var(--ink); font-size: 11.5px; font-weight: 650; }
 .lsc-legend span { display: inline-flex; align-items: center; gap: 5px; }
-.lsc-legend i { width: 11px; height: 11px; border-radius: 2px; }
+.lsc-legend i { width: 12px; height: 12px; border: 1px solid color-mix(in srgb, var(--ink3) 45%, transparent); border-radius: 2px; }
 .lsc-va { background: #1676c5; }
 .lsc-rnva { background: #d89a26; }
 .lsc-nva { background: #87949d; }
+.lsc-gap {
+  border: 1px dashed #c62828;
+  background: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, #c62828 35%, transparent) 0 3px,
+    transparent 3px 6px
+  );
+}
 .lsc-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
 .lsc-chart-panel { min-width: 0; margin: 0; padding: 9px; border: 1px solid var(--line); border-radius: 5px; background: var(--card-solid); }
 .lsc-chart-panel figcaption { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; margin-bottom: 8px; }
 .lsc-chart-panel figcaption strong { font-size: 12.5px; }
-.lsc-chart-panel figcaption span { color: var(--ink3); font-size: 10.5px; }
+.lsc-chart-panel figcaption span {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--red) 11%, var(--card-solid));
+  color: var(--red);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+/* 顶部预留 16px 标签带，柱顶 CT 标签不会越出绘图区；底部 29px 为工位标签行 */
 .lsc-chart-plot {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr);
-  gap: 5px;
-  min-block-size: 190px;
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: 6px;
+  min-block-size: 200px;
   padding: 4px 2px 0;
 }
 .lsc-chart-y-axis {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding-block: 0 29px;
-  color: var(--ink3);
-  font: 9.5px var(--font-mono);
+  padding-block: 16px 29px;
+  color: var(--ink2);
+  font: 700 10px var(--font-mono);
   text-align: right;
 }
 .lsc-chart-columns {
@@ -148,38 +184,36 @@
   grid-auto-flow: column;
   gap: 7px;
   min-width: 0;
-  padding: 0 4px 0;
-  border-inline-start: 1px solid var(--line2);
-  border-block-end: 1px solid var(--line2);
-  background:
-    linear-gradient(to bottom, var(--line2) 1px, transparent 1px) 0 0 / 100% 50%,
-    linear-gradient(to bottom, var(--line2) 1px, transparent 1px) 0 0 / 100% 100%;
+  padding: 16px 4px 0;
 }
-/* 刻度区与柱形轨道共用同一几何：铺满容器、底部让出 29px 标签行，保证瓶颈线与柱顶严格重合 */
+/* 刻度区与柱形轨道共用同一几何：顶部 16px、底部 29px 同步让出 */
 .lsc-chart-scale {
   position: absolute;
-  inset: 0 0 29px;
+  inset: 16px 0 29px;
   pointer-events: none;
+}
+.lsc-grid-line {
+  position: absolute;
+  inset-inline: 0;
+  height: 1px;
+  background: var(--line2);
+}
+.lsc-grid-line.is-minor { background: color-mix(in srgb, var(--line2) 45%, transparent); }
+.lsc-grid-axis {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: 1px;
+  background: var(--line2);
 }
 .lsc-bottleneck-line {
   position: absolute;
   z-index: 2;
   inset-inline: 0;
   height: 2px;
-  background: repeating-linear-gradient(to right, #d12f2f 0 6px, transparent 6px 10px);
+  background: repeating-linear-gradient(to right, #b3261e 0 6px, transparent 6px 10px);
   pointer-events: none;
   transform: translateY(50%);
-}
-.lsc-bottleneck-line > span {
-  position: absolute;
-  inset-inline-end: 2px;
-  inset-block-start: 2px;
-  padding: 1px 4px;
-  border-radius: 2px;
-  background: color-mix(in srgb, #d12f2f 10%, var(--card-solid));
-  color: #a31f1f;
-  font: 9px var(--font-mono);
-  white-space: nowrap;
 }
 .lsc-chart-column {
   position: relative;
@@ -190,6 +224,7 @@
   min-width: 0;
 }
 .lsc-column-track {
+  position: relative;
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -205,8 +240,9 @@
   min-height: 2px;
   border-radius: 3px 3px 1px 1px;
   background: var(--stone-100);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink3) 18%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink2) 30%, transparent);
 }
+.lsc-column.is-reused { outline: 1px dashed var(--ink3); outline-offset: 2px; opacity: .88; }
 .lsc-column-actual {
   display: flex;
   flex-direction: column-reverse;
@@ -218,23 +254,41 @@
   display: block;
   min-height: 0;
   width: 100%;
-  border-block-start: 1px dashed #d12f2f;
+  border-block-start: 1px dashed #c62828;
   background: repeating-linear-gradient(
     -45deg,
-    color-mix(in srgb, #d12f2f 18%, transparent) 0 3px,
+    color-mix(in srgb, #c62828 20%, transparent) 0 3px,
     transparent 3px 6px
   );
 }
-.lsc-column.is-reused { outline: 1px dashed var(--ink3); outline-offset: 2px; opacity: .82; }
-.lsc-column-part { display: block; min-height: 0; width: 100%; }
+.lsc-column-part {
+  display: block;
+  min-height: 0;
+  width: 100%;
+  box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 38%, transparent);
+}
 .lsc-column-part.lsc-va { background: #1676c5; }
 .lsc-column-part.lsc-rnva { background: #d89a26; }
 .lsc-column-part.lsc-nva { background: #87949d; }
+/* 柱顶 CT 标签：无底色只显文字，避免遮挡柱形/余量区；深色字 + 轻微白晕保持可读 */
+.lsc-chart-value {
+  position: absolute;
+  left: 50%;
+  z-index: 3;
+  color: var(--steel-700);
+  font: 700 10px/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 0 2px rgba(255, 255, 255, .95), 0 1px 0 rgba(255, 255, 255, .9);
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+.lsc-chart-value.is-bottleneck { color: #b3261e; }
 .lsc-chart-station {
   overflow: hidden;
   max-width: 100%;
-  color: var(--ink2);
-  font: 9.5px var(--font-mono);
+  color: var(--ink);
+  font: 700 10px var(--font-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -246,14 +300,16 @@
   min-width: 0;
   width: 100%;
 }
-.lsc-chart-value {
-  position: absolute;
-  inset-block-start: 0;
+.lsc-reuse-mark {
+  padding: 1px 4px;
+  border: 1px dashed var(--ink3);
+  border-radius: 3px;
+  background: var(--card-solid);
   color: var(--ink2);
-  font: 9.5px var(--font-mono);
+  font-size: 8.5px;
+  line-height: 1.2;
   white-space: nowrap;
 }
-.lsc-reuse-mark { color: var(--ink3); font-size: 8.5px; line-height: 1; white-space: nowrap; }
 
 .lsc-station-table-card { display: grid; gap: 9px; }
 .lsc-table-wrap, .lsc-element-table-wrap {
@@ -329,6 +385,9 @@
   .lsc-page-head, .lsc-section-head { align-items: flex-start; }
   .lsc-page-head { flex-wrap: wrap; }
   .lsc-section-head { flex-direction: column; }
+  .lsc-benefit { align-items: flex-start; flex-direction: column; }
+  .lsc-benefit-result { justify-items: start; text-align: left; }
+  .lsc-benefit-missing { text-align: left; }
   .lsc-version-row { grid-template-columns: minmax(0, 1fr) auto; }
   .lsc-version-row select { grid-column: 1 / -1; }
   .lsc-chart-plot { grid-template-columns: 30px minmax(0, 1fr); min-block-size: 170px; }
@@ -352,6 +411,10 @@
   .lsc-summary-card > strong { font-size: 8pt; line-height: 1.1; }
   .lsc-summary-card > b { font-size: 7.5pt; }
   .lsc-summary-card > small { font-size: 6pt; }
+  .lsc-benefit { padding: 2mm; box-shadow: none; }
+  .lsc-benefit h2 { font-size: 8pt; }
+  .lsc-benefit p, .lsc-benefit-result > span, .lsc-benefit-result > small { font-size: 6pt; }
+  .lsc-benefit-result > strong { font-size: 10pt; }
   .lsc-composition, .lsc-station-table-card { gap: 1mm; padding: 2mm; box-shadow: none; }
   .lsc-section-head h2 { font-size: 8pt; }
   .lsc-section-head p, .lsc-legend { font-size: 6pt; }
@@ -362,12 +425,15 @@
   .lsc-chart-plot { grid-template-columns: 8mm minmax(0, 1fr); gap: .8mm; min-block-size: 32mm; padding: 0; }
   .lsc-chart-y-axis { padding-block: 0 5mm; font-size: 5.5pt; }
   .lsc-chart-scale { inset: 0 0 5mm; }
-  .lsc-chart-columns { gap: 1mm; padding-inline: .5mm; overflow: visible; }
+  .lsc-chart-columns { gap: 1mm; padding: 0 .5mm; overflow: visible; }
+  .lsc-grid-line { height: .35mm; }
+  .lsc-grid-axis { width: .35mm; }
   .lsc-bottleneck-line { height: .35mm; background-size: 1.8mm .35mm; }
-  .lsc-bottleneck-line > span { inset-block-start: .3mm; padding: .1mm .6mm; font-size: 5pt; }
   .lsc-chart-column { grid-template-rows: minmax(0, 1fr) 5mm; }
   .lsc-column { width: min(4mm, 72%); border-radius: .6mm .6mm .2mm .2mm; }
   .lsc-chart-station, .lsc-chart-value, .lsc-reuse-mark { font-size: 5.5pt; }
+  .lsc-chart-value { padding: 0; text-shadow: none; }
+  .lsc-chart-panel figcaption span { padding: 0 .6mm; }
   .lsc-table-wrap { overflow: visible; max-block-size: none; }
   .lsc-station-table { width: 100%; min-width: 0; table-layout: fixed; font-size: 5.8pt; line-height: 1.05; }
   .lsc-station-table th:nth-child(1) { width: 8%; }

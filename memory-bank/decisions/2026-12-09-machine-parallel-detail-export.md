@@ -5,6 +5,8 @@ date: 2026-12-09
 supersedes: 2026-12-09-workbench-machine-time.md
 ---
 
+> VA/NVA 与 BOL 主表 Machine 列展示范围已由[新决策](./2026-12-13-machine-time-main-columns.md)更新；本文件关于设备时间不计入人员负荷及人机联合工位 CT 的边界继续有效。
+
 # 设备并行明细展示与工时边界
 
 ## 目标

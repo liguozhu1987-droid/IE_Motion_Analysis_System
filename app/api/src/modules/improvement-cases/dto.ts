@@ -78,6 +78,7 @@ export class UpdateActualsDto {
 }
 
 export class VerifyCaseDto {
+  /** 保留以便人工确认接口对手工提交 CT 返回明确错误。 */
   @IsOptional() @IsNumber() @Min(0) after_ct?: number;
   @IsOptional() @IsString() @Length(0, 256) note?: string;
 }

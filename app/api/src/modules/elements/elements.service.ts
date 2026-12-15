@@ -9,11 +9,12 @@ import { CycleTemplate } from '../../entities/cycle-template.entity';
 import { CycleTemplateElement } from '../../entities/cycle-template-element.entity';
 import { DecompositionTask } from '../../entities/decomposition-task.entity';
 import { DecompositionSegment } from '../../entities/decomposition-segment.entity';
+import { TaskStation } from '../../entities/task-station.entity';
 import { AuditService } from '../../audit/audit.service';
 import { RulesService } from '../../core/rules/rules.service';
 import { StationsService } from '../stations/stations.service';
 import { ElementRepository } from './element.repository';
-import { computeStd, validateSubmission, ValidateInput } from './validation';
+import { computeStd, validateElementsForOperationMode, validateSubmission, ValidateInput } from './validation';
 import { CycleObservationDto, ElementItemDto, SubmitElementsDto, WorkSegmentDto } from './dto';
 import { assertTaskRevisionUnsubmitted } from './task-revision-guard';
 import { ELEMENT_TYPES, HANDS, VA_CLASSES, elementId, taskElementId, round2, round3, stripVaMarker, today } from '../../core/shared/util';
@@ -29,6 +30,7 @@ import {
   requiredCycleSamples,
   type CycleMetrics,
   type CycleSamplePolicy,
+  type StationOperationMode,
 } from './cycle-metrics';
 import { loadCycleTemplateActions } from './cycle-template-actions';
 import { aggregateWorkSegments, type WorkSegmentAggregation } from './segment-metrics';
@@ -200,6 +202,7 @@ export class ElementsService {
     taskId: string | null | undefined,
     user?: AuthUser,
     stationId?: string,
+    operationMode: StationOperationMode | null = null,
   ): Promise<{
     errors: { code: string; message: string; element_seq?: number | null }[];
     warnings: { code: string; message: string }[];
@@ -225,7 +228,7 @@ export class ElementsService {
         cv: segment.cycles.length ? 0 : payload.cv,
         ...policy,
       }, this.defaultVaMap(), this.typeFormats(), typeBucketOf);
-      const cycle = await this.validateCyclePayload(segmentPayload, taskId, user, stationId);
+      const cycle = await this.validateCyclePayload(segmentPayload, taskId, user, stationId, operationMode);
       errors.push(...base.errors.map((error) => ({ ...error, message: `作业段「${segment.segment_name}」：${error.message}` })));
       errors.push(...cycle.errors.map((error) => ({ ...error, message: `作业段「${segment.segment_name}」：${error.message}` })));
       warnings.push(...base.warnings.map((warning) => ({ ...warning, message: `作业段「${segment.segment_name}」：${warning.message}` })));
@@ -238,6 +241,7 @@ export class ElementsService {
         segment_kind: segment.segment_kind,
         include_in_ct: segment.include_in_ct !== false,
         cycles: segment.cycles,
+        operation_mode: operationMode ?? 'person_only',
         elements: segment.elements.map((element) => ({
           ...element,
           std_time: computeStd(
@@ -276,16 +280,38 @@ export class ElementsService {
     return task?.owner_user_id === user.userId;
   }
 
+  private async taskStationOperationMode(
+    taskId: string,
+    stationId: string,
+  ): Promise<StationOperationMode | null> {
+    const link = await this.ds.getRepository(TaskStation).findOne({
+      where: {
+        tenant_id: currentTenantId() ?? 'DEFAULT',
+        task_id: taskId,
+        station_id: stationId,
+      },
+    } as any);
+    if (!link) return null;
+    return link.operation_mode ?? 'person_only';
+  }
+
   private async validateCyclePayload(
     payload: SubmitElementsDto,
     taskId: string | null | undefined,
     user?: AuthUser,
     stationId?: string,
+    operationModeOverride?: StationOperationMode | null,
   ): Promise<{ errors: { code: string; message: string; element_seq?: number | null }[]; warnings: { code: string; message: string }[]; metrics: CycleMetrics | null }> {
     const cycles = payload.cycles ?? [];
     const elements = payload.elements ?? [];
     const errors: { code: string; message: string; element_seq?: number | null }[] = [];
     const warnings: { code: string; message: string }[] = [];
+    const operationMode = operationModeOverride !== undefined ? operationModeOverride : (taskId && stationId
+      ? await this.taskStationOperationMode(taskId, stationId)
+      : null);
+    if (operationMode) {
+      errors.push(...validateElementsForOperationMode(elements, operationMode));
+    }
     for (const element of elements) {
       if (element.activity_kind !== 'periodic') continue;
       const frequencyQty = Number(element.frequency_qty ?? 1);
@@ -395,7 +421,7 @@ export class ElementsService {
       ),
     }));
     const templateActions = await loadCycleTemplateActions(this.ds, cycles as any[]);
-    const metrics = computeCycleMetrics(cycles, metricElements as any[], templateActions);
+    const metrics = computeCycleMetrics(cycles, metricElements as any[], templateActions, operationMode ?? 'person_only');
     const actionAggregation = aggregateCycleElements(metricElements as any[], cycles as any[], templateActions);
     for (const action of actionAggregation.actions) {
       if (action.activity_kind === 'periodic') continue;
@@ -502,10 +528,15 @@ export class ElementsService {
   async validate(stationId: string, payload: SubmitElementsDto, user?: AuthUser) {
     await this.stations.get(stationId); // 工位不存在 → 404
     const taskScope = await this.scope.resolveCurrent(stationId, payload.task_id);
+    const operationMode = taskScope.task_id
+      ? await this.taskStationOperationMode(taskScope.task_id, stationId)
+      : null;
     const segments = this.normalizeSegments(payload);
     if (segments) {
       if (!taskScope.task_id) throw new BadRequestException('多作业段分解必须归属到分解任务');
-      const result = await this.validateSegments(payload, segments, taskScope.task_id, user, stationId);
+      const result = await this.validateSegments(
+        payload, segments, taskScope.task_id, user, stationId, operationMode,
+      );
       return {
         ok: result.errors.length === 0,
         errors: result.errors,
@@ -525,7 +556,9 @@ export class ElementsService {
       high_cv_min_cycles: policy.high_cv_min_cycles,
     };
     const result = validateSubmission(input, this.defaultVaMap(), this.typeFormats(), this.typeBucketResolver());
-    const cycleResult = await this.validateCyclePayload(payload, taskScope.task_id, user, stationId);
+    const cycleResult = await this.validateCyclePayload(
+      payload, taskScope.task_id, user, stationId, operationMode,
+    );
     const errors = [...result.errors, ...cycleResult.errors];
     const warnings = [...result.warnings, ...cycleResult.warnings];
     return { ok: errors.length === 0, errors, warnings, cycle_metrics: cycleResult.metrics };
@@ -591,6 +624,7 @@ export class ElementsService {
     const scope = await this.scope.assertWritable(stationId, taskId ?? payload.task_id, actor);
     if (segments && !scope.task_id) throw new BadRequestException('多作业段分解必须归属到分解任务');
     let version = station.version;
+    let taskOperationMode: StationOperationMode | null = null;
     if (scope.task_id) {
       const member = await this.ds.getRepository('t_task_station').findOne({
         where: { tenant_id: currentTenantId() ?? 'DEFAULT', task_id: scope.task_id, station_id: stationId },
@@ -600,6 +634,8 @@ export class ElementsService {
         ? Number(payload.bol_version)
         : Number(member.bol_version) || station.version;
       const selected = Number(member.bol_version) || station.version;
+      // 作业模式属于任务-工位本身：复测修订同样按工位性质校验，不因版本未成为分析依据而放开
+      taskOperationMode = (member as any).operation_mode ?? 'person_only';
       if (version !== selected) {
         const taskVersions = await this.ds.getRepository(Element).find({
           where: { tenant_id: currentTenantId() ?? 'DEFAULT', task_id: scope.task_id, station_id: stationId } as any,
@@ -627,11 +663,23 @@ export class ElementsService {
       const persistedSegments = await this.ds.getRepository(DecompositionSegment).find({
         where: { segment_id: In(submittedIds) },
       });
-      if (persistedSegments.some((segment) => segment.tenant_id !== (currentTenantId() ?? 'DEFAULT')
+      const tenantId = currentTenantId() ?? 'DEFAULT';
+      /* 跨租户/跨任务/跨工位：真正的 ID 误用，直接拒绝 */
+      if (persistedSegments.some((segment) => segment.tenant_id !== tenantId
         || segment.task_id !== scope.task_id
-        || segment.station_id !== stationId
-        || Number(segment.bol_version) !== version)) {
+        || segment.station_id !== stationId)) {
         throw new ConflictException('作业段 ID 已属于其他任务、工位或版本，请刷新后重试');
+      }
+      /* 同任务同工位但属于其他版本（复测）：客户端本地段清单会残留上一版 ID，
+         若直接落库会按主键覆盖旧段行。这里按目标版本重建段 ID，旧段行原样保留（历史只读）。 */
+      const staleIds = new Set(persistedSegments
+        .filter((segment) => Number(segment.bol_version) !== version)
+        .map((segment) => segment.segment_id));
+      if (staleIds.size) {
+        for (const segment of segments) {
+          if (!staleIds.has(segment.segment_id!)) continue;
+          segment.segment_id = randomUUID();
+        }
       }
     }
 
@@ -647,12 +695,13 @@ export class ElementsService {
     }))) ?? payload.cycles ?? [];
     let segmentMetrics: WorkSegmentAggregation | undefined;
     const cycleResult = segments
-      ? await this.validateSegments(payload, segments, scope.task_id, actor, stationId)
+      ? await this.validateSegments(payload, segments, scope.task_id, actor, stationId, taskOperationMode)
       : await this.validateCyclePayload(
         { ...payload, elements: submittedElements, cycles: submittedCycles },
         scope.task_id,
         actor,
         stationId,
+        taskOperationMode,
       );
     if (segments) {
       segmentMetrics = (cycleResult as Awaited<ReturnType<ElementsService['validateSegments']>>).segment_metrics;
@@ -885,9 +934,21 @@ export class ElementsService {
         .where('e.station_id = :sid AND e.bol_version = :ver AND e.outlier_flag = 0 AND e.tenant_id = :tid',
           { sid: stationId, ver: version, tid: tenantId })
         .getRawOne();
+      const machineOnlyCt = taskOperationMode === 'machine_only'
+        ? computeCycleMetrics([], await mgr.getRepository(Element).find({
+          where: withTask({
+            tenant_id: tenantId,
+            station_id: stationId,
+            bol_version: version,
+            outlier_flag: 0,
+          }, scope),
+        }) as any[], [], taskOperationMode).standard_ct_average
+        : null;
       const ct = submittedCycles.length
         ? Number(segmentMetrics?.standard_ct_average ?? cycleResult.metrics?.standard_ct_average ?? 0)
-        : round2(Number(legacyAgg?.ct ?? 0));
+        : taskOperationMode === 'machine_only'
+          ? Number(machineOnlyCt ?? 0)
+          : round2(Number(legacyAgg?.ct ?? 0));
       await mgr.update(Station, { station_id: stationId, tenant_id: tenantId }, { ct, updated_by: user, updated_at: new Date() });
       if (scope.task_id) {
         await mgr.update('t_task_station',

@@ -48,9 +48,8 @@ type CandidateDraft = Omit<Candidate, 'raw_priority' | 'priority' | 'tier'>;
  * 生成候选建议（不落库——铁律①：IE 确认采纳后才写 t_improvement）。
  * @param analysis   analyzeStation 结果（elements/wastes/metrics）
  * @param ecrsaRules ecrsa_map 规则集 JSON
- * @param dailyOutput 日产量（null=未配置，优先级按频次=1 计算）
  */
-export function buildCandidates(analysis: any, ecrsaRules: any, dailyOutput: number | null): Candidate[] {
+export function buildCandidates(analysis: any, ecrsaRules: any): Candidate[] {
   const byId = new Map<string, any>((analysis.elements ?? []).map((el: any) => [el.element_id, el]));
   const candidates: Candidate[] = [];
   const push = (draft: CandidateDraft) => {
@@ -115,9 +114,8 @@ export function buildCandidates(analysis: any, ecrsaRules: any, dailyOutput: num
     }
   }
 
-  const freqValue = dailyOutput ?? 1;
   for (const candidate of candidates) {
-    candidate.raw_priority = round2((candidate.est_save_s * freqValue) / candidate.difficulty);
+    candidate.raw_priority = round2(candidate.est_save_s / candidate.difficulty);
   }
   const max = candidates.length > 0 ? Math.max(...candidates.map((c) => c.raw_priority), 0.01) : 1;
   for (const candidate of candidates) {

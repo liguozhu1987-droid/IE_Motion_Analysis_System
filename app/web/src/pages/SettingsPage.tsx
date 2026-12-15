@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, ApiError, RULE_META,
-  type AiWasteValidationPolicy, type RuleContent, type RuleSetMeta, type RuleSnapshotEntry,
+  type AiWasteValidationPolicy, type BenefitFactoryOption, type BenefitParamsFactory,
+  type RuleContent, type RuleSetMeta, type RuleSnapshotEntry,
   type WasteEcrsAction, type WasteValidationDisposition,
 } from '../api';
 import { useAuth } from '../auth';
@@ -101,24 +102,56 @@ function readWasteValidationPolicy(value: Record<string, unknown>): AiWasteValid
   };
 }
 
-interface ParamRow {
-  line_id: string;
-  rate: number;
-  output: number;
-  land: number;
-  configured_by?: string;
-  configured_at?: string;
-}
+interface FactoryRateRow extends BenefitParamsFactory, BenefitFactoryOption {}
 
-const toRows = (lines: { line_id: string; rate_yuan_per_hour: number; daily_output: number; land_rate: number; configured_by?: string; configured_at?: string }[]): ParamRow[] =>
-  lines.map((l) => ({
-    line_id: l.line_id, rate: l.rate_yuan_per_hour, output: l.daily_output, land: l.land_rate,
-    configured_by: l.configured_by, configured_at: l.configured_at,
+const isFactoryRateArray = (value: unknown): value is BenefitParamsFactory[] =>
+  Array.isArray(value) && value.every((factory: unknown) =>
+    isRecord(factory)
+    && typeof factory.factory_code === 'string'
+    && (factory.rate_yuan_per_hour === undefined
+      || factory.rate_yuan_per_hour === null
+      || (typeof factory.rate_yuan_per_hour === 'number' && Number.isFinite(factory.rate_yuan_per_hour)))
+    && (factory.configured_by === undefined || factory.configured_by === null || typeof factory.configured_by === 'string')
+    && (factory.configured_at === undefined || factory.configured_at === null || typeof factory.configured_at === 'string'));
+
+const isFactoryOptionArray = (value: unknown): value is BenefitFactoryOption[] =>
+  Array.isArray(value) && value.every((factory: unknown) =>
+    isRecord(factory)
+    && typeof factory.factory_id === 'number'
+    && typeof factory.factory_code === 'string'
+    && typeof factory.factory_name === 'string');
+
+const toFactoryRows = (
+  catalog: BenefitFactoryOption[],
+  configured: BenefitParamsFactory[],
+): FactoryRateRow[] => {
+  const savedFactories = Array.isArray(configured) ? configured : [];
+  const availableFactories = Array.isArray(catalog) ? catalog : [];
+  const saved = new Map(savedFactories.map((factory) => [factory.factory_code.toUpperCase(), factory]));
+  const rows = availableFactories.map((factory) => ({
+    ...factory,
+    rate_yuan_per_hour: saved.get(factory.factory_code.toUpperCase())?.rate_yuan_per_hour ?? null,
+    configured_by: saved.get(factory.factory_code.toUpperCase())?.configured_by,
+    configured_at: saved.get(factory.factory_code.toUpperCase())?.configured_at,
   }));
+  const activeCodes = new Set(availableFactories.map((factory) => factory.factory_code.toUpperCase()));
+  return [
+    ...rows,
+    ...savedFactories.filter((factory) => !activeCodes.has(factory.factory_code.toUpperCase()))
+      .map((factory) => ({
+        factory_id: -1,
+        factory_code: factory.factory_code,
+        factory_name: `${factory.factory_code}（CMC 当前未启用）`,
+        rate_yuan_per_hour: factory.rate_yuan_per_hour,
+        configured_by: factory.configured_by,
+        configured_at: factory.configured_at,
+      })),
+  ];
+};
 
 /**
  * 设置中心（v3.4 · #/settings）：解决信息架构诊断中的"入口埋没"。
- *  - 收益参数：全线参数表格化维护（行内编辑 + 新增产线 + 整体替换保存）；公式固定，参数无默认值。
+ *  - 收益参数：只维护工厂小时费率；年节省工时在任务级产线对比中按年度 Volume 与瓶颈 CT 差计算。
  *  - 规则库：规则集版本/来源总览 + 生效内容查看/编辑 + 发布新版本（发布立即全站生效，可追溯）。
  * 权限：settings:benefit-read/write（收益参数）、rule:read/write（规则库），按权限显示页签与按钮。
  */
@@ -138,19 +171,37 @@ export default function SettingsPage() {
   /* ---------- 收益参数 ---------- */
   const [version, setVersion] = useState('');
   const [source, setSource] = useState('');
-  const [formula, setFormula] = useState('');
-  const [rows, setRows] = useState<ParamRow[]>([]);
+  const [factoryRows, setFactoryRows] = useState<FactoryRateRow[]>([]);
+  const [factoryCatalogError, setFactoryCatalogError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
-  const [rowErrors, setRowErrors] = useState<Record<number, string>>({});
+  const [factoryErrors, setFactoryErrors] = useState<Record<string, string>>({});
+  const [paramsAttempted, setParamsAttempted] = useState(false);
+  const paramsFormRef = useRef<HTMLFormElement>(null);
 
   const loadParams = useCallback(async () => {
     const res = await api.benefitParams();
     setVersion(String(res.version));
     setSource(res.source);
-    setFormula(res.formula);
-    setRows(toRows(res.lines));
+    if (!isFactoryRateArray(res.factories)) {
+      setFactoryRows([]);
+      setFactoryCatalogError('收益参数接口未返回工厂费率数组，请更新并重启 API 后重试。');
+      setDirty(false);
+      setFactoryErrors({});
+      setParamsAttempted(false);
+      return;
+    }
+    try {
+      const catalog = await api.benefitParamFactories();
+      if (!isFactoryOptionArray(catalog)) throw new Error('CMC 工厂目录响应结构无效');
+      setFactoryRows(toFactoryRows(catalog, res.factories));
+      setFactoryCatalogError(null);
+    } catch (err) {
+      setFactoryRows(toFactoryRows([], res.factories));
+      setFactoryCatalogError(`CMC 工厂清单暂不可用：${(err as Error).message}。当前无法新增或确认工厂小时费率。`);
+    }
     setDirty(false);
-    setRowErrors({});
+    setFactoryErrors({});
+    setParamsAttempted(false);
   }, []);
 
   /* ---------- 规则库 ---------- */
@@ -195,53 +246,55 @@ export default function SettingsPage() {
   }, [canRules, code, loadContent]);
 
   /* ---------- 收益参数：校验与保存 ---------- */
-  const patchRow = (index: number, patch: Partial<ParamRow>) => {
-    setRows((prev) => prev.map((r, i) => (i === index ? { ...r, ...patch } : r)));
+  const patchFactoryRate = (factoryCode: string, value: string) => {
+    const rate = value.trim() === '' ? null : Number(value);
+    setFactoryRows((prev) => prev.map((factory) => factory.factory_code === factoryCode
+      ? { ...factory, rate_yuan_per_hour: rate }
+      : factory));
     setDirty(true);
-    const next = { ...rows[index], ...patch };
-    setRowErrors((prev) => {
-      const copy = { ...prev };
-      const err = validateRow(next);
-      if (err) copy[index] = err; else delete copy[index];
-      return copy;
-    });
-  };
-
-  const validateRow = (r: ParamRow): string | null => {
-    if (!r.line_id.trim()) return '产线编码必填（如 L01）';
-    if (!Number.isFinite(r.rate) || r.rate <= 0) return '费率须 > 0（元/工时）';
-    if (!Number.isFinite(r.output) || r.output <= 0) return '日产量须 > 0（件/日）';
-    if (!Number.isFinite(r.land) || r.land <= 0 || r.land > 1) return '落地率须在 0~1 之间（默认 0.7）';
-    return null;
+    if (paramsAttempted) {
+      setFactoryErrors((prev) => {
+        const copy = { ...prev };
+        if (rate !== null && (!Number.isFinite(rate) || rate <= 0)) {
+          copy[factoryCode] = '小时费率须大于 0；留空表示该工厂暂不计算收益';
+        } else {
+          delete copy[factoryCode];
+        }
+        return copy;
+      });
+    }
   };
 
   const saveParams = async () => {
+    setParamsAttempted(true);
     setBusy(true); setError(null); setMsg(null);
-    const errs: Record<number, string> = {};
-    const seen = new Set<string>();
-    rows.forEach((r, i) => {
-      const err = validateRow(r);
-      if (err) errs[i] = err;
-      else if (seen.has(r.line_id.trim())) errs[i] = '产线编码重复';
-      else seen.add(r.line_id.trim());
+    const rateErrs: Record<string, string> = {};
+    factoryRows.forEach((factory) => {
+      const rate = factory.rate_yuan_per_hour;
+      if (rate !== null && (!Number.isFinite(rate) || rate <= 0)) {
+        rateErrs[factory.factory_code] = '小时费率须大于 0；留空表示该工厂暂不计算收益';
+      }
     });
-    setRowErrors(errs);
-    if (Object.keys(errs).length > 0) {
-      setError(`有 ${Object.keys(errs).length} 行参数不合法，已标红（参数无默认值，非法值不会被采用）`);
+    setFactoryErrors(rateErrs);
+    if (Object.keys(rateErrs).length > 0) {
+      setError(`有 ${Object.keys(rateErrs).length} 项工厂费率不合法，请按行内提示修正`);
       setBusy(false);
+      window.requestAnimationFrame(() => {
+        paramsFormRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+      });
       return;
     }
     try {
-      const payload = rows.map((r) => ({
-        line_id: r.line_id.trim(),
-        rate_yuan_per_hour: r.rate,
-        daily_output: Math.round(r.output),
-        land_rate: r.land,
-        configured_by: user?.displayName || user?.username || 'IE主管',
-        configured_at: new Date().toISOString().slice(0, 10),
+      const factoryPayload = factoryRows.map((factory) => ({
+        factory_code: factory.factory_code,
+        rate_yuan_per_hour: factory.rate_yuan_per_hour,
+        ...(factory.rate_yuan_per_hour === null ? {} : {
+          configured_by: user?.displayName || user?.username || 'IE主管',
+          configured_at: new Date().toISOString().slice(0, 10),
+        }),
       }));
-      const res = await api.saveBenefitParams(payload);
-      setMsg(`已发布参数版本（${res.rule_set_id}）：${payload.length} 条产线参数即刻生效`);
+      const res = await api.saveBenefitParams({ factories: factoryPayload });
+      setMsg(`已发布参数版本（${res.rule_set_id}）：${factoryPayload.filter((item) => item.rate_yuan_per_hour !== null).length} 个工厂小时费率即刻生效`);
       await loadParams();
     } catch (err) {
       if (err instanceof ApiError && err.hint) setError(`${err.message}（${err.hint}）`);
@@ -249,17 +302,6 @@ export default function SettingsPage() {
     } finally {
       setBusy(false);
     }
-  };
-
-  const addRow = () => {
-    const used = new Set(rows.map((r) => r.line_id));
-    let candidate = '';
-    for (let i = 1; i <= 99; i += 1) {
-      const id = `L${String(i).padStart(2, '0')}`;
-      if (!used.has(id)) { candidate = id; break; }
-    }
-    setRows((prev) => [...prev, { line_id: candidate, rate: 45, output: 1200, land: 0.7 }]);
-    setDirty(true);
   };
 
   /* ---------- 规则库：发布 ---------- */
@@ -358,7 +400,7 @@ export default function SettingsPage() {
   const activeSets = useMemo(() => sets.filter((s) => s.is_active === 1), [sets]);
 
   const tabs = [
-    canParams && { key: 'params' as const, label: '收益参数', hint: '全线费率/日产量/落地率' },
+    canParams && { key: 'params' as const, label: '收益参数', hint: '工厂小时费率' },
     canRules && { key: 'rules' as const, label: '规则库', hint: '查看与发布生效规则' },
   ].filter(Boolean) as { key: 'params' | 'rules'; label: string; hint: string }[];
 
@@ -369,8 +411,8 @@ export default function SettingsPage() {
         <span className="sub">收益参数与规则库的唯一入口（发布即生效、版本可追溯；公式与口径由规则集统一管理）</span>
       </div>
 
-      {error && <div className="error-banner">{error}</div>}
-      {msg && <div className="success-banner">{msg}</div>}
+      {error && <div className="error-banner" role="alert">{error}</div>}
+      {msg && <div className="success-banner" role="status">{msg}</div>}
 
       <div className="set-tabs no-print">
         {tabs.map((t) => (
@@ -382,78 +424,99 @@ export default function SettingsPage() {
 
       {tab === 'params' && canParams && (
         <>
-          <div className="card">
-            <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
-              <div>
-                <h3 style={{ margin: 0 }}>收益参数（按产线一条）</h3>
-                <p className="muted" style={{ margin: '2px 0 0' }}>
-                  公式固定：年化收益 = 节省秒数 × 日产量 × 365 × 费率 ÷ 3600 × 落地率。
-                  <b>未配置的产线不计算收益（不猜默认值）</b>。当前版本 {version || '—'}（来源 {source || '—'}）。
-                </p>
-              </div>
-              <div className="row">
-                {canParamsWrite && <button className="btn sm" onClick={addRow}>+ 新增产线</button>}
-                {canParamsWrite && (
-                  <button className="btn primary sm" disabled={busy || !dirty} onClick={() => void saveParams()}>
-                    {busy ? '保存中…' : dirty ? '保存并发布' : '无改动'}
-                  </button>
-                )}
-                <button className="btn sm" disabled={busy || !dirty} onClick={() => void loadParams()}>撤销</button>
-              </div>
-            </div>
-
-            <div className="table-scroll" style={{ marginTop: 10 }}>
-              <table>
-                <thead>
-                  <tr>
-                    <th style={{ width: 130 }}>产线</th>
-                    <th style={{ width: 150 }}>费率（元/工时）</th>
-                    <th style={{ width: 150 }}>日产量（件/日）</th>
-                    <th style={{ width: 130 }}>落地率</th>
-                    <th>配置人 / 时间</th>
-                    <th style={{ width: 70 }} />
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((r, i) => (
-                    <tr key={`${r.line_id}-${i}`}>
-                      <td>
-                        <input className={rowErrors[i] ? 'in-err' : ''} value={r.line_id} disabled={!canParamsWrite}
-                          style={{ width: 100 }} onChange={(e) => patchRow(i, { line_id: e.target.value })} />
-                      </td>
-                      <td>
-                        <input className={rowErrors[i] ? 'in-err' : ''} type="number" value={r.rate} disabled={!canParamsWrite}
-                          style={{ width: 110 }} onChange={(e) => patchRow(i, { rate: Number(e.target.value) })} />
-                      </td>
-                      <td>
-                        <input className={rowErrors[i] ? 'in-err' : ''} type="number" value={r.output} disabled={!canParamsWrite}
-                          style={{ width: 120 }} onChange={(e) => patchRow(i, { output: Number(e.target.value) })} />
-                      </td>
-                      <td>
-                        <input className={rowErrors[i] ? 'in-err' : ''} type="number" step="0.05" min={0} max={1} value={r.land} disabled={!canParamsWrite}
-                          style={{ width: 90 }} onChange={(e) => patchRow(i, { land: Number(e.target.value) })} />
-                      </td>
-                      <td className="muted">
-                        {r.configured_by ?? '—'} · {r.configured_at ?? '—'}
-                        {rowErrors[i] && <div style={{ color: 'var(--red)', fontWeight: 600 }}>{rowErrors[i]}</div>}
-                      </td>
-                      <td>
-                        {canParamsWrite && (
-                          <button className="btn sm ghost" onClick={() => { setRows((prev) => prev.filter((_, x) => x !== i)); setDirty(true); }}>移除</button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                  {rows.length === 0 && (
-                    <tr><td colSpan={6} className="empty">还没有任何产线参数：点「+ 新增产线」为第一条线配置费率与日产量，否则对比页不显示年化收益。</td></tr>
+          <form
+            ref={paramsFormRef}
+            action="/config/benefit-params"
+            method="post"
+            noValidate
+            aria-labelledby="benefit-params-heading"
+            onSubmit={(event) => { event.preventDefault(); void saveParams(); }}
+          >
+            <div className="card">
+              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                <div>
+                  <h3 id="benefit-params-heading" style={{ margin: 0 }}>收益参数</h3>
+                  <p className="muted" style={{ margin: '2px 0 0' }}>
+                    只配置工厂小时费率。年节省工时 = 年度 Volume × 瓶颈 CT 节省秒数 ÷ 3600；收益 = 年节省工时 × 工厂小时费率。
+                    当前版本 {version || '—'}（来源 {source || '—'}）。
+                  </p>
+                </div>
+                <div className="row">
+                  {canParamsWrite && (
+                    <button type="submit" className="btn primary sm" disabled={busy || !dirty || Boolean(factoryCatalogError)}>
+                      {busy ? '保存中…' : dirty ? '保存并发布' : '无改动'}
+                    </button>
                   )}
-                </tbody>
-              </table>
+                  <button type="button" className="btn sm" disabled={busy || !dirty || Boolean(factoryCatalogError)} onClick={() => void loadParams()}>撤销</button>
+                </div>
+              </div>
+              {factoryCatalogError && <div className="error-banner" role="status" style={{ marginTop: 10 }}>{factoryCatalogError}</div>}
+
+              <fieldset style={{ border: 0, margin: '16px 0 0', padding: 0, minWidth: 0 }}>
+                <legend style={{ fontWeight: 700, padding: 0 }}>工厂小时费率</legend>
+                <p id="factory-rate-help" className="muted" style={{ margin: '0 0 8px' }}>
+                  工厂清单来自 CMC；小时费率须大于 0 元/工时。留空表示该工厂暂不计算收益。旧的按产线费率不会自动套用，请核对后录入。
+                </p>
+                <div className="table-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th style={{ minWidth: 180 }}>工厂（CMC）</th>
+                        <th style={{ width: 210 }}>小时费率（元/工时）</th>
+                        <th>配置人 / 时间</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {factoryRows.map((factory, index) => {
+                        const inputId = `benefit-factory-rate-${factory.factory_id}-${index}`;
+                        const errorId = `benefit-factory-rate-error-${index}`;
+                        return (
+                          <tr key={factory.factory_code}>
+                            <td>{factory.factory_name}（{factory.factory_code}）</td>
+                            <td>
+                              <label className="sr-only" htmlFor={inputId}>
+                                {factory.factory_name}小时费率（元/工时）
+                              </label>
+                              <input
+                                id={inputId}
+                                name={`factory_rate_${factory.factory_code}`}
+                                className={factoryErrors[factory.factory_code] ? 'in-err' : ''}
+                                type="number"
+                                min="0.01"
+                                step="0.01"
+                                inputMode="decimal"
+                                value={factory.rate_yuan_per_hour ?? ''}
+                                disabled={!canParamsWrite || Boolean(factoryCatalogError) || factory.factory_id === -1}
+                                style={{ width: 150 }}
+                                aria-invalid={Boolean(factoryErrors[factory.factory_code])}
+                                aria-describedby={factoryErrors[factory.factory_code] ? errorId : 'factory-rate-help'}
+                                onChange={(event) => patchFactoryRate(factory.factory_code, event.target.value)}
+                              />
+                              {factoryErrors[factory.factory_code] && (
+                                <div id={errorId} style={{ color: 'var(--red)', fontWeight: 600 }}>
+                                  {factoryErrors[factory.factory_code]}
+                                </div>
+                              )}
+                            </td>
+                            <td className="muted">{factory.configured_by ?? '—'} · {factory.configured_at ?? '—'}</td>
+                          </tr>
+                        );
+                      })}
+                      {factoryRows.length === 0 && (
+                        <tr><td colSpan={3} className="empty">
+                          {factoryCatalogError ? '工厂费率暂不可编辑；请修复 API/CMC 后重试。' : 'CMC 当前没有可配置的活动工厂。'}
+                        </td></tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </fieldset>
+
+              {!canParamsWrite && <div className="muted" style={{ marginTop: 8 }}>当前角色只读（缺少 settings:benefit-write）</div>}
             </div>
-            {!canParamsWrite && <div className="muted" style={{ marginTop: 8 }}>当前角色只读（缺少 settings:benefit-write）</div>}
-          </div>
+          </form>
           <div className="note" style={{ marginTop: 12 }}>
-            保存即发布为新的规则版本（rule_set 留痕，可追溯）；对比页仍保留单线快捷编辑（场景化），两处写入同一个规则集。
+            保存即发布为新的规则版本（rule_set 留痕，可追溯）。旧的日产量、落地率与产线费率配置不再用于收益计算。
           </div>
         </>
       )}

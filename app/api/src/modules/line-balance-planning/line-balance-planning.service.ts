@@ -32,7 +32,8 @@ import {
   selectPlanningSourceElements, PlanningSourceElement, PlanningSourceSegment,
 } from './planning-source-elements';
 import {
-  analyzeLineBalancePlan, buildPlanningDependencies, PlanningAnalysis, PlanningItem, PlanningOperator, PlanningStation,
+  analyzeLineBalancePlan, buildPlanningDependencies, isOperatorTime,
+  PlanningAnalysis, PlanningItem, PlanningOperator, PlanningStation,
 } from './planning-engine';
 import { derivePlanSourceActivities, projectDraftPlanItems } from './plan-source-activities';
 
@@ -118,9 +119,12 @@ export class LineBalancePlanningService {
     const items: LineBalancePlanItem[] = [];
     snapshot.stations.forEach((station, stationIndex) => {
       const opCode = `OP${String(stationIndex + 1).padStart(2, '0')}`;
-      operators.push(this.makeOperator(
-        tenantId, planId, opCode, stationIndex + 1, station.station_name_snapshot ?? null,
-      ));
+      const machineOnly = station.operation_mode === 'machine_only';
+      if (!machineOnly) {
+        operators.push(this.makeOperator(
+          tenantId, planId, opCode, stationIndex + 1, station.station_name_snapshot ?? null,
+        ));
+      }
       let stationOrder = 0;
       let opOrder = 0;
       const stationElements = snapshot.elements
@@ -135,14 +139,14 @@ export class LineBalancePlanningService {
         const normalizedTime = periodicUnitStandardTime(element, elementCycles);
         const activities = derivePlanSourceActivities(element, normalizedTime, resolveBucket);
         const stationStep = ++stationOrder;
-        const operatorStep = ++opOrder;
+        const operatorStep = machineOnly ? stationStep : ++opOrder;
         const parallelGroup = activities.length > 1 ? randomUUID() : null;
         for (const activity of activities) {
           items.push(this.makeItem({
             tenantId,
             planId,
             station,
-            opCode,
+            opCode: machineOnly ? '' : opCode,
             stationOrder: stationStep,
             opOrder: operatorStep,
             sourceElementId: element.element_id,
@@ -170,7 +174,7 @@ export class LineBalancePlanningService {
   async detail(taskId: string, planId: string, user: AuthUser, snapshotOverride?: SourceSnapshot) {
     const task = await findReadableTask(this.ds, taskId, user);
     const plan = await this.findPlan(taskId, planId, user.tenantId);
-    const [operators, items, dependencies, snapshot] = await Promise.all([
+    const [operators, items, snapshot] = await Promise.all([
       this.ds.getRepository(LineBalancePlanOp).find({
         where: { tenant_id: user.tenantId, plan_id: planId } as any,
         order: { seq_no: 'ASC' },
@@ -178,9 +182,6 @@ export class LineBalancePlanningService {
       this.ds.getRepository(LineBalancePlanItem).find({
         where: { tenant_id: user.tenantId, plan_id: planId } as any,
         order: { station_id: 'ASC', station_order: 'ASC', op_order: 'ASC' },
-      }),
-      this.ds.getRepository(LineBalancePlanDependency).find({
-        where: { tenant_id: user.tenantId, plan_id: planId } as any,
       }),
       snapshotOverride ? Promise.resolve(snapshotOverride) : this.loadSourceSnapshot(task, user),
     ]);
@@ -190,21 +191,47 @@ export class LineBalancePlanningService {
     const draftItems = plan.status === 'draft'
       ? items.filter((row) => !row.source_element_id || sourceElementIds.has(row.source_element_id))
       : items;
-    const effectiveItems = plan.status === 'draft'
+    const projectedItems = plan.status === 'draft'
       ? projectDraftPlanItems(draftItems, snapshot.elements, resolveBucket)
       : items;
-    const effectiveDependencies = plan.status === 'draft'
-      ? this.buildDependencies(user.tenantId, planId, effectiveItems)
-      : dependencies;
+    const sourceActorKindById = new Map(snapshot.elements.map((element) => [
+      element.element_id,
+      element.actor_kind ?? 'person',
+    ] as const));
+    const machineOnlyOpCodes = new Set(projectedItems
+      .filter((row) => stationMap.get(row.station_id)?.operation_mode === 'machine_only' && row.op_code)
+      .map((row) => row.op_code));
+    const personWorkOpCodes = new Set(projectedItems
+      .filter((row) => {
+        const operationMode = stationMap.get(row.station_id)?.operation_mode ?? 'person_only';
+        return isOperatorTime({ ...row, station_operation_mode: operationMode }) && Boolean(row.op_code);
+      })
+      .map((row) => row.op_code));
+    const effectiveOperators = snapshot.stations.some((station) => station.operation_mode !== 'machine_only')
+      ? operators.filter((operator) =>
+        !machineOnlyOpCodes.has(operator.op_code) || personWorkOpCodes.has(operator.op_code))
+      : [];
+    const effectiveItems = projectedItems.map((row) => {
+      const operationMode = stationMap.get(row.station_id)?.operation_mode ?? 'person_only';
+      return Object.assign(row, {
+        ...(operationMode === 'machine_only' ? { op_code: '', operator_required: 0 } : {}),
+        source_actor_kind: row.source_element_id
+          ? sourceActorKindById.get(row.source_element_id) ?? null
+          : null,
+        station_operation_mode: operationMode,
+      });
+    });
+    const effectiveDependencies = this.buildDependencies(user.tenantId, planId, effectiveItems);
     const stations: PlanningStation[] = snapshot.stations.map((station) => ({
       station_id: station.station_id,
       station_code: station.station_code_snapshot ?? station.station_id,
       station_name: station.station_name_snapshot ?? station.station_id,
       seq_no: station.seq_no,
+      operation_mode: station.operation_mode,
     }));
     const analysis = analyzeLineBalancePlan(
       stations,
-      operators.map((row): PlanningOperator => ({ op_code: row.op_code, seq_no: row.seq_no, label: row.label })),
+      effectiveOperators.map((row): PlanningOperator => ({ op_code: row.op_code, seq_no: row.seq_no, label: row.label })),
       effectiveItems.map((row): PlanningItem => ({
         item_id: row.item_id,
         station_id: row.station_id,
@@ -216,6 +243,8 @@ export class LineBalancePlanningService {
         parallel_group: row.parallel_group,
         wait_mode: row.wait_mode,
         operator_required: row.operator_required,
+        source_actor_kind: row.source_actor_kind,
+        station_operation_mode: row.station_operation_mode,
       })),
       plan.takt_s == null ? null : Number(plan.takt_s),
       effectiveDependencies.map((row) => ({
@@ -226,11 +255,13 @@ export class LineBalancePlanningService {
     const canEdit = await this.canEditTask(task, user);
     return {
       plan,
-      operators,
+      operators: effectiveOperators,
       items: effectiveItems,
       dependencies: effectiveDependencies,
       source_is_current: snapshot.fingerprint === plan.source_fingerprint,
-      analysis: this.withEmptyPlanIssue(analysis, operators.length, effectiveItems.length),
+      analysis: this.withEmptyPlanIssue(
+        analysis, effectiveOperators.length, effectiveItems.length, effectiveItems.some(isOperatorTime),
+      ),
       task_owner_user_id: task.owner_user_id,
       can_edit: canEdit,
       can_approve: task.owner_user_id === user.userId,
@@ -239,6 +270,7 @@ export class LineBalancePlanningService {
         station_code: station.station_code,
         station_name: station.station_name,
         seq_no: station.seq_no,
+        operation_mode: station.operation_mode,
       })),
     };
   }
@@ -291,6 +323,10 @@ export class LineBalancePlanningService {
       seq_no: row.seq_no ?? index + 1,
       label: row.label?.trim() || null,
     }));
+    const sourceActorKindById = new Map(snapshot.elements.map((element) => [
+      element.element_id,
+      element.actor_kind ?? 'person',
+    ] as const));
     const items: PlanningItem[] = (dto.items ?? []).map((row, index) => ({
       item_id: row.item_id ?? `preview-${index + 1}`,
       station_id: row.station_id,
@@ -304,6 +340,11 @@ export class LineBalancePlanningService {
       walk_from_station_id: row.walk_from_station_id ?? null,
       walk_to_station_id: row.walk_to_station_id ?? null,
       operator_required: row.operator_required === true ? 1 : 0,
+      source_actor_kind: row.source_element_id
+        ? sourceActorKindById.get(row.source_element_id) ?? 'person'
+        : null,
+      station_operation_mode: snapshot.stations.find((station) => station.station_id === row.station_id)?.operation_mode
+        ?? 'person_only',
     }));
     if (new Set(items.map((item) => item.item_id)).size !== items.length) {
       throw new BadRequestException('预览中的计划作业 ID 必须唯一');
@@ -315,6 +356,7 @@ export class LineBalancePlanningService {
         station_code: station.station_code_snapshot ?? station.station_id,
         station_name: station.station_name_snapshot ?? station.station_id,
         seq_no: station.seq_no,
+        operation_mode: station.operation_mode,
       })),
       operators,
       items,
@@ -322,7 +364,9 @@ export class LineBalancePlanningService {
       buildPlanningDependencies(items),
     );
     return {
-      analysis: this.withEmptyPlanIssue(analysis, operators.length, items.length),
+      analysis: this.withEmptyPlanIssue(
+        analysis, operators.length, items.length, items.some(isOperatorTime),
+      ),
       source_is_current: snapshot.fingerprint === plan.source_fingerprint,
     };
   }
@@ -388,11 +432,26 @@ export class LineBalancePlanningService {
       opCodes.add(code);
       return this.makeOperator(user.tenantId, planId, code, input.seq_no ?? index + 1, input.label ?? null);
     });
-    if (operators.length === 0) throw new BadRequestException('方案至少需要一个 OP 角色');
     const items = (dto.items ?? []).map((input, index) => {
       const station = stationMap.get(input.station_id);
       if (!station) throw new BadRequestException(`计划作业 ${index + 1} 的工位不属于该任务`);
-      if (!opCodes.has(input.op_code)) throw new BadRequestException(`计划作业 ${index + 1} 的 OP 不在方案中`);
+      const machineOnly = station.operation_mode === 'machine_only';
+      if (machineOnly && input.time_category !== 'machine') {
+        throw new BadRequestException(`纯设备工位的计划作业 ${index + 1} 必须是 Machine 类别`);
+      }
+      if (machineOnly && input.operator_required === true) {
+        throw new BadRequestException(`纯设备工位的计划作业 ${index + 1} 不能要求人员看守或分配 OP`);
+      }
+      const opCode = machineOnly ? '' : input.op_code.trim().toUpperCase();
+      const requiresOperator = isOperatorTime({
+        time_category: input.time_category ?? null,
+        wait_mode: input.wait_mode ?? null,
+        operator_required: input.operator_required === true ? 1 : 0,
+        station_operation_mode: station.operation_mode,
+      });
+      if ((requiresOperator && !opCodes.has(opCode)) || (opCode && !opCodes.has(opCode))) {
+        throw new BadRequestException(`计划作业 ${index + 1} 的 OP 不在方案中`);
+      }
       if (input.source_element_id && !snapshot.elements.some((row) => row.element_id === input.source_element_id)) {
         throw new BadRequestException(`计划作业 ${index + 1} 的来源动作不属于任务锁定版本`);
       }
@@ -409,7 +468,7 @@ export class LineBalancePlanningService {
         tenantId: user.tenantId,
         planId,
         station,
-        opCode: input.op_code,
+        opCode,
         stationOrder: input.station_order,
         opOrder: input.op_order,
         sourceElementId: input.source_element_id ?? null,
@@ -427,7 +486,7 @@ export class LineBalancePlanningService {
         waitMode: input.wait_mode ?? null,
         walkFrom: input.walk_from_station_id ?? null,
         walkTo: input.walk_to_station_id ?? null,
-        operatorRequired: input.operator_required === true,
+        operatorRequired: machineOnly ? false : input.operator_required === true,
       });
     });
     if (new Set(items.map((item) => item.item_id)).size !== items.length) {
@@ -613,6 +672,7 @@ export class LineBalancePlanningService {
     const stationRows = [...items].sort((a, b) =>
       Number(a.station_order) - Number(b.station_order) || Number(a.op_order) - Number(b.op_order));
     for (const row of stationRows) {
+      if (currentStations.get(row.station_id)?.operation_mode === 'machine_only' || !row.op_code) continue;
       if (!stationOperator.has(row.station_id)) stationOperator.set(row.station_id, row.op_code);
     }
 
@@ -637,10 +697,12 @@ export class LineBalancePlanningService {
         stationOrder.get(row.station_id) ?? 0,
         Number(row.station_order) || 0,
       ));
-      operatorOrder.set(row.op_code, Math.max(
-        operatorOrder.get(row.op_code) ?? 0,
-        Number(row.op_order) || 0,
-      ));
+      if (row.op_code) {
+        operatorOrder.set(row.op_code, Math.max(
+          operatorOrder.get(row.op_code) ?? 0,
+          Number(row.op_order) || 0,
+        ));
+      }
     }
     for (const [stationId, order] of stationOrder) stationOrder.set(stationId, order + 1);
     for (const [opCode, order] of operatorOrder) operatorOrder.set(opCode, order + 1);
@@ -652,8 +714,9 @@ export class LineBalancePlanningService {
       )) continue;
       const station = currentStations.get(row.station_id);
       if (!station) throw new ConflictException(`最新任务数据中的工位 ${row.station_id} 不存在`);
-      let opCode = stationOperator.get(row.station_id);
-      if (!opCode) {
+      const machineOnly = station.operation_mode === 'machine_only';
+      let opCode = machineOnly ? '' : stationOperator.get(row.station_id) ?? '';
+      if (!machineOnly && !opCode) {
         opCode = allocateOperator(station);
         stationOperator.set(row.station_id, opCode);
       }
@@ -662,11 +725,11 @@ export class LineBalancePlanningService {
       if (!step) {
         step = {
           stationOrder: stationOrder.get(row.station_id) ?? 1,
-          opOrder: operatorOrder.get(opCode) ?? 1,
+          opOrder: machineOnly ? stationOrder.get(row.station_id) ?? 1 : operatorOrder.get(opCode) ?? 1,
         };
         sourceStep.set(stepKey, step);
         stationOrder.set(row.station_id, step.stationOrder + 1);
-        operatorOrder.set(opCode, step.opOrder + 1);
+        if (opCode) operatorOrder.set(opCode, step.opOrder + 1);
       }
       items.push(this.makeItem({
         tenantId: user.tenantId,
@@ -872,6 +935,7 @@ export class LineBalancePlanningService {
         station_code_snapshot: row.station_code_snapshot,
         station_name_snapshot: row.station_name_snapshot,
         bol_version: row.bol_version,
+        operation_mode: row.operation_mode,
         seq_no: row.seq_no,
         tt_snapshot: row.tt_snapshot == null ? null : Number(row.tt_snapshot),
       })),
@@ -1042,9 +1106,16 @@ export class LineBalancePlanningService {
     return visited === items.length ? null : '工位顺序与 OP 顺序形成循环依赖，请调整顺序后再保存。';
   }
 
-  private withEmptyPlanIssue(analysis: PlanningAnalysis, opCount: number, itemCount: number): PlanningAnalysis {
+  private withEmptyPlanIssue(
+    analysis: PlanningAnalysis,
+    opCount: number,
+    itemCount: number,
+    hasOperatorWork: boolean,
+  ): PlanningAnalysis {
     const issues = [...analysis.issues];
-    if (opCount === 0) issues.unshift({ code: 'no-operators', item_ids: [], message: '方案至少需要一个 OP 角色。' });
+    if (opCount === 0 && hasOperatorWork) {
+      issues.unshift({ code: 'no-operators', item_ids: [], message: '含人员作业的方案至少需要一个 OP 角色。' });
+    }
     if (itemCount === 0) issues.unshift({ code: 'no-items', item_ids: [], message: '方案尚无计划作业。' });
     if (!analysis.takt_s) issues.unshift({ code: 'missing-takt', item_ids: [], message: '请确认任务统一客户 takt 后再送审。' });
     return { ...analysis, issues };

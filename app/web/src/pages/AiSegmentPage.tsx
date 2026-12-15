@@ -12,10 +12,19 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, fetchVideoBlob, type Element, type Station } from '../api';
+import { uploadVideo } from '../video/chunkedUpload';
 import { getCurrentTaskId, taskRouteHref } from '../taskContext';
 import { TYPE_DEFAULTS } from '../constants';
 import { analyzeVideo } from '../ai-segment/segmentation';
 import { analyzeMotion, MOTION_SAMPLE_MS } from '../ai-segment/motion';
+import { reuseMotionTypesForHandCandidates } from '../ai-segment/hand-classification';
+import AiBatchConfirm from '../ai-segment/AiBatchConfirm';
+import {
+  captureEvidenceFrames,
+  openEvidenceFrameGrabber,
+  type CapturedEvidenceFrame,
+  type EvidenceFrameGrabber,
+} from '../ai-segment/evidence-frames';
 import {
   isValidManualSegmentRange,
   nextCandidateId,
@@ -23,7 +32,7 @@ import {
   splitSegmentRangeAt,
 } from '../ai-segment/segment-edit';
 import { MotionEnvironmentGuardError } from '../ai-segment/environment-guard';
-import { HAND_LABEL, DEFAULT_ROI, type AnalyzePhase, type Hand, type Roi, type RoiZone, type Tier } from '../ai-segment/types';
+import { HAND_LABEL, DEFAULT_ROI, type AnalyzePhase, type AnalyzeResult, type Hand, type Roi, type RoiZone, type Tier } from '../ai-segment/types';
 import {
   DEFAULT_MOTION_CLASSIFICATION_THRESHOLDS,
   parseMotionClassificationThresholds,
@@ -275,73 +284,6 @@ const roiText = (r: Roi) =>
   `x ${Math.round(r.x * 1000) / 10}% · y ${Math.round(r.y * 1000) / 10}% · ${Math.round(r.w * 1000) / 10}%×${Math.round(r.h * 1000) / 10}%`;
 
 /**
- * v3.43 证据帧抓取（P1-1）：离屏 <video> 逐时刻 seek → canvas → JPEG dataURL。
- * 用独立离屏元素，不碰主播放器的播放位置（现场习惯「填完按 L 播视频」不能被打断）。
- * 证据帧只在本次会话内存中展示，不上传、不落库（与视频零上传边界一致）。
- *
- * v3.60：抽出可复用的离屏抓帧器——行内 filmstrip 需要批量抓帧，
- * 每行单独建 <video> 会把元数据加载开销放大 N 倍；这里一次加载、多次抓取。
- */
-interface FrameGrabber {
-  grab: (timesMs: number[]) => Promise<string[]>;
-  close: () => void;
-}
-
-async function openFrameGrabber(videoUrl: string): Promise<FrameGrabber> {
-  const v = document.createElement('video');
-  v.src = videoUrl;
-  v.muted = true;
-  v.preload = 'auto';
-  v.style.position = 'fixed';
-  v.style.left = '-9999px';
-  document.body.appendChild(v);
-  try {
-    await new Promise<void>((res, rej) => {
-      const timer = setTimeout(() => rej(new Error('视频元数据加载超时')), 8000);
-      v.addEventListener('loadeddata', () => { clearTimeout(timer); res(); }, { once: true });
-      v.addEventListener('error', () => { clearTimeout(timer); rej(new Error('视频加载失败')); }, { once: true });
-    });
-    const vw = v.videoWidth || 640;
-    const vh = v.videoHeight || 360;
-    const W = 320;
-    const H = Math.max(60, Math.round((W * vh) / vw));
-    const cv = document.createElement('canvas');
-    cv.width = W;
-    cv.height = H;
-    const ctx = cv.getContext('2d');
-    if (!ctx) throw new Error('无法创建截图画布');
-    const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
-    return {
-      async grab(timesMs: number[]) {
-        const out: string[] = [];
-        for (const tMs of timesMs) {
-          const t = dur ? Math.min(Math.max(tMs / 1000, 0), dur - 0.05) : tMs / 1000;
-          await new Promise<void>((res) => {
-            let done = false;
-            const fin = () => { if (done) return; done = true; v.removeEventListener('seeked', fin); res(); };
-            v.addEventListener('seeked', fin);
-            setTimeout(fin, 1200);
-            try { v.currentTime = t; } catch { fin(); }
-          });
-          ctx.drawImage(v, 0, 0, W, H);
-          out.push(cv.toDataURL('image/jpeg', 0.72));
-        }
-        return out;
-      },
-      close() { v.remove(); },
-    };
-  } catch (e) {
-    v.remove();
-    throw e;
-  }
-}
-
-async function captureFrames(videoUrl: string, timesMs: number[]): Promise<string[]> {
-  const g = await openFrameGrabber(videoUrl);
-  try { return await g.grab(timesMs); } finally { g.close(); }
-}
-
-/**
  * 标准库描述格式模板（v3.38）：分析前从 motion_standard 规则集拉取，
  * key=类型名（一级或二级），value=format 字符串（如「拿取 +对象于 +位置 +距离」）。
  * 拉不到（权限/网络）保持空表 —— descSkeleton 自动退化为类型前缀。
@@ -467,6 +409,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
   const [boundaryEdit, setBoundaryEdit] = useState<{ id: string; edge: 'start' | 'end'; value: string } | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [phase, setPhase] = useState<AnalyzePhase>('load');
+  const [reusingClassification, setReusingClassification] = useState(false);
   const [progress, setProgress] = useState({ processedMs: 0, totalMs: 0, detected: 0 });
 
   useLayoutEffect(() => {
@@ -548,9 +491,13 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
   const [alignRes, setAlignRes] = useState<SopAlignResult | null>(null);
 
   /* ── v3.43 P1：证据帧 ── */
-  const [evi, setEvi] = useState<{ id: string; times: number[]; urls: string[] | null; err?: string } | null>(null);
+  const [evi, setEvi] = useState<{
+    id: string;
+    frames: CapturedEvidenceFrame[] | null;
+    err?: string;
+  } | null>(null);
   /** 行内 filmstrip：每行 3 帧缩略图（会话内存，不落库）；按行 id 缓存 */
-  const [strips, setStrips] = useState<Record<string, string[]>>({});
+  const [strips, setStrips] = useState<Record<string, CapturedEvidenceFrame[]>>({});
   const stripTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
   /* ── v3.53 场景切分候选（服务端 ffmpeg 检测；仅「从服务器载入」的视频可用，零 LLM） ── */
@@ -574,11 +521,10 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
 
   const showEvidence = async (r: Row) => {
     if (!videoUrl) return;
-    const times = stripTimesOf(r);
-    setEvi({ id: r.id, times, urls: null });
+    setEvi({ id: r.id, frames: null });
     try {
-      const urls = await captureFrames(videoUrl, times);
-      setEvi((prev) => (prev && prev.id === r.id ? { ...prev, urls } : prev));
+      const frames = await captureEvidenceFrames(videoUrl, stripTimesOf(r));
+      setEvi((prev) => (prev && prev.id === r.id ? { ...prev, frames } : prev));
     } catch (e: any) {
       setEvi((prev) => (prev && prev.id === r.id ? { ...prev, err: e?.message ?? '抓帧失败' } : prev));
     }
@@ -857,7 +803,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     setError(null); setSaved(null); setConfirming(false);
     try {
       const raw = browserCanPlay(file);
-      const handle = await api.videos.uploadWithProgress(file, setUploadPct, raw);
+      const handle = await uploadVideo(file, { onProgress: setUploadPct, raw });
       const label = `${file.name}（服务器${handle.transcoded ? '已转码' : '直通'} · ${handle.probe.width}×${handle.probe.height}${handle.probe.durationS != null ? ` · ${handle.probe.durationS.toFixed(1)}s` : ''}）`;
       await applyServerVideo(handle.url, label, { file, raw }, handle.name);
     } catch (e: any) {
@@ -876,7 +822,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     setUploading(true); setUploadPct(0);
     setError(`当前浏览器无法解码该视频的画面（常见于 HEVC/H.265）。正在自动上传服务器转码，完成后自动载入，请稍候…`);
     try {
-      const handle = await api.videos.uploadWithProgress(file, setUploadPct, false);
+      const handle = await uploadVideo(file, { onProgress: setUploadPct, raw: false });
       const label = `${file.name}（服务器已转码 · ${handle.probe.width}×${handle.probe.height}${handle.probe.durationS != null ? ` · ${handle.probe.durationS.toFixed(1)}s` : ''}）`;
       await applyServerVideo(handle.url, label, null, handle.name);
       setError(null);
@@ -899,7 +845,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     if (!cur || !cur.raw || uploading) return;
     setError('该浏览器无法直接播放此视频编码，正在请求服务器转码（稍候）…');
     try {
-      const handle = await api.videos.uploadWithProgress(cur.file, undefined, false);
+      const handle = await uploadVideo(cur.file, { raw: false });
       await applyServerVideo(handle.url, `${cur.file.name}（服务器已转码）`, null, handle.name);
       setError(null);
     } catch (e: any) {
@@ -929,7 +875,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     previewRef.current = null;
     setPreviewId(null);
     setSelId(null);
-    setAnalyzing(true); setPhase('load');
+    setAnalyzing(true); setPhase('load'); setReusingClassification(false);
     setProgress({ processedMs: 0, totalMs: 0, detected: 0 });
     const ac = new AbortController();
     abortRef.current = ac;
@@ -943,7 +889,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
       const totalMs = Math.round(dur * 1000);
       setDurationMs(totalMs);
       setProgress({ processedMs: 0, totalMs, detected: 0 });
-      const classificationConfig = detector === 'hand' ? null : await loadMotionClassificationConfig();
+      const classificationConfig = await loadMotionClassificationConfig();
       const opts = {
         reserved: skipCovered ? covered : [],
         classificationThresholds: classificationConfig?.thresholds,
@@ -956,15 +902,39 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
           setProgress({ processedMs: p.processedMs, totalMs: p.totalMs, detected: p.detected });
         },
       };
-      const res = detector === 'hand' ? await analyzeVideo(v, opts) : await analyzeMotion(v, opts);
+      let res: AnalyzeResult;
+      let classificationSource = classificationConfig.source;
+      if (detector === 'hand') {
+        const handResult = await analyzeVideo(v, opts);
+        setReusingClassification(true);
+        setPhase('load');
+        setProgress({ processedMs: 0, totalMs, detected: 0 });
+        const motionResult = await analyzeMotion(v, {
+          reserved: opts.reserved,
+          classificationThresholds: classificationConfig.thresholds,
+          skipEnvironmentGuard: true,
+          roi: opts.roi,
+          signal: ac.signal,
+          onProgress: (p) => {
+            setPhase(p.phase);
+            setProgress({ processedMs: p.processedMs, totalMs: p.totalMs, detected: p.detected });
+          },
+        });
+        const classified = reuseMotionTypesForHandCandidates(handResult.candidates, motionResult.candidates);
+        res = { ...handResult, candidates: classified.candidates };
+        classificationSource = `帧差分类时间重叠匹配 ${classified.matchedCount}/${handResult.candidates.length}（≥50%）；阈值来源：${classificationConfig.source}`;
+        setReusingClassification(false);
+      } else {
+        res = await analyzeMotion(v, opts);
+      }
       setAnalysisStats({
         detected: res.detectedFrames ?? null,
         frames: res.frames,
-        classificationSource: classificationConfig?.source,
+        classificationSource,
       });
       setRows(res.candidates.map((c) => {
         const overlaps = covered.some((r) => c.start_ms < r.end_ms && c.end_ms > r.start_ms);
-        /* v3.38：类型直接采用算法建议（运动能量=运动学规则分类 / 手部关键点一期恒「其他」），
+        /* v3.38：类型直接采用算法建议（运动能量=运动学规则分类 / 手部关键点按时间重叠复用分类），
            页面不再覆盖为「其他」；描述用标准库 format 模板生成骨架。
            v3.44 P2-1：HOI 对象/位置建议实例化进骨架（人工仍可改写，改写即「手改优先」）。 */
         return {
@@ -979,6 +949,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
       else if (e instanceof MotionEnvironmentGuardError) setError(e.message);
       else setError(`分析失败：${e?.message ?? e}。可重试；若反复失败，请确认使用 Chrome/Edge 且已开启硬件加速。`);
     } finally {
+      setReusingClassification(false);
       setAnalyzing(false);
       abortRef.current = null;
     }
@@ -1019,6 +990,7 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
   }, [rows]);
 
   const buildPayload = () => buildAiSegmentElementPayload(included, TYPE_DEFAULTS);
+  const cancelWriteConfirmation = useCallback(() => setConfirming(false), []);
 
   /**
    * v3.41 写入（用户修正：AI 分解结果不得写入手工分解工作台的数据）：
@@ -1296,8 +1268,8 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     setSegmentNotice(`${id.toUpperCase()} 已新增并纳入本次写入；请补充作业描述。`);
     startPreview(row);
     if (analyzed && videoUrl) {
-      void captureFrames(videoUrl, stripTimesOf(row))
-        .then((urls) => setStrips((prev) => ({ ...prev, [id]: urls })))
+      void captureEvidenceFrames(videoUrl, stripTimesOf(row))
+        .then((frames) => setStrips((prev) => ({ ...prev, [id]: frames })))
         .catch((e) => setSegmentNotice(`片段已新增，但证据帧抓取失败：${e?.message ?? e}`));
     }
   };
@@ -1386,9 +1358,9 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     if (timers[id]) clearTimeout(timers[id]);
     timers[id] = setTimeout(() => {
       delete timers[id];
-      void captureFrames(videoUrl, times)
-        .then((urls) => setStrips((prev) => ({ ...prev, [id]: urls })))
-        .catch(() => undefined);
+      void captureEvidenceFrames(videoUrl, times)
+        .then((frames) => setStrips((prev) => ({ ...prev, [id]: frames })))
+        .catch((e) => setSegmentNotice(`片段证据帧刷新失败：${e?.message ?? e}`));
     }, 500);
   };
 
@@ -1502,16 +1474,18 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
     let cancelled = false;
     const list = [...rows].sort((a, b) => a.start_ms - b.start_ms);
     (async () => {
-      let g: FrameGrabber | null = null;
+      let g: EvidenceFrameGrabber | null = null;
       try {
-        g = await openFrameGrabber(videoUrl);
+        g = await openEvidenceFrameGrabber(videoUrl);
         for (const r of list) {
           if (cancelled) break;
-          const urls = await g.grab(stripTimesOf(r));
+          const frames = await g.grab(stripTimesOf(r));
           if (cancelled) break;
-          setStrips((prev) => ({ ...prev, [r.id]: urls }));
+          setStrips((prev) => ({ ...prev, [r.id]: frames }));
         }
-      } catch { /* 抓帧失败不影响主流程，行内保留占位 */ }
+      } catch (e) {
+        if (!cancelled) setSegmentNotice(`行内证据帧抓取失败：${e instanceof Error ? e.message : String(e)}`);
+      }
       finally { g?.close(); }
     })();
     return () => { cancelled = true; };
@@ -1802,13 +1776,19 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
             {analyzing && (
               <div className="ais-overlay" role="status" aria-live="polite">
                 <h4>
-                  {phase === 'load'
-                    ? (detector === 'hand' ? '正在加载本机视觉模型…' : '正在准备画面分析…')
-                    : phase === 'scan'
-                      ? (detector === 'hand' ? '正在分析手部动作…' : '正在分析画面运动…')
-                      : '正在归并动作边界…'}
+                  {reusingClassification
+                    ? (phase === 'load'
+                      ? '正在准备第二遍帧差分类…'
+                      : phase === 'scan'
+                        ? '正在复用帧差分类…'
+                        : '正在匹配手部片段与运动分类…')
+                    : phase === 'load'
+                      ? (detector === 'hand' ? '正在加载本机视觉模型…' : '正在准备画面分析…')
+                      : phase === 'scan'
+                        ? (detector === 'hand' ? '正在分析手部动作…' : '正在分析画面运动…')
+                        : '正在归并动作边界…'}
                 </h4>
-                {phase === 'load' ? (
+                {phase === 'load' && !reusingClassification ? (
                   <>
                     <div className="ais-sweep" aria-hidden="true" />
                     <p>{detector === 'hand' ? '首次约 2–4 秒（模型共 21MB，浏览器缓存后更快；无需外网）' : '逐帧读取画面并计算运动能量，首次无需下载模型'}</p>
@@ -1821,14 +1801,20 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
                     <p>
                       已处理 {(progress.processedMs / 1000).toFixed(1)}s / {(progress.totalMs / 1000).toFixed(1)}s
                       {phase === 'scan'
-                        ? (detector === 'hand'
-                          ? ` · 手部检出 ${progress.detected} 帧`
-                          : ' · 运动能量检测（本模式不识别手部）')
-                        : ''}
+                        ? (reusingClassification
+                          ? ` · 帧差检测 ${progress.detected} 帧`
+                          : detector === 'hand'
+                            ? ` · 手部检出 ${progress.detected} 帧`
+                            : ' · 运动能量检测（本模式不识别手部）')
+                        : reusingClassification ? ' · 第二遍分类' : ''}
                     </p>
                   </>
                 )}
-                <p>分析在本机进行（视觉模型跑在浏览器里，不占服务器）</p>
+                <p>
+                  {reusingClassification
+                    ? '第二遍仅生成作业类型建议；本机处理，不上传视频'
+                    : '分析在本机进行（视觉模型跑在浏览器里，不占服务器）'}
+                </p>
                 <button type="button" className="btn sm" onClick={stop}>停止分析</button>
               </div>
             )}
@@ -2058,9 +2044,9 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
               {analysisStats.detected === null
                 ? `运动能量采样 ${analysisStats.frames} 帧（本模式不识别手部，手别为建议值）`
                 : `手部检出 ${analysisStats.detected}/${analysisStats.frames} 帧（${((analysisStats.detected / (analysisStats.frames || 1)) * 100).toFixed(1)}%）`}
-              {analysisStats.detected === null && (
+              {analysisStats.classificationSource && (
                 <div className="muted">
-                  分类阈值来源：{analysisStats.classificationSource ?? '历史草稿未记录来源'}
+                  {detector === 'hand' ? '作业类型来源' : '分类阈值来源'}：{analysisStats.classificationSource}
                 </div>
               )}
               {detector === 'hand' && analysisStats.detected === 0
@@ -2175,11 +2161,11 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
                       <div className="aip-strip-row aip-candidate-strip">
                         <span className="aip-strip-lbl mono">片段帧</span>
                         <div className="aip-strip">
-                          {strips[r.id].map((u, i) => {
-                            const t = stripTimesOf(r)[i];
+                          {strips[r.id].map((frame, i) => {
+                            const t = frame.mediaTimeMs;
                             return (
-                              <img key={i} src={u} alt={`${r.id} 第${i + 1}帧`}
-                                title={`${formatSeconds(t)}s · 点击跳到该帧`}
+                              <img key={i} src={frame.url} alt={`${r.id} 第${i + 1}帧`}
+                                title={`mediaTime ${formatSeconds(t)}s · 点击跳到实际呈现帧`}
                                 onClick={() => {
                                   stopPreview();
                                   seekTo(t);
@@ -2191,8 +2177,8 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
                         <button type="button" className="btn sm" aria-label={`${r.id} 证据帧大图`}
                           title="打开大图证据帧（起始/中间/结束三帧，本机内存展示，不上传）"
                           onClick={() => void showEvidence(r)}
-                          disabled={evi !== null && evi.id === r.id && evi.urls === null}>
-                          {evi !== null && evi.id === r.id && evi.urls === null ? '抓帧中…' : '放大证据帧'}
+                          disabled={evi !== null && evi.id === r.id && evi.frames === null}>
+                          {evi !== null && evi.id === r.id && evi.frames === null ? '抓帧中…' : '放大证据帧'}
                         </button>
                       </div>
                     )}
@@ -2237,25 +2223,10 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
               写入保留候选原始起点；服务器视频关联真实资产，本地零上传视频的 `video_id` 留空。
             </p>
             {sameHandOverlapMessage && <p className="aip-note warn" role="alert">{sameHandOverlapMessage}</p>}
-            {!confirming ? (
-              <button className="btn primary" disabled={included.length === 0 || candidateOverlaps.length > 0 || incompleteManualSegments.length > 0 || (existing.length > 0 && !canRetest)}
-                onClick={() => setConfirming(true)}>
-                写入新版本（{included.length} 条）
-              </button>
-            ) : (
-              <div className="aip-confirm" role="alertdialog" aria-label="写入确认">
-                <p>
-                  将封存 <b>{stationId}</b> 当前版本 <b>v{station?.version}</b>（{existing.length} 条手工要素只读保留），开新版本 <b>v{(station?.version ?? 1) + (existing.length > 0 ? 1 : 0)}</b> 写入 <b>{included.length}</b> 条 AI 要素，总时长 {totalDur}s。
-                </p>
-                <p className="warn">手工数据与 AI 数据分版本隔离，互不覆盖；写入后可在分解工作台「版本」菜单切换查看。</p>
-                <div className="aip-confirm-acts">
-                  <button className="btn sm" onClick={() => setConfirming(false)} disabled={saving}>取消</button>
-                  <button className="btn sm primary" onClick={() => void doWrite()} disabled={saving || candidateOverlaps.length > 0 || incompleteManualSegments.length > 0}>
-                    {saving ? '写入中…' : '确认写入'}
-                  </button>
-                </div>
-              </div>
-            )}
+            <button className="btn primary" disabled={saving || included.length === 0 || candidateOverlaps.length > 0 || incompleteManualSegments.length > 0 || (existing.length > 0 && !canRetest)}
+              onClick={() => setConfirming(true)}>
+              {saving ? '写入中…' : `写入新版本（${included.length} 条）`}
+            </button>
           </div>
         </aside>
       </div>
@@ -2270,14 +2241,16 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
             </div>
             {evi.err ? (
               <p className="aip-evi-err">抓帧失败：{evi.err}</p>
-            ) : !evi.urls ? (
+            ) : !evi.frames ? (
               <p className="aip-evi-loading">正在抓取三帧证据…</p>
             ) : (
               <div className="aip-evi-grid">
                 {['起始', '中间', '结束'].map((lbl, i) => (
                   <figure key={lbl}>
-                    <img src={evi.urls![i]} alt={`${evi.id} ${lbl}帧`} />
-                    <figcaption className="muted mono">{lbl} {(evi.times[i] / 1000).toFixed(2)}s</figcaption>
+                    <img src={evi.frames![i].url} alt={`${evi.id} ${lbl}帧`} />
+                    <figcaption className="muted mono">
+                      {lbl} · mediaTime {(evi.frames![i].mediaTimeMs / 1000).toFixed(3)}s
+                    </figcaption>
                   </figure>
                 ))}
               </div>
@@ -2418,6 +2391,18 @@ export default function AiSegmentPage({ stationId }: { stationId: string }) {
           </div>
         </div>
       )}
+      <AiBatchConfirm
+        open={confirming}
+        items={included}
+        title={`确认写入 ${included.length} 条 AI 候选`}
+        impact={`将封存 ${stationId} 当前版本 v${station?.version}（${existing.length} 条手工要素只读保留），并在 v${(station?.version ?? 1) + (existing.length > 0 ? 1 : 0)} 写入 AI 要素。总时长 ${totalDur}s；AI 与手工数据分版本隔离。`}
+        confirmLabel="确认写入"
+        onCancel={cancelWriteConfirmation}
+        onConfirm={() => {
+          setConfirming(false);
+          void doWrite();
+        }}
+      />
     </div>
   );
 }

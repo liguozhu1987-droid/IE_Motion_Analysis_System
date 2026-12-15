@@ -148,10 +148,10 @@
 
 | ID | 事项 | 状态 | 验收判据 | 备注 |
 |---|---|---|---|---|
-| **AIS-P1-1** | 证据帧改 `mediaTime` + 帧吸附 | 🔲 未开始 | 证据帧与边界 0 帧偏差；无 `currentTime` 经验偏移 | R20；复用 `useVideoEngine.snapToFrameGrid` |
-| **AIS-P1-2** | 接入已写好的 `AiBatchConfirm` | 🔲 未开始 | 批量勾选一次确认；页面真实引用 | R21；现仅 `index.ts` 导出 |
-| **AIS-P1-3** | 服务器视频改分片上传 | 🔲 未开始 | 复用 `chunkedUpload.ts`；大文件不再单 XHR | R21 |
-| **AIS-P1-4** | hand 检测器复用分类 + 验证 `FLIP_HANDedness` | 🔲 未开始 | hand 不再恒「其他」；左右手标注实测正确 | `landmark.ts:24` 注释承认未验证 |
+| **AIS-P1-1** | 证据帧改 `mediaTime` + 帧吸附 | ✅ 完成（2026-12-13，本机实测，未部署） | PA40 本地视频连续 3 轮、每轮 9 个起止/中间点均为 0 帧偏差；单测 9/9、typecheck、build 通过 | R20；以呈现帧 `mediaTime` 确认实际帧，不假定固定 30fps；视频未上传 |
+| **AIS-P1-2** | 接入已写好的 `AiBatchConfirm` | ✅ 完成（本机界面验收，2026-12-13；未执行写入） | 页面真实引用；确认弹窗展示版本影响、候选数量/跨度/手别/低置信提示；取消路径已验收 | R21；未点击确认写入，避免数据库/服务器状态变化 |
+| **AIS-P1-3** | 服务器视频改分片上传 | ✅ 完成（代码侧与模拟验证，2026-12-13；未部署） | AI 分解页三条服务器上传路径复用 `chunkedUpload.ts`；>8 MiB 分片、≤8 MiB 保持直传 | R21；模拟 XHR 校验分片序号/总数、raw 元数据和进度；未实际上传服务器 |
+| **AIS-P1-4** | hand 检测器复用分类 + 验证 `FLIP_HANDedness` | 🟡 代码与本机初测通过；左右手现场核验待补 | hand 不再恒「其他」；PA40 初测 4/4 分类复用，但远景无法确认真实左右手方向 | 自动测试、typecheck、build 通过；待清晰近景样本 |
 | **AIS-P1-5** | 分析移入 Web Worker + 结果本地暂存 | 🔲 未开始 | 长视频分析 UI 不卡；误刷新可恢复（仅本机） | 候选现仅内存 |
 | **AIS-P1-6** | 拆分 `AiSegmentPage.tsx`（1316 行） | 🔲 未开始 | 单文件 ≤300 行；拆分到 `ai-segment/` | 违反 Spec §10 |
 
@@ -168,7 +168,7 @@
 1. `motion_standard` MS1.6 = 14 一级 + 14 二级 = **28 类**（MS1.6 补齐 移动/检查/机器自动 描述格式；41 为 MS1.0 历史值）；`va_rules` RV3.64 = **44 类**。
 2. **分类不查词表**（motion 6 类硬编码、hand 恒「其他」）；**描述模板与 SOP 动词查 `motion_standard`**。
 3. conf：仅 hand 用 `median(confs)`；默认 motion 是 0.9 起规则扣分。
-4. `AiBatchConfirm` 未接入、AI 页未走分片上传、`confAdj` 为死字段。
+4. `AiBatchConfirm` 与分片上传已接入（AIS-P1-2/3）；`confAdj` 仍为死字段。
 5. 候选层有 `start_ms/end_ms`，但落库被 cursor 重排丢弃（R13）。
 
 ## 八、统一身份认证与 Keycloak 服务器接入准备

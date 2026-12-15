@@ -8,6 +8,7 @@ import {
   type CycleMetrics,
   type CycleSample,
   type CycleTemplateAction,
+  type StationOperationMode,
 } from './cycle-metrics';
 
 export interface WorkSegmentMetricsInput<T extends CycleElementTime = CycleElementTime> {
@@ -19,6 +20,7 @@ export interface WorkSegmentMetricsInput<T extends CycleElementTime = CycleEleme
   cycles: CycleSample[];
   elements: T[];
   template_actions?: CycleTemplateAction[];
+  operation_mode?: StationOperationMode;
 }
 
 export type WorkSegmentAction<T extends CycleElementTime = CycleElementTime> = Omit<T, keyof CycleActionSampleStats>
@@ -64,7 +66,12 @@ export function aggregateWorkSegments<T extends CycleElementTime>(
   }
 
   const summaries = ordered.map((segment): WorkSegmentSummary<T> => {
-    const metrics = computeCycleMetrics(segment.cycles, segment.elements, segment.template_actions ?? []);
+    const metrics = computeCycleMetrics(
+      segment.cycles,
+      segment.elements,
+      segment.template_actions ?? [],
+      segment.operation_mode,
+    );
     const actionAggregation = aggregateCycleElements(
       segment.elements,
       segment.cycles,
@@ -120,6 +127,7 @@ export function aggregateStationSegments<T extends CycleElementTime>(
   elements: T[],
   templateActions: CycleTemplateAction[],
   segmentMetadata: WorkSegmentMetadata[],
+  operationMode: StationOperationMode = 'person_only',
 ): StationSegmentAggregation<T> | null {
   const groupedIds = new Set([
     ...cycles.map((cycle) => cycle.segment_id).filter((id): id is string => Boolean(id)),
@@ -140,6 +148,7 @@ export function aggregateStationSegments<T extends CycleElementTime>(
       (element as CycleElementTime & { segment_id?: string | null }).segment_id === segment.segment_id),
     template_actions: templateActions.filter((action) => cycles.some((cycle) =>
       cycle.segment_id === segment.segment_id && cycle.cycle_template_id === action.cycle_template_id)),
+    operation_mode: operationMode,
   }));
   const hasLegacyRows = cycles.some((cycle) => !cycle.segment_id)
     || elements.some((element) => !(element as CycleElementTime & { segment_id?: string | null }).segment_id);
@@ -157,6 +166,7 @@ export function aggregateStationSegments<T extends CycleElementTime>(
         !(element as CycleElementTime & { segment_id?: string | null }).segment_id),
       template_actions: templateActions.filter((action) => legacyCycles.some((cycle) =>
         cycle.cycle_template_id === action.cycle_template_id)),
+      operation_mode: operationMode,
     });
   }
   const result = aggregateWorkSegments(segments);

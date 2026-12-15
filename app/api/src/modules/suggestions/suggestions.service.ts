@@ -7,7 +7,6 @@ import { RulesService } from '../../core/rules/rules.service';
 import { StationRepository, LineRepository } from '../stations/stations.service';
 import { ImprovementRepository } from '../compare/improvement.repository';
 import { AnalysisService, AnalysisSource } from '../analysis/analysis.service';
-import { getLineParams, estimateBenefit } from '../compare/engine';
 import { buildCandidates, buildRedlineMarkers, checkRedlines } from './engine';
 import { AdoptCandidatesDto, ImprovementQuery, UpdateImprovementDto } from './dto';
 import { round2, today } from '../../core/shared/util';
@@ -59,7 +58,7 @@ export class SuggestionsService {
     this.lineRepo = new LineRepository(ds);
   }
 
-  /** 生成候选建议（不落库；日产量未配置时优先级按频次=1 计算并提示） */
+  /** 生成候选建议（不落库；收益需在任务级产线对比计算） */
   async generateCandidates(stationId: string, taskId?: string | null, source?: AnalysisSource) {
     const station = await this.stationRepo.findOne({ station_id: stationId });
     if (!station) throw new NotFoundException(`工位 ${stationId} 不存在`);
@@ -68,8 +67,7 @@ export class SuggestionsService {
     const version = await this.scope.selectedStationVersion(stationId, scope.task_id, station.version);
     const analysis = await this.analysis.analyzeStationAtVersion(station, version, scope.task_id, source);
     const ecrsa = this.rules.getActive('ecrsa_map');
-    const params = getLineParams(this.rules.getActive('benefit_params').json, station.line_id);
-    const candidates = buildCandidates(analysis, ecrsa.json, params?.daily_output ?? null);
+    const candidates = buildCandidates(analysis, ecrsa.json);
 
     return {
       station_id: station.station_id,
@@ -77,9 +75,7 @@ export class SuggestionsService {
       version,
       ct: analysis.metrics.ct,
       candidates,
-      freq_configured: Boolean(params),
-      daily_output: params?.daily_output ?? null,
-      note: params ? null : '日产量未配置：优先级按频次=1计算，配置后重算（对比页→参数设置）',
+      note: '单工位建议仅估算单件节省秒数；年节省工时与收益在任务级产线对比中计算',
       rule_versions: { ecrsa_map: ecrsa.version },
     };
   }
@@ -380,11 +376,7 @@ export class SuggestionsService {
         }));
     }
 
-    const params = getLineParams(this.rules.getActive('benefit_params').json, station.line_id);
     const estSave = Number(imp.est_save_s);
-    const annual = params && estSave > 0
-      ? (estimateBenefit(estSave, params).annual_yuan as number)
-      : null;
 
     const srcs = new Set(involved.map((i) => i.source));
     const vers = new Set(involved.map((i) => i.bol_version));
@@ -409,11 +401,11 @@ export class SuggestionsService {
       problem: { waste_type: imp.waste_type, measure: imp.measure, involved, provenance },
       benefit: {
         est_save_s: estSave,
-        annual_yuan: annual,
+        annual_yuan: null,
         before_ct: imp.before_ct === null ? null : Number(imp.before_ct),
         after_ct: imp.after_ct === null ? null : Number(imp.after_ct),
-        params_configured: Boolean(params),
-        formula: '节省秒数×日产量×365×费率(元/工时)÷3600×落地率',
+        calculation_scope: 'task_line_scenario',
+        formula: '年节省工时 = 瓶颈 CT 节省秒数 × CBCO 年度 Volume ÷ 3600；年化收益 = 年节省工时 × 工厂小时费率',
       },
       steps: REPORT_STEPS,
       status: imp.status,

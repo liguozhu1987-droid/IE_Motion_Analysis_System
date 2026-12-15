@@ -15,7 +15,7 @@ import { TaskScopeService } from '../../core/task-scope/task-scope.service';
 import { CycleObservation } from '../../entities/cycle-observation.entity';
 import { CycleTemplate } from '../../entities/cycle-template.entity';
 import { CycleTemplateElement } from '../../entities/cycle-template-element.entity';
-import { computeCycleMetrics, periodicUnitStandardTime } from '../elements/cycle-metrics';
+import { computeCycleMetrics, periodicUnitStandardTime, type StationOperationMode } from '../elements/cycle-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 import { DecompositionSegment } from '../../entities/decomposition-segment.entity';
 import { aggregateStationSegments } from '../elements/segment-metrics';
@@ -681,11 +681,13 @@ export class StationsService {
   async recalcCt(stationId: string, operator: string, taskId?: string) {
     const s = await this.get(stationId);
     let targetVersion = s.version;
+    let operationMode: StationOperationMode = 'person_only';
     if (taskId) {
       const link = await this.ds.getRepository('t_task_station').findOne({
         where: { tenant_id: s.tenant_id, task_id: taskId, station_id: stationId } as any,
       });
       targetVersion = Number((link as any)?.bol_version) || s.version;
+      operationMode = (link as any)?.operation_mode ?? 'person_only';
     }
     const rows = await this.ds.getRepository('t_element').find({
       where: {
@@ -716,13 +718,20 @@ export class StationsService {
         order: { segment_no: 'ASC' },
       })
       : [];
-    const segmented = aggregateStationSegments(cycles, rows, templateActions, segments);
-    const cycleCt = cycles.length ? computeCycleMetrics(cycles, rows, templateActions).standard_ct_average : null;
+    const segmented = aggregateStationSegments(cycles, rows, templateActions, segments, operationMode);
+    const cycleCt = cycles.length
+      ? computeCycleMetrics(cycles, rows, templateActions, operationMode).standard_ct_average
+      : operationMode === 'machine_only'
+        ? computeCycleMetrics([], rows, [], operationMode).standard_ct_average
+        : null;
     const ct = segmented
       ? segmented.standard_ct_average
       : cycles.length
         ? Number(cycleCt ?? 0)
-        : round2(rows.reduce((sum, row) => sum + periodicUnitStandardTime(row, cycles), 0));
+        : operationMode === 'machine_only'
+          ? Number(cycleCt ?? 0)
+          : round2(rows.filter((row) => row.actor_kind !== 'machine')
+            .reduce((sum, row) => sum + periodicUnitStandardTime(row, cycles), 0));
     await this.repo.update({ station_id: stationId }, { ct, updated_by: operator, updated_at: new Date() });
     if (taskId) {
       await this.ds.getRepository('t_task_station').update(
@@ -761,13 +770,19 @@ export class StationsService {
       .orderBy('e.bol_version', 'ASC')
       .getRawMany() as any[];
     const byVer = new Map<number, any>(rows.map((r) => [Number(r.version), r]));
+    let taskBaselineVersion = s.version;
+    let taskCycleRows: CycleObservation[] = [];
     if (scopeTaskId) {
-      const cycleRows = await this.ds.getRepository(CycleObservation).find({
+      const taskMember = await this.ds.getRepository('t_task_station').findOne({
+        where: { tenant_id: s.tenant_id, task_id: scopeTaskId, station_id: stationId } as any,
+      });
+      taskBaselineVersion = Number(taskMember?.bol_version) || s.version;
+      taskCycleRows = await this.ds.getRepository(CycleObservation).find({
         where: { tenant_id: s.tenant_id, task_id: scopeTaskId, station_id: stationId },
       });
-      if (cycleRows.length) {
-        const templateActions = await loadCycleTemplateActions(this.ds, cycleRows);
-        const cycleVersions = [...new Set(cycleRows.map((cycle) => Number(cycle.bol_version)))];
+      if (taskCycleRows.length) {
+        const templateActions = await loadCycleTemplateActions(this.ds, taskCycleRows);
+        const cycleVersions = [...new Set(taskCycleRows.map((cycle) => Number(cycle.bol_version)))];
         const elementRows = await this.ds.getRepository('t_element').find({
           where: {
             tenant_id: s.tenant_id,
@@ -786,7 +801,7 @@ export class StationsService {
           },
         });
         for (const version of cycleVersions) {
-          const versionCycles = cycleRows.filter((cycle) => Number(cycle.bol_version) === version);
+          const versionCycles = taskCycleRows.filter((cycle) => Number(cycle.bol_version) === version);
           const versionElements = elementRows.filter((element) => Number(element.bol_version) === version && Number(element.outlier_flag) === 0);
           const row = byVer.get(version);
           if (row) {
@@ -811,9 +826,20 @@ export class StationsService {
       /** 线内序号（M-01 / A-01 的 01） */
       line_no: number;
     }[] = [];
+    // Task revisions are independent from the shared station version pointer.
+    const listedVersions = scopeTaskId
+      ? [...new Set([
+        taskBaselineVersion,
+        ...byVer.keys(),
+        ...taskCycleRows.map((cycle) => Number(cycle.bol_version)),
+      ])].sort((a, b) => a - b)
+      : Array.from({ length: s.version }, (_, index) => index + 1);
+    const currentVersion = scopeTaskId
+      ? listedVersions[listedVersions.length - 1]
+      : s.version;
     let mNo = 0;
     let aNo = 0;
-    for (let v = 1; v <= s.version; v += 1) {
+    for (const v of listedVersions) {
       const row = byVer.get(v);
       const elemCount = row ? Number(row.element_count) : 0;
       const aiCount = row ? Number(row.ai_count) : 0;
@@ -823,8 +849,8 @@ export class StationsService {
         version: v,
         element_count: elemCount,
         ct: row ? round2(Number(row.ct)) : 0,
-        is_current: v === s.version,
-        is_sealed: v < s.version,
+        is_current: v === currentVersion,
+        is_sealed: v < currentVersion,
         line,
         line_no: lineNo,
       });

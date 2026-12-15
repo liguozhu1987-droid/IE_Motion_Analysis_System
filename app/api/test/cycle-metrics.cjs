@@ -48,6 +48,64 @@ assert.ok(Math.abs(metrics.cv - (Math.sqrt(0.125) / 9.75)) < 1e-10);
 assert.equal(metrics.excluded_outlier_element_count, 1);
 assert.equal(metrics.excluded_outlier_duration_s, 1);
 
+const machineParallelCycles = [
+  { cycle_id: 'machine-c1', cycle_no: 1, start_ms: 0, end_ms: 10000, good_qty: 1, status: 'normal', include_in_stats: 1 },
+  { cycle_id: 'machine-c2', cycle_no: 2, start_ms: 10000, end_ms: 30000, good_qty: 2, status: 'variant', include_in_stats: 1 },
+];
+const machineParallelElements = [
+  { element_id: 'person-c1', cycle_id: 'machine-c1', cycle_action_key: 'person', seq: 1, start_ms: 1000, dur_s: 4, std_time: 4, outlier_flag: 0, type: '装配', hand: 'R', desc: '固定零件', va_class: 'VA', rating: 1, allowance: 0 },
+  { element_id: 'person-c2', cycle_id: 'machine-c2', cycle_action_key: 'person', seq: 1, start_ms: 11000, dur_s: 8, std_time: 8, outlier_flag: 0, type: '装配', hand: 'R', desc: '固定零件', va_class: 'VA', rating: 1, allowance: 0 },
+  { element_id: 'machine-c1-a', actor_kind: 'machine', cycle_id: 'machine-c1', seq: 2, start_ms: 2000, dur_s: 4, std_time: 0, outlier_flag: 0, type: '机器自动', hand: 'B', desc: '设备压合', va_class: 'NVA' },
+  { element_id: 'machine-c1-b', actor_kind: 'machine', cycle_id: 'machine-c1', seq: 3, start_ms: 5000, dur_s: 3, std_time: 0, outlier_flag: 0, type: '机器自动', hand: 'B', desc: '设备压合', va_class: 'NVA' },
+  { element_id: 'machine-c2-a', actor_kind: 'machine', cycle_id: 'machine-c2', seq: 2, start_ms: 11000, dur_s: 10, std_time: 0, outlier_flag: 0, type: '机器自动', hand: 'B', desc: '设备压合', va_class: 'NVA' },
+  { element_id: 'machine-c2-b', actor_kind: 'machine', cycle_id: 'machine-c2', seq: 3, start_ms: 20000, dur_s: 8, std_time: 0, outlier_flag: 0, type: '机器自动', hand: 'B', desc: '设备压合', va_class: 'NVA' },
+];
+const machineParallelAggregation = aggregateCycleElements(machineParallelElements, machineParallelCycles);
+assert.equal(machineParallelAggregation.actions.length, 1, 'pure machine observations must not become personnel actions');
+assert.equal(machineParallelAggregation.actions[0].std_time, 4);
+const machineParallelMetrics = computeCycleMetrics(machineParallelCycles, machineParallelElements);
+assert.equal(machineParallelMetrics.standard_ct_average, 4, 'human-machine auxiliary duration does not increase personnel CT');
+const humanMachineMetrics = computeCycleMetrics(
+  machineParallelCycles,
+  machineParallelElements,
+  [],
+  'human_machine',
+);
+assert.equal(humanMachineMetrics.standard_ct_average, 4, 'human-machine mode uses personnel CT and ignores auxiliary machine time');
+const pureMachineMetrics = computeCycleMetrics(
+  machineParallelCycles,
+  machineParallelElements,
+  [],
+  'machine_only',
+);
+assert.equal(pureMachineMetrics.standard_ct_average, 7.67, 'pure machine CT is interval-union time divided by total good quantity');
+assert.equal(pureMachineMetrics.observed_ct_average, 7.67, 'pure machine observed CT uses equipment intervals rather than video cycle span');
+assert.equal(pureMachineMetrics.average_batch_ct, 11.5, 'pure machine batch time reflects equipment runtime per observation cycle');
+assert.equal(pureMachineMetrics.sample_stdev, 1.77);
+assert.ok(Math.abs(pureMachineMetrics.cv - Math.sqrt(3.125) / 7.25) < 1e-10);
+
+const pureMachineValidation = validateSubmission({
+  elements: [{
+    seq: 1, start_ms: 1000, dur_s: 5, actor_kind: 'machine', hand: 'B',
+    type: '机器自动', desc: '设备自动压合', va_class: 'NVA', cycle_id: 'machine-c1',
+  }],
+  cycle_count: 3,
+  cv: 0,
+  ...validationPolicy,
+}, {}, {});
+assert.deepEqual(pureMachineValidation.errors, [], 'pure machine work does not require personnel rating or allowance');
+const invalidMachineValidation = validateSubmission({
+  elements: [{
+    seq: 1, start_ms: 1000, dur_s: 5, actor_kind: 'machine', hand: 'B',
+    type: '机器自动', desc: '设备自动压合', va_class: 'NVA', cycle_id: 'machine-c1',
+    rating: 1, allowance: 0.15,
+  }],
+  cycle_count: 3,
+  cv: 0,
+  ...validationPolicy,
+}, {}, {});
+assert.ok(invalidMachineValidation.errors.some((issue) => /不使用人员评比或宽放/.test(issue.message)));
+
 const highVariationCycles = [
   { cycle_id: 'v1', start_ms: 0, end_ms: 10000, good_qty: 1, status: 'normal', include_in_stats: 1 },
   { cycle_id: 'v2', start_ms: 10000, end_ms: 30000, good_qty: 1, status: 'normal', include_in_stats: 1 },

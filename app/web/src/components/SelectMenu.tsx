@@ -25,6 +25,8 @@ interface Props {
   triggerClassName?: string;
   /** 错误态：红框红底（替代原生 select 的 in-err，如表单必填校验失败） */
   error?: boolean;
+  required?: boolean;
+  ariaDescribedBy?: string;
 }
 
 /**
@@ -36,7 +38,10 @@ interface Props {
  * 交互对齐原生 select：↑↓/Enter/Esc/Home/End、可打印字符 typeahead 跳到匹配项、
  * 点击外部关闭、下方空间不足自动向上翻转（Flip）。
  */
-export default function SelectMenu({ value, options, onChange, placeholder = '请选择', ariaLabel, disabled, triggerStyle, triggerClassName, error }: Props) {
+export default function SelectMenu({
+  value, options, onChange, placeholder = '请选择', ariaLabel, disabled, triggerStyle, triggerClassName, error,
+  required, ariaDescribedBy,
+}: Props) {
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -132,6 +137,8 @@ export default function SelectMenu({ value, options, onChange, placeholder = '�
         className={`sm-trigger${triggerClassName ? ` ${triggerClassName}` : ''}${error ? ' sm-err' : ''}`}
         style={triggerStyle}
         aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-describedby={ariaDescribedBy}
         aria-invalid={error || undefined}
         aria-expanded={open}
         disabled={disabled}
@@ -147,6 +154,7 @@ export default function SelectMenu({ value, options, onChange, placeholder = '�
           ref={listRef}
           className="sm-menu"
           role="listbox"
+          aria-required={required || undefined}
           style={{ top: pos.top, left: pos.left, width: pos.width }}
           onKeyDown={onKeyDown}
         >

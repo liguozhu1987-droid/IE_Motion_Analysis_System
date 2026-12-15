@@ -57,6 +57,7 @@ async function main() {
   const taskResponse = await request('POST', '/tasks', token, {
     line_id: lineId,
     name: `产线分析快照验证-${suffix}`,
+    no_project: true,
     period_start: '2026-11-01',
     period_end: '2026-11-05',
     round_type: 'baseline',
@@ -152,6 +153,7 @@ async function main() {
   const taskTwoResponse = await request('POST', '/tasks', token, {
     line_id: lineId,
     name: `同工位隔离任务-${suffix}`,
+    no_project: true,
     station_ids: [stationIds[0]],
   });
   assert.equal(taskTwoResponse.status, 201, `创建同工位第二任务失败: ${JSON.stringify(taskTwoResponse.data)}`);

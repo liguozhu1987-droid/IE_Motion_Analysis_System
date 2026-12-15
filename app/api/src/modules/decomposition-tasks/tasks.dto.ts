@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, IsArray, IsIn, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
 
 /** ISO 日期（DATE 列两种方言读回形态不同，统一用 'YYYY-MM-DD' 字符串入库与回传） */
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -90,6 +90,11 @@ export class CreateTaskDto {
   @MaxLength(64)
   project_no_snapshot?: string;
 
+  /** 显式声明任务不绑定 CMC 项目；与缺省项目号区分，避免沿用产线项目回退。 */
+  @IsOptional()
+  @IsBoolean()
+  no_project?: boolean;
+
   /** 纳入任务的工位；省略 = 该产线全部工位，所选工位仅在该任务范围授权 */
   @IsOptional()
   @IsArray()
@@ -130,6 +135,15 @@ export class SelectAnalysisVersionDto {
   @IsOptional()
   @IsIn(['manual', 'ai_assisted'])
   element_source?: 'manual' | 'ai_assisted';
+}
+
+export class UpdateTaskStationOperationModeDto {
+  @IsInt()
+  @Min(1)
+  bol_version!: number;
+
+  @IsIn(['person_only', 'human_machine', 'machine_only'])
+  operation_mode!: 'person_only' | 'human_machine' | 'machine_only';
 }
 
 export class AddTaskMemberDto {

@@ -3,7 +3,11 @@ import { CycleObservation } from '../../entities/cycle-observation.entity';
 import { aggregateCycleElements } from '../elements/cycle-metrics';
 import { machineIntervalSeconds } from './plan-source-activities';
 
-export type PlanningSourceElement = Element & { machine_interval_s?: number };
+export type PlanningSourceElement = Element & {
+  machine_interval_s?: number;
+  sample_element_ids?: string[];
+  outlier_element_ids?: string[];
+};
 
 function scopeKey(row: {
   station_id: string;

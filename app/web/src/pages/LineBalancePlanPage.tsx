@@ -26,6 +26,7 @@ import {
   formatPlanTime,
   groupParallelMachineItems,
   groupPlanIssues,
+  isOperatorAssignablePlanItem,
   movePlanItemWithinOperator,
   normalizePlanCode,
   planCumulativeCtByItemKey,
@@ -101,15 +102,19 @@ function toDraftItem(item: LineBalancePlanItem): DraftPlanItem {
 }
 
 function createDraftItem(stations: LineBalancePlanStation[], operators: LineBalancePlanOperator[], items: DraftPlanItem[]): DraftPlanItem {
+  const station = stations.find((row) => row.operation_mode !== 'machine_only') ?? stations[0];
+  const machineOnly = station?.operation_mode === 'machine_only';
   return {
     client_key: localKey(),
     source_element_id: null,
     source_segment_id: null,
     source_seq: null,
     description: '新增计划作业',
-    station_id: stations[0]?.station_id ?? '',
-    op_code: operators[0]?.op_code ?? '',
-    time_category: 'work',
+    station_id: station?.station_id ?? '',
+    station_operation_mode: station?.operation_mode ?? 'person_only',
+    source_actor_kind: machineOnly ? 'machine' : null,
+    op_code: machineOnly ? '' : operators[0]?.op_code ?? '',
+    time_category: machineOnly ? 'machine' : 'work',
     standard_time_s: 0,
     activity_kind: 'cycle',
     frequency_qty: 1,
@@ -257,6 +262,7 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
   const selectedPlanId = bundle?.plan.plan_id ?? '';
   const canEdit = Boolean(bundle?.can_edit && bundle.plan.status === 'draft' && canWrite);
   const stationOptions = useMemo(() => bundle?.stations ?? [], [bundle?.stations]);
+  const hasOperatorStations = stationOptions.some((station) => station.operation_mode !== 'machine_only');
   const stationById = useMemo(
     () => new Map(stationOptions.map((station) => [station.station_id, station])),
     [stationOptions],
@@ -281,13 +287,15 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
         || a.index - b.index;
     });
   }, [items, operatorOptions]);
-  const selectedItemCount = items.filter((item) => selectedItemKeys.has(item.client_key)).length;
+  const operatorAssignableItems = items.filter(isOperatorAssignablePlanItem);
+  const selectedItemCount = operatorAssignableItems.filter((item) => selectedItemKeys.has(item.client_key)).length;
 
   useEffect(() => {
     if (selectAllItemsRef.current) {
-      selectAllItemsRef.current.indeterminate = selectedItemCount > 0 && selectedItemCount < items.length;
+      selectAllItemsRef.current.indeterminate = selectedItemCount > 0
+        && selectedItemCount < operatorAssignableItems.length;
     }
-  }, [items.length, selectedItemCount]);
+  }, [operatorAssignableItems.length, selectedItemCount]);
 
   const handleTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
     let nextIndex: number | null = null;
@@ -302,10 +310,34 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
   };
 
   const updateItem = (key: string, patch: Partial<DraftPlanItem>) => {
+    const currentItem = items.find((item) => item.client_key === key);
+    if (!currentItem) return;
+    const nextStation = stationById.get(patch.station_id ?? currentItem.station_id);
+    const nextCategory = patch.time_category ?? currentItem.time_category;
+    if (nextStation?.operation_mode === 'machine_only' && nextCategory !== 'machine') {
+      setError('纯设备工位只能包含 Machine 作业；请先选择人机联合或纯人工工位。');
+      return;
+    }
+    const normalizedPatch: Partial<DraftPlanItem> = {
+      ...patch,
+      station_operation_mode: nextStation?.operation_mode ?? 'person_only',
+      ...(nextStation?.operation_mode === 'machine_only'
+        ? { op_code: '', operator_required: false, source_actor_kind: 'machine' }
+        : {}),
+    };
     setError(null);
     setDraftTouched(true);
     setPreviewAnalysis(null);
-    setItems((current) => current.map((item) => item.client_key === key ? { ...item, ...patch } : item));
+    setItems((current) => current.map((item) => item.client_key === key
+      ? { ...item, ...normalizedPatch }
+      : item));
+    if (nextStation?.operation_mode === 'machine_only') {
+      setSelectedItemKeys((current) => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    }
   };
 
   const addItem = () => {
@@ -413,8 +445,8 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
   };
 
   const assignmentTargetCount = (opCode: string) => assignmentDisplayRows.filter(({ item, machineItem }) => {
-    const rowItems = machineItem ? [item, machineItem] : [item];
-    const selected = selectedItemCount > 0
+    const rowItems = [item, ...(machineItem ? [machineItem] : [])].filter(isOperatorAssignablePlanItem);
+    const selected = selectedItemKeys.size > 0
       ? rowItems.some((rowItem) => selectedItemKeys.has(rowItem.client_key))
       : rowItems.some((rowItem) => !rowItem.op_code);
     return selected && rowItems.some((rowItem) => rowItem.op_code !== opCode);
@@ -465,7 +497,7 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
       source_seq: item.source_seq,
       description: item.description,
       station_id: item.station_id,
-      op_code: item.op_code,
+      op_code: item.station_operation_mode === 'machine_only' ? '' : item.op_code,
       time_category: item.time_category,
       standard_time_s: Number(item.standard_time_s),
       activity_kind: item.activity_kind,
@@ -477,7 +509,7 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
       wait_mode: item.wait_mode,
       walk_from_station_id: item.walk_from_station_id,
       walk_to_station_id: item.walk_to_station_id,
-      operator_required: Boolean(item.operator_required),
+      operator_required: item.station_operation_mode === 'machine_only' ? false : Boolean(item.operator_required),
     })),
     removed_items: pendingRemovals.map(({ item, reason }) => {
       const station = stationById.get(item.station_id);
@@ -691,6 +723,8 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
       station_code: stationById.get(item.station_id)?.station_code ?? item.station_code_snapshot ?? null,
       time_category: item.time_category,
       standard_time_s: item.standard_time_s,
+      source_actor_kind: item.source_actor_kind,
+      station_operation_mode: item.station_operation_mode,
     }))),
     [assignmentDisplayRows, stationById],
   );
@@ -915,11 +949,17 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
                       );
                     })}
                   </ol>
-                  {operatorOptions.length === 0 && <span className="lbp-fieldset-hint">尚未配置 OP，请先添加。</span>}
-                  <button type="button" className="btn ghost sm" onClick={addOperator}>添加 OP</button>
+                  {operatorOptions.length === 0 && (
+                    <span className="lbp-fieldset-hint">
+                      {hasOperatorStations ? '尚未配置 OP，请先添加。' : '纯设备工位无需 OP。'}
+                    </span>
+                  )}
+                  {hasOperatorStations && (
+                    <button type="button" className="btn ghost sm" onClick={addOperator}>添加 OP</button>
+                  )}
                 </div>
                 <p className="lbp-setup-hint">
-                  勾选作业后，可在目标 OP 上一次分配所选项；未勾选时，按钮会把所有未分配作业分给该 OP。
+                  人员作业可分配给 OP；纯设备工位仅计入工位 CT，不分配给任何 OP。
                 </p>
               </div>
 
@@ -957,9 +997,10 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
                             ref={selectAllItemsRef}
                             type="checkbox"
                             aria-label="选择全部计划作业"
-                            checked={items.length > 0 && selectedItemCount === items.length}
+                            checked={operatorAssignableItems.length > 0
+                              && selectedItemCount === operatorAssignableItems.length}
                             onChange={(event) => setSelectedItemKeys(event.target.checked
-                              ? new Set(items.map((item) => item.client_key))
+                              ? new Set(operatorAssignableItems.map((item) => item.client_key))
                               : new Set())}
                           />
                         </th>
@@ -1021,7 +1062,9 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
                         const machineTimed = machineItem
                           ? wctTimelineById.get(machineItem.item_id ?? machineItem.client_key)
                           : undefined;
-                        const rowKeys = [item.client_key, ...(machineItem ? [machineItem.client_key] : [])];
+                        const rowKeys = [item, ...(machineItem ? [machineItem] : [])]
+                          .filter(isOperatorAssignablePlanItem)
+                          .map((rowItem) => rowItem.client_key);
                         const stationCt = stationCtByItemKey.get(item.client_key);
                         const orderBlocks = operatorOrderBlocks.get(item.op_code) ?? [];
                         const orderBlockIndex = orderBlocks.indexOf(Number(item.op_order));
@@ -1040,8 +1083,11 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
                             <td className="lbp-selection-cell">
                               <input
                                 type="checkbox"
-                                aria-label={`选择第 ${index + 1} 项：${item.description}`}
+                                aria-label={rowKeys.length > 0
+                                  ? `选择第 ${index + 1} 项：${item.description}`
+                                  : `第 ${index + 1} 项设备作业不分配 OP`}
                                 checked={rowKeys.some((key) => selectedItemKeys.has(key))}
+                                disabled={rowKeys.length === 0}
                                 onChange={(event) => setSelectedItemKeys((current) => {
                                   const next = new Set(current);
                                   for (const key of rowKeys) {
@@ -1053,17 +1099,21 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
                               />
                             </td>
                             <th scope="row">
-                              <SelectMenu
-                                ariaLabel={`第 ${index + 1} 项 OP`}
-                                triggerClassName="lbp-select"
-                                value={item.op_code}
-                                placeholder="选择 OP"
-                                options={[
-                                  { value: '', label: '未分配' },
-                                  ...operatorOptions.map((operator) => ({ value: operator.op_code, label: operator.op_code })),
-                                ]}
-                                onChange={(value) => updateItem(item.client_key, { op_code: value })}
-                              />
+                              {item.station_operation_mode === 'machine_only'
+                                ? <span className="lbp-fieldset-hint" title="纯设备作业计入工位 CT，不计入 OP 人工负荷">设备 · 不分配 OP</span>
+                                : (
+                                  <SelectMenu
+                                    ariaLabel={`第 ${index + 1} 项 OP`}
+                                    triggerClassName="lbp-select"
+                                    value={item.op_code}
+                                    placeholder="选择 OP"
+                                    options={[
+                                      { value: '', label: '未分配' },
+                                      ...operatorOptions.map((operator) => ({ value: operator.op_code, label: operator.op_code })),
+                                    ]}
+                                    onChange={(value) => updateItem(item.client_key, { op_code: value })}
+                                  />
+                                )}
                             </th>
                             <td className="lbp-code-cell">{code || '—'}</td>
                             <td>
@@ -1149,7 +1199,9 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
                                 category={item.time_category}
                                 description={item.description}
                                 stationCode={station?.station_code ?? item.station_code_snapshot ?? '—'}
-                                opCode={item.op_code || '未分配'}
+                                opCode={item.station_operation_mode === 'machine_only'
+                                  ? '设备 · 不分配 OP'
+                                  : item.op_code || '未分配'}
                                 parallelSegments={machineItem ? [{
                                   startSeconds: machineTimed?.start_s ?? null,
                                   endSeconds: machineTimed?.end_s ?? null,
@@ -1182,24 +1234,28 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
                                       aria-label={`删除第 ${index + 1} 项人员作业${machineItem ? '，设备作业仍保留' : ''}`}>删除</button>
                                   </div>
                                   <div className="lbp-item-advanced">
-                                    <div className="lbp-sequence-controls" aria-label="调整当前 OP 的作业顺序">
-                                      <button type="button" className="btn ghost sm"
-                                        disabled={orderBlockIndex <= 0}
-                                        onClick={() => reorderPlanItem(item.client_key, -1)}>↑ 前移</button>
-                                      <button type="button" className="btn ghost sm"
-                                        disabled={orderBlockIndex < 0 || orderBlockIndex >= orderBlocks.length - 1}
-                                        onClick={() => reorderPlanItem(item.client_key, 1)}>↓ 后移</button>
-                                    </div>
+                                    {isOperatorAssignablePlanItem(item) && (
+                                      <div className="lbp-sequence-controls" aria-label="调整当前 OP 的作业顺序">
+                                        <button type="button" className="btn ghost sm"
+                                          disabled={orderBlockIndex <= 0}
+                                          onClick={() => reorderPlanItem(item.client_key, -1)}>↑ 前移</button>
+                                        <button type="button" className="btn ghost sm"
+                                          disabled={orderBlockIndex < 0 || orderBlockIndex >= orderBlocks.length - 1}
+                                          onClick={() => reorderPlanItem(item.client_key, 1)}>↓ 后移</button>
+                                      </div>
+                                    )}
                                     <label className="lbp-advanced-field">
                                       <span>工位顺序</span>
                                       <input type="number" min="1" step="1" value={item.station_order}
                                         onChange={(event) => updateItem(item.client_key, { station_order: Number(event.target.value) })} />
                                     </label>
-                                    <label className="lbp-advanced-field">
-                                      <span>OP 顺序</span>
-                                      <input type="number" min="1" step="1" value={item.op_order}
-                                        onChange={(event) => updateItem(item.client_key, { op_order: Number(event.target.value) })} />
-                                    </label>
+                                    {isOperatorAssignablePlanItem(item) && (
+                                      <label className="lbp-advanced-field">
+                                        <span>OP 顺序</span>
+                                        <input type="number" min="1" step="1" value={item.op_order}
+                                          onChange={(event) => updateItem(item.client_key, { op_order: Number(event.target.value) })} />
+                                      </label>
+                                    )}
                                     <label className="lbp-advanced-field">
                                       <span>并行组</span>
                                       <input value={item.parallel_group ?? ''} maxLength={36}
@@ -1254,14 +1310,14 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
                                         </label>
                                       </>
                                     )}
-                                    {item.time_category === 'machine' && (
+                                    {item.time_category === 'machine' && isOperatorAssignablePlanItem(item) && (
                                       <label className="lbp-checkbox">
                                         <input type="checkbox" checked={Boolean(item.operator_required)}
                                           onChange={(event) => updateItem(item.client_key, { operator_required: event.target.checked })} />
                                         人员需看守
                                       </label>
                                     )}
-                                    {machineItem && (
+                                    {machineItem && isOperatorAssignablePlanItem(machineItem) && (
                                       <label className="lbp-checkbox">
                                         <input type="checkbox" checked={Boolean(machineItem.operator_required)}
                                           onChange={(event) => updateItem(machineItem.client_key, { operator_required: event.target.checked })} />
@@ -1374,7 +1430,11 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
                       const stationCt = stationCtByItemKey.get(item.client_key);
                       return (
                         <tr key={item.client_key} className="lbp-code-color-row" style={{ backgroundColor: codeBackground }}>
-                          <th scope="row">{item.op_code || '未分配'}</th>
+                          <th scope="row">
+                            {item.station_operation_mode === 'machine_only'
+                              ? <span title="纯设备作业计入工位 CT，不计入 OP 人工负荷">设备 · 不分配 OP</span>
+                              : item.op_code || '未分配'}
+                          </th>
                           <td className="lbp-code-cell">{station?.station_code ?? item.station_code_snapshot ?? '—'}</td>
                           <td>{station?.station_name ?? item.station_name_snapshot ?? '—'}</td>
                           <td className="lbp-description-cell">
@@ -1404,7 +1464,9 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
                               category={item.time_category}
                               description={item.description}
                               stationCode={station?.station_code ?? item.station_code_snapshot ?? '—'}
-                              opCode={item.op_code || '未分配'}
+                              opCode={item.station_operation_mode === 'machine_only'
+                                ? '设备 · 不分配 OP'
+                                : item.op_code || '未分配'}
                               parallelSegments={machineItem ? [{
                                 startSeconds: machineTimed?.start_s ?? null,
                                 endSeconds: machineTimed?.end_s ?? null,

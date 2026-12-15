@@ -93,48 +93,35 @@ export function pairElements(prevActive: any[], currActive: any[], referencedIds
   return { pairs, added, removed, pairing_rate: pairingRate };
 }
 
-export interface LineBenefitParams {
-  daily_output: number;
+export interface FactoryHourlyRate {
   rate_yuan_per_hour: number;
-  realization_rate: number;
   configured_by: string | null;
   configured_at: string | null;
 }
 
-/**
- * 从 benefit_params 规则集取产线参数。兼容两种历史形态：
- *   lines[]（v3.0 API 在线发布形态）/ by_line{}（MVP 配置文件形态）。
- * 费率与日产量无默认值：缺失或非法 → 返回 null（阻止收益计算）。
- */
-export function getLineParams(json: any, lineId: string): LineBenefitParams | null {
-  const fromLines = (json?.lines ?? []).find((l: any) => l?.line_id === lineId);
-  const raw = fromLines ?? json?.by_line?.[lineId] ?? null;
-  if (!raw) return null;
-  const dailyOutput = Number(fromLines ? raw.daily_output : raw.daily_output);
-  const rate = Number(fromLines ? raw.rate_yuan_per_hour : raw.rate_yuan_per_hour);
-  const realization = Number(fromLines ? (raw.land_rate ?? 0.7) : (raw.realization_rate ?? 0.7));
-  if (!Number.isFinite(dailyOutput) || dailyOutput <= 0) return null;
-  if (!Number.isFinite(rate) || rate <= 0) return null;
-  if (!Number.isFinite(realization) || realization <= 0 || realization > 1) return null;
-  return {
-    daily_output: dailyOutput,
-    rate_yuan_per_hour: rate,
-    realization_rate: realization,
-    configured_by: raw.configured_by ?? null,
-    configured_at: raw.configured_at ?? null,
+export function getFactoryHourlyRate(json: unknown, factoryCode: string | null | undefined): FactoryHourlyRate | null {
+  type BenefitFactory = {
+    factory_code?: string;
+    rate_yuan_per_hour?: number | string;
+    configured_by?: string | null;
+    configured_at?: string | null;
   };
-}
+  type BenefitConfig = {
+    factories?: BenefitFactory[];
+  };
 
-/** 年化收益 = 节省秒数 × 日产量 × 365 × 费率(元/工时) ÷ 3600 × 落地率（文档03 §4） */
-export function estimateBenefit(deltaCt: number, params: LineBenefitParams): Record<string, unknown> {
+  const config = json as BenefitConfig | null;
+  const code = String(factoryCode ?? '').trim().toUpperCase();
+  if (!code) return null;
+  const factory = Array.isArray(config?.factories)
+    ? config.factories.find((item) => String(item?.factory_code ?? '').trim().toUpperCase() === code)
+    : undefined;
+  if (!factory) return null;
+  const rate = Number(factory.rate_yuan_per_hour);
+  if (!Number.isFinite(rate) || rate <= 0) return null;
   return {
-    saved_s_per_unit: deltaCt,
-    daily_output: params.daily_output,
-    rate_yuan_per_hour: params.rate_yuan_per_hour,
-    realization_rate: params.realization_rate,
-    annual_yuan: round2((deltaCt * params.daily_output * 365 * params.rate_yuan_per_hour / 3600) * params.realization_rate),
-    formula: '节省秒数×日产量×365×费率(元/工时)÷3600×落地率',
-    configured_by: params.configured_by,
-    configured_at: params.configured_at,
+    rate_yuan_per_hour: rate,
+    configured_by: factory.configured_by ?? null,
+    configured_at: factory.configured_at ?? null,
   };
 }

@@ -145,28 +145,46 @@ async function serviceContract() {
   };
   const links = [
     { tenant_id: 'tenant-1', task_id: 'task-1', station_id: 'station-1', station_code_snapshot: 'S01',
-      station_name_snapshot: '前横梁装配', bol_version: 2, seq_no: 1, membership_status: 'active' },
+      station_name_snapshot: '前横梁装配', bol_version: 2, seq_no: 1, membership_status: 'active',
+      operation_mode: 'human_machine' },
     { tenant_id: 'tenant-1', task_id: 'task-1', station_id: 'station-2', station_code_snapshot: 'S02',
       station_name_snapshot: '后横梁装配', bol_version: 1, seq_no: 2, membership_status: 'active' },
+    { tenant_id: 'tenant-1', task_id: 'task-1', station_id: 'station-4', station_code_snapshot: 'M01',
+      station_name_snapshot: '纯设备工位', bol_version: 2, seq_no: 3, membership_status: 'active',
+      operation_mode: 'machine_only' },
     { tenant_id: 'tenant-1', task_id: 'task-1', station_id: 'station-3', station_code_snapshot: 'S03',
       station_name_snapshot: '未选工位', bol_version: 1, seq_no: 3, membership_status: 'active' },
   ];
+  let stationFindCalls = 0;
   const repositories = {
     TaskStation: { find: async () => links },
     DecompositionSegment: { find: async () => [] },
-    Station: { find: async () => [
-      { station_id: 'station-1', station_code: 'S01', name: '前横梁装配' },
-      { station_id: 'station-2', station_code: 'S02', name: '后横梁装配' },
-    ] },
+    Station: { find: async () => {
+      stationFindCalls += 1;
+      return stationFindCalls === 1
+        ? [
+          { station_id: 'station-1', station_code: 'S01', name: '前横梁装配' },
+          { station_id: 'station-2', station_code: 'S02', name: '后横梁装配' },
+        ]
+        : [{ station_id: 'station-4', station_code: 'M01', name: '纯设备工位' }];
+    } },
     Element: { find: async () => [
       element({ element_id: 'e1', station_id: 'station-1', seq: 1, cycle_id: 'c1', std_time: 4,
         machine_desc: '设备压合', machine_start_ms: 1000, machine_end_ms: 2250 }),
       element({ element_id: 'e1-cycle-2', station_id: 'station-1', seq: 1, cycle_id: 'c2', std_time: 6 }),
+      element({ element_id: 'machine-c1', station_id: 'station-1', seq: 3, cycle_id: 'c1',
+        actor_kind: 'machine', type: '机器自动', desc: '设备自动压合', dur_s: 2, std_time: 0 }),
+      element({ element_id: 'machine-c2', station_id: 'station-1', seq: 3, cycle_id: 'c2',
+        actor_kind: 'machine', type: '机器自动', desc: '设备自动压合', dur_s: 4, std_time: 0 }),
       element({ element_id: 'e-variant', station_id: 'station-1', seq: 2, cycle_id: 'c2',
         type: '检查', desc: '循环新增检查动作', dur_s: 2, std_time: 4 }),
       element({ element_id: 'e1-excluded', station_id: 'station-1', seq: 1, cycle_id: 'c3', std_time: 99 }),
       element({ element_id: 'e2', station_id: 'station-2', bol_version: 1, type: '走动',
         desc: '移送部件至下一工位', dur_s: 1.5, std_time: 1.72 }),
+      element({ element_id: 'machine-only-c1', station_id: 'station-4', seq: 1, cycle_id: 'machine-cycle-1',
+        actor_kind: 'machine', type: '机器自动', desc: '设备压合', start_ms: 1000, dur_s: 2, std_time: 0 }),
+      element({ element_id: 'machine-only-c2', station_id: 'station-4', seq: 1, cycle_id: 'machine-cycle-2',
+        actor_kind: 'machine', type: '机器自动', desc: '设备压合', start_ms: 11000, dur_s: 6, std_time: 0 }),
       element({ element_id: 'old', station_id: 'station-1', bol_version: 1, seq: 2,
         desc: '旧版本动作', std_time: 8 }),
       element({ element_id: 'ai', station_id: 'station-1', source: 'ai_assisted', seq: 3,
@@ -178,6 +196,10 @@ async function serviceContract() {
       { cycle_id: 'c1', station_id: 'station-1', bol_version: 2, cycle_no: 1, start_ms: 0, end_ms: 10000, good_qty: 1, status: 'normal', include_in_stats: 1 },
       { cycle_id: 'c2', station_id: 'station-1', bol_version: 2, cycle_no: 2, start_ms: 10000, end_ms: 20000, good_qty: 1, status: 'normal', include_in_stats: 1 },
       { cycle_id: 'c3', station_id: 'station-1', bol_version: 2, cycle_no: 3, start_ms: 20000, end_ms: 30000, good_qty: 1, status: 'abnormal', include_in_stats: 0 },
+      { cycle_id: 'machine-cycle-1', station_id: 'station-4', bol_version: 2, cycle_no: 1,
+        start_ms: 0, end_ms: 10000, good_qty: 1, status: 'normal', include_in_stats: 1 },
+      { cycle_id: 'machine-cycle-2', station_id: 'station-4', bol_version: 2, cycle_no: 2,
+        start_ms: 10000, end_ms: 20000, good_qty: 1, status: 'normal', include_in_stats: 1 },
     ] },
   };
   const ds = {
@@ -209,7 +231,7 @@ async function serviceContract() {
     tenantId: 'tenant-1', username: 'tester', displayName: '测试员',
   });
   assert.equal(result.stationCount, 2);
-  assert.equal(result.actionCount, 3);
+  assert.equal(result.actionCount, 4);
   assert.equal(result.projectInfoFound, true);
 
   const workbook = new ExcelJS.Workbook();
@@ -221,13 +243,14 @@ async function serviceContract() {
     'all original BOL charts remain present with the additional worksheet');
   const wct = workbook.getWorksheet('Assembly WCT');
   assert.equal(wct.getCell('E8').value, 5, 'included cycles are averaged into one WCT action');
-  assert.equal(wct.getCell('F8').value, null, 'the auxiliary machine interval is not added to the WCT Machine column');
+  assert.equal(wct.getCell('F8').value, 1.25, 'human-machine interval is recorded beside the person action');
   assert.equal(wct.getCell('D8').value, '取出工件并装入工装', 'the first included cycle supplies the action description');
   assert.equal(wct.getCell('D10').value, '【循环变体】循环新增检查动作');
   assert.equal(wct.getCell('E10').value, 0, 'low-coverage variant remains visible but is excluded from standard time');
-  assert.equal(wct.getCell('G14').value, 1.72);
-  assert.equal(wct.getCell('B14').value, 'S02');
-  assert.equal(wct.getCell('B16').value, null, 'unselected stations and old versions are excluded');
+  assert.equal(wct.getCell('F12').value, 3, 'human-machine independent device time is recorded as Machine');
+  assert.equal(wct.getCell('G16').value, 1.72);
+  assert.equal(wct.getCell('B16').value, 'S02');
+  assert.equal(wct.getCell('B18').value, null, 'unselected stations and old versions are excluded');
   const overview = workbook.getWorksheet('Overview BOL');
   assert.equal(overview.getCell('J4').value, 'CMC 项目名称');
   assert.equal(overview.getCell('J5').value, 'CMC Type');
@@ -240,12 +263,35 @@ async function serviceContract() {
   assert.equal(sos.getCell('B6').value, 'S02');
   assert.equal(sos.getCell('F5').value, 'O');
   assert.equal(sos.getCell('G6').value, 'O');
+  assert.doesNotMatch(sos.getCell('D5').value.formula, /'Assembly WCT'!\$F/,
+    'human-machine records are not added to station CT');
+
+  const machineOnlyResult = await service.export('task-1', 'station-4', {
+    tenantId: 'tenant-1', username: 'tester', displayName: '测试员',
+  });
+  const machineOnlyWorkbook = new ExcelJS.Workbook();
+  await machineOnlyWorkbook.xlsx.load(machineOnlyResult.buffer);
+  assert.equal(machineOnlyWorkbook.getWorksheet('Assembly WCT').getCell('F8').value, 4,
+    'pure machine samples are normalized by good quantity');
+  const machineOnlySos = machineOnlyWorkbook.getWorksheet('Assembly SOS');
+  assert.equal(machineOnlySos.getCell('B5').value, 'M01');
+  assert.equal(machineOnlySos.getCell('D5').value, 4, 'pure machine cycle CT is written to SOS');
+  assert.equal(machineOnlySos.getCell('F5').value, null, 'pure machine station has no operator mark');
   const machineDetails = workbook.getWorksheet('设备并行明细');
   assert.equal(machineDetails.getCell('A6').value, 'S01');
   assert.equal(machineDetails.getCell('C6').value, 1);
+  assert.equal(machineDetails.getCell('E6').value, '拿取');
+  assert.equal(machineDetails.getCell('L6').value, '人员附属设备区间');
   assert.equal(machineDetails.getCell('H6').value, '设备压合');
   assert.equal(machineDetails.getCell('K6').value, 1.25);
-  assert.equal(machineDetails.getCell('E3').value, 1.25);
+  assert.equal(machineDetails.getCell('C7').value, '样本归一');
+  assert.equal(machineDetails.getCell('E7').value, '—');
+  assert.equal(machineDetails.getCell('L7').value, '独立设备主体 · 样本归一');
+  assert.equal(machineDetails.getCell('H7').value, '设备自动压合');
+  assert.equal(machineDetails.getCell('I7').value, '—');
+  assert.equal(machineDetails.getCell('K7').value, 3, 'independent machine samples are normalized, not summed');
+  assert.equal(machineDetails.getCell('E3').value, 1.25, 'parallel interval summary excludes normalized machine samples');
+
 }
 
 async function extendedSosContract() {

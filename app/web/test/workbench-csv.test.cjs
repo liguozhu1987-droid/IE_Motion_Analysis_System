@@ -99,16 +99,17 @@ try {
     index('序号') < index('起点ms')
       && index('起点ms') < index('手别')
       && index('单件标准工时') < index('循环号')
-      && header.length === 26
-      && header[18] === '循环号'
-      && header[19] === '作业类别'
-      && header[20] === '周期频次'
-      && header[21] === '设备作业内容'
-      && header[24] === '设备运行时长s'
-      && header[25] === '等待时人员状态'
-      && rows.every((row) => row.length === 26));
+      && header.length === 27
+      && header[18] === '要素来源'
+      && header[19] === '循环号'
+      && header[20] === '作业类别'
+      && header[21] === '周期频次'
+      && header[22] === '设备作业内容'
+      && header[25] === '设备运行时长s'
+      && header[26] === '等待时人员状态'
+      && rows.every((row) => row.length === 27));
   ok('导入兼容必需列名保持不变',
-    ['序号', '手别', '类型', '描述', '时长s', 'VA类别', '异常标记', '异常原因', '评比', '宽放']
+    ['序号', '作业主体', '手别', '类型', '描述', '时长s', 'VA类别', '异常标记', '异常原因', '评比', '宽放']
       .every((name) => index(name) >= 0));
   ok('动作按起点排序并导出止点、标准工时与评定状态',
     first[index('序号')] === '1'
@@ -144,6 +145,22 @@ try {
     standardTime: () => 1.15,
   }));
   ok('已提交要素从 VA 改判审计标记还原理由列', savedReasonRows[1][index('VA改判理由')] === '装入产品的物料');
+  const machineRows = parseCsv(buildWorkbenchDraftCsv({
+    stationCode: 'QR-01',
+    elements: [{
+      seq: 1, start_ms: 1000, dur_s: 6, actor_kind: 'machine', hand: 'B',
+      type: '机器自动', desc: '设备自动压合', va_class: 'NVA', outlier_flag: 0,
+    }],
+    cycles: [],
+    standardTime: () => { throw new Error('machine rows must not request personnel standard time'); },
+  }));
+  ok('独立设备主体导出时无手别、评比或人员标准工时',
+    machineRows[1][index('作业主体')] === '设备'
+      && machineRows[1][index('手别')] === '—'
+      && machineRows[1][index('评比')] === '—'
+      && machineRows[1][index('单件标准工时')] === '—'
+      && machineRows[1][index('设备作业内容')] === '设备自动压合'
+      && machineRows[1][index('设备运行时长s')] === '6');
   ok('CSV 带 BOM 且逗号、双引号、换行可无损往返',
     parseCsv(buildWorkbenchDraftCsv({
       stationCode: 'QR-01',

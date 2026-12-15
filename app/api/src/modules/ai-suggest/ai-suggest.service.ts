@@ -21,7 +21,7 @@ import {
   CompactElement, SuggestUserPayload,
 } from './prompt';
 import { ValidationContext, RawSuggestion, validateSuggestions, ValidatedItem } from './validator';
-import { ComputeParams, maxTokensFor, scoreBatch, sortWithVerif } from './calculator';
+import { maxTokensFor, scoreBatch, sortWithVerif } from './calculator';
 import { round2 } from '../../core/shared/util';
 import { REJECT_REASON_LABELS } from '../../core/improvement/constants';
 import { TaskScopeService } from '../../core/task-scope/task-scope.service';
@@ -89,7 +89,7 @@ type SuggestSource = 'mixed' | 'manual' | 'ai_assisted';
 /**
  * AI 改善建议服务（合并实施规格书 §1-§5）。
  * 复用：analyzeStation 口径（active 要素）/ LlmGateway（熔断/月度 token）
- * / checkRedlines 语义（本模块内实现，零修改现有引擎文件）/ estimateBenefit 公式口径。
+ * / checkRedlines 语义（本模块内实现，零修改现有引擎文件）。
  *
  * v3.46 双来源线（镜像 ai-waste 的双线隔离模式，两模块代码相互独立）：
  *  - mixed 为 legacy 默认口径（无 source query 参数的契约逐字节不变——存量批次默认值即 mixed）；
@@ -635,9 +635,8 @@ export class AiSuggestService {
     const raws: RawSuggestion[] = parsed!.map(stripNumbers);
     const vr = validateSuggestions(raws, ctx);
 
-    // 数字计算（正产线参数不可用 → dailyOutput=null → annual_yuan=null 无假金额，铁律②）
-    const params: ComputeParams = { dailyOutput: null, rateYuanPerHour: null, realizationRate: 0.7 };
-    const scores = scoreBatch(vr.items, params);
+    // 单工位 AI 建议不含任务年度 Volume 与瓶颈变化，收益仅在任务级产线对比计算。
+    const scores = scoreBatch(vr.items);
 
     const latency = Date.now() - t0;
     const dropped = Math.max(0, raws.length - vr.items.length);
@@ -990,9 +989,8 @@ export class AiSuggestService {
     // 记录 token 用量
     await this.batchRepo.update({ batch_id: batchId }, { tokens_used: tokensUsed } as any);
 
-    // 数字计算（est_save_s 已在 R2.4 算出；priority/tier/annual_yuan 此处补齐）
-    const params = this.lineParams(station.line_id);
-    const scores = scoreBatch(vr.items, params);
+    // 单工位 AI 建议不含任务年度 Volume 与瓶颈变化，收益仅在任务级产线对比计算。
+    const scores = scoreBatch(vr.items);
     const rawJson = JSON.stringify(parsed).slice(0, 20000);
 
     await this.batchRepo.transaction(async (mgr) => {
@@ -1022,21 +1020,6 @@ export class AiSuggestService {
       }
     });
     return vr.items;
-  }
-
-  /** 产线收益参数（复用 getLineParams 口径；未配置 → null，无假金额 P0-5） */
-  private lineParams(lineId: string): ComputeParams {
-    const json = this.rules.getActive('benefit_params').json;
-    const fromLines = (json?.lines ?? []).find((l: any) => l?.line_id === lineId);
-    const raw = fromLines ?? json?.by_line?.[lineId] ?? null;
-    if (!raw) return { dailyOutput: null, rateYuanPerHour: null, realizationRate: null };
-    const dailyOutput = Number(raw.daily_output);
-    const rate = Number(raw.rate_yuan_per_hour ?? raw.rate);
-    const land = Number(raw.land_rate ?? raw.realization_rate ?? 0.7);
-    if (!Number.isFinite(dailyOutput) || dailyOutput <= 0 || !Number.isFinite(rate) || rate <= 0) {
-      return { dailyOutput: null, rateYuanPerHour: null, realizationRate: null };
-    }
-    return { dailyOutput, rateYuanPerHour: rate, realizationRate: Number.isFinite(land) && land > 0 ? land : 0.7 };
   }
 
   /** 缓存克隆：结果建议复制到新批次（tokens_used=0、cache_from 记源）。读**原始实体**（VO 的 element_ids 是数组，不能回写实体列） */

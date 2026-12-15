@@ -4,7 +4,7 @@
  */
 const assert = require('node:assert');
 const {
-  estimateSaveSeconds, estimateAnnualYuan, scoreBatch,
+  estimateSaveSeconds, scoreBatch,
 } = require('../dist/src/core/improvement/scoring.js');
 const {
   SCORING_MODEL_VERSION, MOTION_ECONOMY_CODES, REJECT_REASON_CODES,
@@ -32,10 +32,7 @@ check('S 类缺省 factor=0.5', () => assert.strictEqual(estimateSaveSeconds(10,
 check('ST<=0 → 0', () => assert.strictEqual(estimateSaveSeconds(0, 'R', 0.8), 0));
 
 check('批内归一化 P1/P2', () => {
-  const scored = scoreBatch(
-    [{ est_save_s: 10, difficulty: 1 }, { est_save_s: 5, difficulty: 1 }],
-    { dailyOutput: null, rateYuanPerHour: null, realizationRate: null },
-  );
+  const scored = scoreBatch([{ est_save_s: 10, difficulty: 1 }, { est_save_s: 5, difficulty: 1 }]);
   assert.deepStrictEqual(scored.map((s) => s.priority), [100, 50]);
   assert.deepStrictEqual(scored.map((s) => s.tier), ['P1', 'P2']);
   assert.strictEqual(scored[0].annual_yuan, null);
@@ -44,15 +41,10 @@ check('批内归一化 P1/P2', () => {
 check('红线未确认封顶 P2', () => {
   const [s] = scoreBatch(
     [{ est_save_s: 10, difficulty: 1, needsRedlineConfirm: true }],
-    { dailyOutput: null, rateYuanPerHour: null, realizationRate: null },
   );
   assert.strictEqual(s.priority, 100);
   assert.strictEqual(s.tier, 'P2');
-});
-
-check('年化收益公式', () => {
-  const y = estimateAnnualYuan(10, { dailyOutput: 1000, rateYuanPerHour: 45, realizationRate: 0.7 });
-  assert.strictEqual(y, 31937.5);
+  assert.strictEqual(s.annual_yuan, null);
 });
 
 check('常量口径', () => {

@@ -18,7 +18,7 @@
 
 | # | 口径 | 代码证据 |
 |---|---|---|
-| B1 | 动素 19 类 = VA8 + RNVA6 + NVA4；**「词表 41 类」是 MS1.0 历史口径（19+22），2026-11-19 实码纠正**：`motion_standard.json` 当前 MS1.6（MS1.4 起 **14 一级+14 二级=28 类**；MS1.6 补齐 移动/检查/机器自动 描述格式）、`va_rules.json` RV3.64 与后端 `util.ts:13-28` 实为 **44 类**（19+25）。**AI 分类不查词表**：motion 只输出 6 类硬编码字面量（`motion.ts:495-518`）、hand 恒「其他」（`segmentation.ts:213`）；**但描述模板与 SOP 动词候选查 `motion_standard`**（`AiSegmentPage.tsx:192-204,1172-1174`），后端强校验 SOP 动词在词表内（`stations.service.ts:526-528`） | `app/config/rules/motion_standard.json`；`app/config/rules/va_rules.json`；`app/api/src/core/shared/util.ts:13-28`；`deliverables/AI自动分解模块深度理解_20261119.md` §4 |
+| B1 | 动素 19 类 = VA8 + RNVA6 + NVA4；**「词表 41 类」是 MS1.0 历史口径（19+22），2026-11-19 实码纠正**：`motion_standard.json` 当前 MS1.6（MS1.4 起 **14 一级+14 二级=28 类**；MS1.6 补齐 移动/检查/机器自动 描述格式）、`va_rules.json` RV3.64 与后端 `util.ts:13-28` 实为 **44 类**（19+25）。**AI 分类不查词表**：motion 仍输出 6 类硬编码字面量；hand 候选按时间重叠复用帧差分类（覆盖至少一半区间才采纳，冲突/不足则保留「其他」），仅作人工复核建议。`FLIP_HANDEDNESS` 默认开启，但真实左右手方向仍待清晰视频核验。**描述模板与 SOP 动词候选查 `motion_standard`**，后端强校验 SOP 动词在词表内 | `app/config/rules/motion_standard.json`；`app/config/rules/va_rules.json`；`app/api/src/core/shared/util.ts:13-28`；`app/web/src/ai-segment/hand-classification.ts`；`app/web/src/ai-segment/handedness.ts`；`deliverables/AI自动分解模块深度理解_20261119.md` §4 |
 | B2 | **RNVA（不是 NNVA）**：必要非增值只能压缩不能直接删，全链路符号统一 | `AGENT必读.md` 看板 #50；`va_rules.json` RV1.1 |
 | B3 | 检查 = RNVA（客户/规范要求），无依据返检 = NVA；VA 非绝对：操作族默认 RNVA，对象为装入产品的物料/零部件→VA | `business_rules` 历史裁决；`app/api/src/modules/analysis/engine.ts:43-64` |
 | B4 | **VA 归类单一来源** = `va_rules` 规则表（可配置 + rv）。改判必须写结构化标记 `[VA改判\|原:x\|新:y\|理由:z\|人:w\|日期]`，无理由后端 V1 拦截；类型变更时前端剥离旧标记 | `app/api/src/modules/elements/validation.ts`；`app/web/src/diff.ts` |
@@ -33,7 +33,7 @@
 | C2 | `rating` / `allowance` / **`std_time`** 三列**落库**；DTO 可选；复用要素默认**不连带**评比/宽放（防跨工位 ST 虚假一致） | `app/api/src/entities/element.entity.ts:30-32`；`modules/elements/dto.ts:20-21`；`WorkbenchPage.tsx:1865-1868` |
 | C3 | **CT 与 VA/RNVA/NVA 占比一律基于 `std_time`**，不是裸 `dur_s`；异常时长同样按 ST | `app/api/src/modules/analysis/engine.ts:190,192,216` |
 | C4 | 批量导出含评比/宽放/ST 三列，说明行明写 ST 公式；`Σ四桶 = ΣST = CT` 三级校验失败不出表 | `app/api/src/modules/batch-export/workbook.ts:262-265,439` |
-| C5 | **收益公式固定**：`节省秒数 × 日产量 × 365 × 费率(元/h) ÷ 3600 × 落地率`；费率/日产量**无默认值**，未配置即阻断（不猜） | `app/config/benefit_params.json`；`modules/compare/` |
+| C5 | **年化收益仅在任务级产线场景计算**：`年节省工时 = (改善前全线瓶颈 CT - 改善后全线瓶颈 CT) × 当前任务项目 CBCO cbco_records.Volume / 3600`，Volume 取 `Year=下一自然年`；`年化收益 = 年节省工时 × 工厂小时费率`。新建任务必须绑定所选产线的 CMC `program_number` 并保存快照，或显式选择无项目；显式无项目不得回退产线项目。旧任务快照为空/占位值时，才回退同租户 `t_line.product_project`。单工位建议/Case 只保留单件节省秒数，不生成年金额。缺项目号/Volume/CMC 时无法计算年节省工时；缺工厂映射/有效费率时保留可计算的工时，但不计算金额并提示。不回退到其他项目、产线费率或默认值。日产量、落地率不再参与收益计算 | `app/api/src/modules/compare/line-scenario-engine.ts`、`compare.service.ts`、`decomposition-tasks/tasks.service.ts`、`settings.controller.ts`、`ai-suggest/calculator.ts` |
 | C6 | 样本充分性：至少 3 个有效循环即可通过 V3；CV 持续展示但不提高循环数门槛；不足 3 个时，任务负责人/管理员可填写原因覆盖 | `app/config/rules/cycle_sample_policy.json`；`app/api/src/modules/elements/validation.ts`；`app/web/src/pages/WorkbenchPage.tsx` |
 | C7 | 止点恒等式 `start_ms + round(量化 dur_s × 1000)`；时间量纲统一（起点整数毫秒、时长 10ms 网格） | `modules/elements/validation.ts` V2；`AGENT必读.md` 看板 #82 |
 | C8 | 帧级精度按视频实测 fps 吸附（23.976~120），时间码 `mm:ss.mmm`；**负 playbackRate 必抛异常**，倒放一律「点按后退」 | `app/web/src/video/useVideoEngine.ts` |

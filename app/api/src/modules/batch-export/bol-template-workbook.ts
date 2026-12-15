@@ -2,6 +2,7 @@ import ExcelJS from 'exceljs';
 import JSZip = require('jszip');
 import { readFile } from 'node:fs/promises';
 import { stripVaMarker } from '../../core/shared/util';
+import type { TaskStationOperationMode } from '../../entities/task-station.entity';
 import type { TimeBucket } from './time-buckets';
 import { addMachineDetailsWorksheet, type MachineDetailRow } from './machine-details';
 
@@ -22,12 +23,16 @@ export interface BolAction {
   description: string;
   timeBucket: TimeBucket;
   standardTime: number;
+  machineTime?: number;
+  sequence?: number;
 }
 
 export interface BolStation {
   code: string;
   name: string;
   actions: BolAction[];
+  operationMode?: TaskStationOperationMode;
+  machineCt?: number | null;
 }
 
 export interface BolWorkbookModel {
@@ -88,6 +93,10 @@ function writeWct(sheet: ExcelJS.Worksheet, stations: BolStation[]) {
         wait: 8,
       }[action.timeBucket];
       sheet.getCell(rowNumber, timeColumn).value = action.standardTime;
+      const machineTime = Number(action.machineTime);
+      if (action.timeBucket !== 'machine' && Number.isFinite(machineTime) && machineTime > 0) {
+        sheet.getCell(rowNumber, 6).value = machineTime;
+      }
       rowNumber += WCT_ROW_STRIDE;
     }
     if (index < populatedStations.length - 1) rowNumber += WCT_ROW_STRIDE;
@@ -108,6 +117,7 @@ function writeSosRowFormulas(sheet: ExcelJS.Worksheet, rowNumber: number) {
 
 function writeSos(sheet: ExcelJS.Worksheet, stations: BolStation[]) {
   const populatedStations = stations.filter((station) => station.actions.length > 0);
+  const operatorStations = populatedStations.filter((station) => station.operationMode !== 'machine_only');
   const codes = [...new Set(populatedStations.map((station) => station.code).filter(Boolean))];
   const extraStationRows = Math.max(0, codes.length - SOS_TEMPLATE_OPERATOR_COUNT);
   const lastStationRow = SOS_FIRST_ROW + codes.length - 1;
@@ -133,7 +143,7 @@ function writeSos(sheet: ExcelJS.Worksheet, stations: BolStation[]) {
 
   const lastOperatorColumn = Math.max(
     SOS_TEMPLATE_LAST_OPERATOR_COL,
-    SOS_FIRST_OPERATOR_COL + populatedStations.length - 1,
+    SOS_FIRST_OPERATOR_COL + operatorStations.length - 1,
   );
   if (lastOperatorColumn > SOS_TEMPLATE_LAST_OPERATOR_COL) {
     sheet.unMergeCells(`F3:${sheet.getColumn(SOS_TEMPLATE_LAST_OPERATOR_COL).letter}3`);
@@ -181,7 +191,15 @@ function writeSos(sheet: ExcelJS.Worksheet, stations: BolStation[]) {
     sheet.getCell(SOS_FIRST_ROW + index, 2).value = code;
   });
   const rowByCode = new Map(codes.map((code, index) => [code, SOS_FIRST_ROW + index]));
-  populatedStations.forEach((station, index) => {
+  populatedStations.forEach((station) => {
+    const rowNumber = rowByCode.get(station.code);
+    if (rowNumber === undefined) return;
+    if (station.operationMode === 'machine_only') {
+      const machineCt = Number(station.machineCt);
+      sheet.getCell(rowNumber, 4).value = Number.isFinite(machineCt) && machineCt > 0 ? machineCt : null;
+    }
+  });
+  operatorStations.forEach((station, index) => {
     const rowNumber = rowByCode.get(station.code);
     if (rowNumber !== undefined) sheet.getCell(rowNumber, SOS_FIRST_OPERATOR_COL + index).value = 'O';
   });

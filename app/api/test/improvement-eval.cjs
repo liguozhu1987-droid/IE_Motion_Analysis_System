@@ -44,7 +44,7 @@ function analyze(elements) {
 {
   const elements = [el('E1', 1, '持住', 2.5, '扶住壳体等待装配', 'L', 'NVA')];
   const a = analyze(elements);
-  const ca = buildCandidates(a, ecrsa, null);
+  const ca = buildCandidates(a, ecrsa);
   check('持住：VA 归类 NVA', a.elements[0].va_effective === 'NVA', a.elements[0]);
   check('持住：命中「持住」浪费', a.wastes.some((w) => w.waste === '持住'), a.wastes.map((w) => w.waste));
   check('持住：措施含治具', ca.some((c) => /治具/.test(c.measure)), ca.map((c) => c.measure));
@@ -55,7 +55,7 @@ function analyze(elements) {
 {
   const elements = [el('E2', 1, '移物', 2.2, '取前壳', 'R', 'VA'), el('E3', 2, '移物', 2.2, '取前壳', 'R', 'VA')];
   const a = analyze(elements);
-  const ca = buildCandidates(a, ecrsa, null);
+  const ca = buildCandidates(a, ecrsa);
   const types = a.wastes.map((w) => w.waste);
   check('移物：命中「搬运」', types.includes('搬运'), types);
   check('移物：命中「重复取放」', types.includes('重复取放'), types);
@@ -66,7 +66,7 @@ function analyze(elements) {
 {
   const elements = [el('E4', 1, '检查', 1.5, '目检外观', 'R', 'RNVA'), el('E5', 2, '检查', 1.5, '目检外观', 'R', 'RNVA')];
   const a = analyze(elements);
-  const ca = buildCandidates(a, ecrsa, null);
+  const ca = buildCandidates(a, ecrsa);
   check('检查：默认 RNVA', a.elements[0].va_effective === 'RNVA', a.elements[0]);
   check('检查：命中「检验冗余」', a.wastes.some((w) => w.waste === '检验冗余'), a.wastes.map((w) => w.waste));
   check('检查：措施含取消/合并检验', ca.some((c) => /取消|合并/.test(c.measure)), ca.map((c) => c.measure));

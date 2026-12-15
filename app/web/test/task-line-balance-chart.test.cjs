@@ -27,6 +27,7 @@ async function main() {
       formatPlanTime,
       groupParallelMachineItems,
       groupPlanIssues,
+      isOperatorAssignablePlanItem,
       movePlanItemWithinOperator,
       normalizePlanCode,
       planCumulativeCtByItemKey,
@@ -369,6 +370,27 @@ async function main() {
     const unassignedAssignment = assignPlanItemsToOperator(assignmentRows, 'OP02', new Set());
     assert.deepEqual(unassignedAssignment.assignedKeys, ['move-b']);
     assert.equal(unassignedAssignment.items.find((item) => item.client_key === 'move-b').op_order, 5);
+    const pureMachineAssignment = {
+      client_key: 'pure-machine',
+      op_code: 'OP02',
+      op_order: 2,
+      station_operation_mode: 'machine_only',
+      time_category: 'machine',
+      description: '设备压合',
+    };
+    assert.equal(isOperatorAssignablePlanItem(pureMachineAssignment), false);
+    const blockedMachineAssignment = assignPlanItemsToOperator(
+      [pureMachineAssignment],
+      'OP01',
+      new Set(['pure-machine']),
+    );
+    assert.deepEqual(blockedMachineAssignment.assignedKeys, []);
+    assert.equal(blockedMachineAssignment.items[0].op_code, 'OP02', 'pure equipment rows never enter operator assignment');
+    assert.deepEqual(
+      movePlanItemWithinOperator([pureMachineAssignment], 'pure-machine', 1),
+      [pureMachineAssignment],
+      'pure equipment rows cannot be reordered within an OP sequence',
+    );
     const reorderedRows = movePlanItemWithinOperator([
       { client_key: 'first', op_code: 'OP01', op_order: 1 },
       { client_key: 'pair-work', op_code: 'OP01', op_order: 2 },
@@ -419,6 +441,8 @@ async function main() {
       { client_key: 'station-b-first', station_code: 'PA12', time_category: 'work', standard_time_s: 5 },
       { client_key: 'station-a-second', station_code: 'PA10', time_category: 'walk', standard_time_s: 4 },
       { client_key: 'station-a-machine', station_code: 'PA10', time_category: 'machine', standard_time_s: 99 },
+      { client_key: 'station-a-independent-machine', station_code: 'PA10', time_category: 'machine', standard_time_s: 6, source_actor_kind: 'machine' },
+      { client_key: 'station-machine-only', station_code: 'PA11', time_category: 'machine', standard_time_s: 12, station_operation_mode: 'machine_only' },
       { client_key: 'station-a-wait', station_code: 'PA10', time_category: 'wait', standard_time_s: 2 },
       { client_key: 'no-code-first', station_code: null, time_category: 'work', standard_time_s: 7 },
       { client_key: 'no-code-second', station_code: null, time_category: 'work', standard_time_s: 3 },
@@ -428,10 +452,12 @@ async function main() {
       ['station-b-first', 5],
       ['station-a-second', 24],
       ['station-a-machine', 24],
+      ['station-a-independent-machine', 24],
+      ['station-machine-only', 12],
       ['station-a-wait', 26],
       ['no-code-first', 7],
       ['no-code-second', 3],
-    ], 'CT accumulates visible Work/Walk/Wait rows per station Code and excludes Machine rows');
+    ], 'CT accumulates Work/Walk/Wait except pure machine stations, which count Machine rows only');
 
     const issueGroups = groupPlanIssues([
       { code: 'invalid-time', item_ids: ['item-a'], message: 'invalid time item-a' },
@@ -492,7 +518,9 @@ async function main() {
     assert.match(planPage, /autoFocus/);
     assert.doesNotMatch(planPage, /operator-wct|OperatorWorkCombinationChart|来源要素 #/);
     assert.match(planPage, /assignPlanItemsToOperator/);
-    assert.match(planPage, /time_category: 'work'/);
+    assert.match(planPage, /设备 · 不分配 OP/);
+    assert.match(planPage, /isOperatorAssignablePlanItem/);
+    assert.match(planPage, /time_category: machineOnly \? 'machine' : 'work'/);
     assert.doesNotMatch(planPage, /lbp-time-placeholder/);
     assert.match(planPage, /<h2 id="lbp-validation-title">送审校验<\/h2>/);
     assert.doesNotMatch(planPage, /需要处理的问题/);

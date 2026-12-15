@@ -141,22 +141,22 @@ const SID = 'L01-ST99';
   const vers2 = await call('GET', `/stations/${SID}/versions`);
   ok('versions = [v1封存, v2当前]', vers2.status === 200 && vers2.data.length === 2 && vers2.data[0].is_sealed && vers2.data[1].is_current);
 
-  console.log('— 9. 收益参数（lines 整体替换语义）—');
+  console.log('— 9. 收益参数（只维护工厂费率）—');
   const bp0 = await call('GET', '/config/benefit-params');
-  ok('benefit-params GET → lines 数组', bp0.status === 200 && Array.isArray(bp0.data.lines));
+  ok('benefit-params GET → factories 数组且无 lines', bp0.status === 200
+    && Array.isArray(bp0.data.factories) && !Object.prototype.hasOwnProperty.call(bp0.data, 'lines'));
   // ie1 只有 benefit-read：保存应 403（权限正确执行，前端也会隐藏按钮）
-  const bpDenied = await call('POST', '/config/benefit-params', { lines: [{ line_id: 'L01', rate_yuan_per_hour: 45, daily_output: 2000, land_rate: 0.7 }] });
+  const bpDenied = await call('POST', '/config/benefit-params', { factories: bp0.data.factories });
   ok('ie1 保存参数 → 403（settings:benefit-write 缺失）', bpDenied.status === 403);
   // 换 admin（持有 settings:benefit-write）完成保存
   const adminLogin = await call('POST', '/auth/login', { username: 'admin', password: '123456' }, false);
   access = adminLogin.data.accessToken;
-  const merged = [...(bp0.data.lines ?? []).filter((l) => l.line_id !== 'L01'),
-    { line_id: 'L01', rate_yuan_per_hour: 45, daily_output: 2000, land_rate: 0.7, configured_by: 'admin', configured_at: '2026-10-22' }];
-  const bp1 = await call('POST', '/config/benefit-params', { lines: merged });
-  ok('admin benefit-params POST 合并保存', (bp1.status === 200 || bp1.status === 201) && (bp1.data.lines ?? []).some((l) => l.line_id === 'L01' && l.daily_output === 2000));
+  const bp1 = await call('POST', '/config/benefit-params', { factories: bp0.data.factories });
+  ok('admin benefit-params POST 保存工厂费率', (bp1.status === 200 || bp1.status === 201)
+    && Array.isArray(bp1.data.factories) && !Object.prototype.hasOwnProperty.call(bp1.data, 'lines'));
   access = rf.data.accessToken; // 换回 ie1 继续后续步骤
   const cmp2 = await call('GET', `/stations/${SID}/compare`);
-  ok('配置后 compare 收益可算', cmp2.status === 200 && cmp2.data.benefit && cmp2.data.benefit.annual_yuan > 0, `annual=${cmp2.data.benefit?.annual_yuan}`);
+  ok('工位 compare 不计算单工位货币收益', cmp2.status === 200 && cmp2.data.benefit === undefined);
 
   console.log('— 10. 登出 —');
   const out = await call('POST', '/auth/logout', { refreshToken: refresh }, false);

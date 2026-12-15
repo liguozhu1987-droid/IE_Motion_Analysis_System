@@ -259,13 +259,19 @@ select {
 .block {
   position: absolute; top: 6px; bottom: 6px; border-radius: 0; border: 1px solid var(--steel-line);
   background: var(--steel-bg); color: var(--ink); font-size: 11px; padding: 2px 7px; overflow: hidden;
-  cursor: pointer; user-select: none; white-space: nowrap;
+  cursor: pointer; user-select: none; white-space: nowrap; font-family: inherit; text-align: left;
 }
 .block.va   { background: var(--teal-bg);  border-color: var(--teal-line);  color: #1f5e51; }
 .block.rnva { background: var(--amber-bg); border-color: var(--amber-line); color: #7a5400; }
 .block.nva  { background: var(--red-bg);   border-color: var(--red-line);   color: #8f2c25; }
 .block.outlier { opacity: 0.55; border-style: dashed; }
 .block.selected { outline: 2px solid var(--steel); z-index: 4; }
+.block:focus-visible,
+.wb-machine-block:focus-visible { outline: 3px solid var(--steel); outline-offset: 2px; z-index: 6; }
+@media (forced-colors: active) {
+  .block:focus-visible,
+  .wb-machine-block:focus-visible { outline-color: Highlight; }
+}
 /* 握把宽度 min(9px, 45%)：避免窄半块左右握把重叠导致拖拽错判（勿改，v3.29 修复） */
 .block .grip { position: absolute; top: 0; bottom: 0; width: min(9px, 45%); cursor: ew-resize; }
 .block .grip.l { left: 0; }

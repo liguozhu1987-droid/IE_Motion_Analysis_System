@@ -86,7 +86,7 @@ async function main() {
       for (const [key, name, n] of [['t1', 'Phase3契约测试-读取侧A', 4], ['t2', 'Phase3契约测试-读取侧B', 3]]) {
         const r = await postJson('/api/tasks', {
           line_id: lineId, name, period_start: '2026-11-01', period_end: '2026-11-05',
-          round_type: 'baseline', station_ids: [stationId],
+          round_type: 'baseline', station_ids: [stationId], no_project: true,
         }, token);
         assert.equal(r.status, 201, `建任务失败 ${r.status}: ${JSON.stringify(r.data)}`);
         const id = r.data.task_id;

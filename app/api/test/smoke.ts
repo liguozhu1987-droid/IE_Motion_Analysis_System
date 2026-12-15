@@ -252,7 +252,7 @@ async function main() {
   // —— 6. 业务写入（权限+租户上下文自动注入）——
   const smokeTask = await api(base, 'POST', '/api/tasks', {
     token: admin.data.accessToken,
-    body: { line_id: 'L01', name: '冒烟测试任务', station_ids: ['L01-ST01', 'L01-ST02'] },
+    body: { line_id: 'L01', name: '冒烟测试任务', station_ids: ['L01-ST01', 'L01-ST02'], no_project: true },
   });
   checkR('创建任务级冒烟上下文', smokeTask, smokeTask.status === 200 || smokeTask.status === 201);
   smokeTaskId = smokeTask.data?.task_id ?? null;
@@ -342,13 +342,14 @@ async function main() {
   check('收益参数可读', params.status === 200 && typeof params.data?.formula === 'string');
   const putParams = await api(base, 'POST', '/api/config/benefit-params', {
     token: admin.data.accessToken,
-    body: { lines: [{ line_id: 'L01', daily_output: 2000, rate_yuan_per_hour: 45, land_rate: 0.7 }] },
+    body: { factories: params.data?.factories ?? [] },
   });
   checkR('收益参数发布（规则版本切换）', putParams, (putParams.status === 200 || putParams.status === 201) && !!putParams.data?.rule_set_id);
   const paramsAfter = await api(base, 'GET', '/api/config/benefit-params', { token: admin.data.accessToken });
   // v3.19 版本号治理：rv 不再手工递增，发布撞车自动顺延（RV1.0 → RV1.1 → …），断言语义化
-  check('发布后即时生效（lines 形态：L01 2000件/日）', /^RV1\.\d+$/.test(String(paramsAfter.data?.version))
-    && (paramsAfter.data?.lines ?? []).some((l: any) => l.line_id === 'L01' && l.daily_output === 2000), paramsAfter.data);
+  check('发布后即时生效（工厂小时费率数组）', /^RV1\.\d+$/.test(String(paramsAfter.data?.version))
+    && Array.isArray(paramsAfter.data?.factories)
+    && JSON.stringify(paramsAfter.data.factories) === JSON.stringify(params.data?.factories ?? []), paramsAfter.data);
 
   // —— 10. 审计留痕（按库类型直连校验：sqlite 用 node:sqlite，mssql 用 mssql 驱动）——
   if (cfg.dbType === 'sqlite') {
@@ -656,7 +657,7 @@ async function main() {
   check('L3 消除：持住未匹配 Δstd=2.88', p2?.quality === 'unmatched' && p2?.rule === 'removed' && p2?.delta_std === 2.88);
   check('新增要素进入 added（可避免延迟）', (cmp.data?.added ?? []).length === 1 && cmp.data?.added?.[0]?.type === '可避免延迟');
   check('消除要素进入 removed（持住）', (cmp.data?.removed ?? []).length === 1 && cmp.data?.removed?.[0]?.type === '持住');
-  check('收益估算（2000件/日×45元/h×0.7）= 13222.13 元/年', cmp.data?.benefit?.annual_yuan === 13222.13 && cmp.data?.params_configured === true, cmp.data?.benefit);
+  check('工位对比不计算单工位货币收益', cmp.data?.benefit === undefined && cmp.data?.params_configured === undefined);
   check('配对率≥60% 无低配对警告', (cmp.data?.warnings ?? []).length === 0);
 
   const cmpQ = await api(base, 'GET', `/api/stations/${cmpStationId}/compare?v1=2&v2=1`, { token: admin.data.accessToken });
@@ -727,7 +728,9 @@ async function main() {
   check('M06 优先级 59（P2）', m06?.priority === 59 && m06?.tier === 'P2', m06);
   check('候选按优先级降序', cands.every((c: any, i: number) => i === 0 || cands[i - 1].priority >= c.priority));
   check('CT=12.66 随候选结果带回', gen.data?.ct === 12.66);
-  check('日产量已配置（freq_configured=true, 2000件/日, 无提示）', gen.data?.freq_configured === true && gen.data?.daily_output === 2000 && gen.data?.note === null);
+  check('单工位建议提示需在任务级产线对比计算收益',
+    !Object.prototype.hasOwnProperty.call(gen.data ?? {}, 'daily_output')
+      && gen.data?.note?.includes('任务级产线对比'));
   check('规则版本带回（ecrsa_map 与快照一致）', gen.data?.rule_versions?.ecrsa_map === (rules.data as any)?.ecrsa_map?.version, gen.data?.rule_versions);
   const beforeAdopt = await api(base, 'GET', `/api/improvements?station_id=${sugStationId}`, { token: admin.data.accessToken });
   check('候选不落库（铁律①：生成后建议清单仍为空）', beforeAdopt.status === 200 && (beforeAdopt.data?.improvements ?? []).length === 0);
@@ -827,8 +830,9 @@ async function main() {
     (sugReport.data?.problem?.involved ?? []).length === 1 && sugReport.data.problem.involved[0].desc === '手持住扶壳体'
     && sugReport.data.problem.involved[0].std_time === 3.68, sugReport.data?.problem?.involved);
   check('收益区：年化=18779.25 元（2.94s×2000件×365×45元/h÷3600×0.7）',
-    sugReport.data?.benefit?.annual_yuan === 18779.25 && sugReport.data?.benefit?.before_ct === 12.66
-    && sugReport.data?.benefit?.after_ct === 11.28 && sugReport.data?.benefit?.params_configured === true, sugReport.data?.benefit);
+    sugReport.data?.benefit?.annual_yuan === null && sugReport.data?.benefit?.before_ct === 12.66
+    && sugReport.data?.benefit?.after_ct === 11.28
+    && sugReport.data?.benefit?.calculation_scope === 'task_line_scenario', sugReport.data?.benefit);
   check('报告含5步实施指引与4栏签署', (sugReport.data?.steps ?? []).length === 5 && (sugReport.data?.signatures ?? []).length === 4);
   check('报告状态=已验证', sugReport.data?.status === '已验证');
 

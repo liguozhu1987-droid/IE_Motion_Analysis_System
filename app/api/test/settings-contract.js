@@ -34,10 +34,12 @@ const RULE_CODES = [
   console.log('== 1. 收益参数 ==');
   const p = await api('/config/benefit-params', admin);
   ok(p.status === 200 && typeof p.body.version === 'string', '参数读取 200 + version', p.body?.version);
-  ok(Array.isArray(p.body.lines), 'lines 数组形态（兼容 by_line 历史）', `${p.body?.lines?.length} 行`);
-  ok(typeof p.body.formula === 'string' && p.body.formula.includes('365'), '公式回显含 365 天口径');
-  const bad = p.body.lines.filter((l) => !(l.rate_yuan_per_hour > 0) || !(l.daily_output > 0) || !(l.land_rate > 0 && l.land_rate <= 1));
-  ok(bad.length === 0, '现有参数全部满足引擎校验（rate>0 / output>0 / 0<land≤1）');
+  ok(Array.isArray(p.body.factories), '只返回工厂费率数组', `${p.body?.factories?.length} 个工厂`);
+  ok(!Object.prototype.hasOwnProperty.call(p.body, 'lines'), '响应不再包含产线收益参数');
+  ok(typeof p.body.formula === 'string' && p.body.formula.includes('年度 Volume'), '公式回显含年度 Volume 与瓶颈 CT 口径');
+  const bad = p.body.factories.filter((factory) => factory.rate_yuan_per_hour != null
+    && !(Number(factory.rate_yuan_per_hour) > 0));
+  ok(bad.length === 0, '已配置工厂小时费率均大于 0');
 
   console.log('== 2. 规则库 ==');
   const snap = await api('/rules', admin);

@@ -19,7 +19,7 @@ export interface Candidate {
   /** 连续置信度 0–1，两位小数 */
   conf: number;
   tier: Tier;
-  /** 一期不承诺分类，恒为「其他」；仅作弱建议 */
+  /** 作业类型仅为弱建议；须由人工复核 */
   type: string;
   status: CandStatus;
   /** 批量确认预勾选：低置信默认 false */

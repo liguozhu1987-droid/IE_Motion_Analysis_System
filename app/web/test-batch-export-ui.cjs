@@ -308,7 +308,7 @@ const cleanupUiTask = async (name) => {
         return /锁定\s*v\d+/.test(row);
       })(), '切回后工位行');
 
-    ok('P9 「新建分解任务」展开表单：零原生 select、轮次/基线均自绘、含日期输入',
+    ok('P9 「新建分解任务」展开表单：零原生 select、轮次/基线/项目号均自绘、含日期输入',
       await clickByText(page, '新建分解任务') && await (async () => {
         await page.waitForSelector('.be-create', { timeout: 5000 });
         return await page.evaluate(() => ({
@@ -316,7 +316,7 @@ const cleanupUiTask = async (name) => {
           labels: [...document.querySelectorAll('.be-create .sm-trigger')].map((n) => n.getAttribute('aria-label')),
           inputs: document.querySelectorAll('.be-create .be-input').length,
         })).then((s) => s.selects === 0 && s.labels.includes('轮次')
-          && s.labels.includes('基线任务') && s.inputs >= 3);
+          && s.labels.includes('基线任务') && s.labels.includes('CMC 项目号（必填）') && s.inputs >= 3);
       })(), '新建表单');
 
     await setInputs(page, { name: uiTaskName, start: '2026-11-01', end: '2026-11-30' });
@@ -327,7 +327,14 @@ const cleanupUiTask = async (name) => {
         && ins.filter((i) => i.type === 'date').every((i) => !!i.value);
     }, uiTaskName));
 
-    ok('P11 基线任务选历史归集（自绘下拉）', await pickSelect(page, '基线任务', 'DT-LEGACY'));
+    await page.waitForFunction(() => {
+      const trigger = [...document.querySelectorAll('.be-create .sm-trigger')]
+        .find((item) => item.getAttribute('aria-label') === 'CMC 项目号（必填）');
+      return trigger && !trigger.disabled;
+    }, { timeout: 15000 });
+    ok('P11 明确选择无项目例外并选历史归集基线',
+      await pickSelect(page, 'CMC 项目号（必填）', '不关联 CMC 项目')
+        && await pickSelect(page, '基线任务', 'DT-LEGACY'));
     await page.screenshot({ path: path.join(SHOT, 'batch-export-task-create.png'), fullPage: false });
     console.log('    截图：' + path.join(SHOT, 'batch-export-task-create.png'));
 

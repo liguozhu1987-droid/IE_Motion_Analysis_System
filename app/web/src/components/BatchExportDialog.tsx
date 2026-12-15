@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   api, ApiError,
   type BatchExportRecord, type DecompositionTask, type LineAnalysis, type Station, type TaskDetail,
@@ -36,6 +36,8 @@ const TASK_STATUS_LABEL: Record<string, string> = {
   archived: '已归档',
   legacy: '历史归集',
 };
+type CmcProject = Awaited<ReturnType<typeof api.cmc.lineProjects>>[number];
+const NO_PROJECT_SELECTION = '__no_project__';
 
 /**
  * 批量导出弹窗（v3.61 MVP → v3.62 留档 → Phase 2 分解任务）。
@@ -59,6 +61,11 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
   const [newEnd, setNewEnd] = useState('');
   const [newRound, setNewRound] = useState('baseline');
   const [newBaseline, setNewBaseline] = useState('');
+  const [newProjects, setNewProjects] = useState<CmcProject[]>([]);
+  const [newProjectSelection, setNewProjectSelection] = useState('');
+  const [newProjectLoading, setNewProjectLoading] = useState(false);
+  const [newProjectLoadError, setNewProjectLoadError] = useState<string | null>(null);
+  const [newProjectError, setNewProjectError] = useState<string | null>(null);
   const [cloneFrom, setCloneFrom] = useState(true);
   const [createBusy, setCreateBusy] = useState(false);
   const [taskActionBusy, setTaskActionBusy] = useState(false);
@@ -147,6 +154,34 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, lineId, lockedTaskId]);
 
+  useEffect(() => {
+    if (!open || !showCreate) {
+      setNewProjects([]);
+      setNewProjectSelection('');
+      setNewProjectLoading(false);
+      setNewProjectLoadError(null);
+      setNewProjectError(null);
+      return;
+    }
+    let alive = true;
+    setNewProjects([]);
+    setNewProjectSelection('');
+    setNewProjectLoading(true);
+    setNewProjectLoadError(null);
+    setNewProjectError(null);
+    api.cmc.lines()
+      .then((cmcLines) => {
+        const selectedLine = cmcLines.find((line) => line.code === lineId);
+        return selectedLine ? api.cmc.lineProjects(selectedLine.cmc_line_id) : [];
+      })
+      .then((projects) => { if (alive) setNewProjects(projects); })
+      .catch((err: unknown) => {
+        if (alive) setNewProjectLoadError(err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => { if (alive) setNewProjectLoading(false); });
+    return () => { alive = false; };
+  }, [open, showCreate, lineId]);
+
   /* 任务切换：拉详情（工位集合 + 锁定版本）；失败不阻断兼容模式 */
   useEffect(() => {
     if (!open || !taskId) { setTaskDetail(null); return; }
@@ -205,13 +240,29 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
   };
 
   /* 新建任务：可选从基线任务复制要素快照，使新任务立即可导出且与基线互不串 */
-  const handleCreateTask = async () => {
+  const handleCreateTask = async (event?: FormEvent<HTMLFormElement>) => {
+    event?.preventDefault();
     if (!newName.trim() || createBusy) return;
+    if (newProjectLoading || newProjectLoadError) return;
+    if (!newProjectSelection) {
+      setNewProjectError('请选择该产线的 CMC 项目号，或明确选择无项目任务');
+      return;
+    }
+    if (newProjectSelection !== NO_PROJECT_SELECTION
+      && !newProjects.some((project) => project.program_number === newProjectSelection)) {
+      setNewProjectError('所选项目已不在该产线的项目清单中，请重新选择');
+      return;
+    }
     setCreateBusy(true); setTaskErr(null);
+    setNewProjectError(null);
     try {
+      const projectBinding = newProjectSelection === NO_PROJECT_SELECTION
+        ? { no_project: true as const }
+        : { no_project: false as const, project_no_snapshot: newProjectSelection };
       const created = await api.createTask({
         line_id: lineId,
         name: newName.trim(),
+        ...projectBinding,
         period_start: newStart || undefined,
         period_end: newEnd || undefined,
         round_type: newRound,
@@ -301,6 +352,14 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
     { value: '', label: '（不设基线）' },
     ...(tasks ?? []).map((t) => ({ value: t.task_id, label: `${t.task_no} · ${t.name}` })),
   ];
+  const newProjectOptions = [
+    ...newProjects.map((project) => ({
+      value: project.program_number,
+      label: `${project.name} (${project.program_number})`,
+      hint: [project.customer, project.phase].filter(Boolean).join(' · '),
+    })),
+    { value: NO_PROJECT_SELECTION, label: '不关联 CMC 项目（不计算年收益）' },
+  ];
 
   return (
     <div className="modal-mask" onClick={close}>
@@ -375,7 +434,7 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
             {taskErr && <div className="be-err" role="alert">{taskErr}</div>}
 
             {showCreate && canWriteTask && !lockedTaskId && (
-              <div className="be-create">
+              <form className="be-create" onSubmit={(event) => void handleCreateTask(event)}>
                 <div className="be-create-grid">
                   <label className="be-field"><span>任务名称</span>
                     <input className="be-input" value={newName} maxLength={64} placeholder="如：2026 Q4 线平衡改善"
@@ -388,6 +447,25 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
                     <input className="be-input" type="date" value={newEnd} onChange={(e) => setNewEnd(e.target.value)} /></label>
                   <label className="be-field"><span>基线任务</span>
                     <SelectMenu ariaLabel="基线任务" value={newBaseline} onChange={setNewBaseline} options={baselineOptions} /></label>
+                  <label className="be-field"><span>CMC 项目号 <b aria-hidden="true">*</b></span>
+                    <SelectMenu ariaLabel="CMC 项目号（必填）" value={newProjectSelection} required
+                      onChange={(value) => { setNewProjectSelection(value); setNewProjectError(null); }}
+                      options={newProjectOptions}
+                      disabled={newProjectLoading || !!newProjectLoadError}
+                      error={!!newProjectError}
+                      ariaDescribedBy={newProjectLoadError ? 'batch-task-project-load-error'
+                        : newProjectError ? 'batch-task-project-error' : 'batch-task-project-help'}
+                      placeholder={newProjectLoading ? '正在加载产线项目…' : newProjectLoadError ? '加载失败' : '请选择项目号或无项目'} />
+                    {newProjectLoadError ? (
+                      <small id="batch-task-project-load-error" className="be-err" role="alert">
+                        加载 CMC 项目失败：{newProjectLoadError}。请收起后重新打开创建表单重试。
+                      </small>
+                    ) : newProjectError ? (
+                      <small id="batch-task-project-error" className="be-err" role="alert">{newProjectError}</small>
+                    ) : (
+                      <small id="batch-task-project-help" className="muted">项目号会保存为任务快照；无项目任务不回退到产线项目计算年收益。</small>
+                    )}
+                  </label>
                   <label className="be-field be-field-check"><input className="be-check" type="checkbox" checked={cloneFrom}
                     disabled={!newBaseline} onChange={(e) => setCloneFrom(e.target.checked)} />
                     <span>从基线复制要素作为新任务起点</span></label>
@@ -395,10 +473,12 @@ export default function BatchExportDialog({ open, lineId, stations, lineAnalysis
                 <div className="be-create-foot">
                   <span className="muted">任务号由服务端生成 DT-{'{YYYY}-{NNN}'}，租户内唯一不可变；复制要素只新增不修改基线。</span>
                   <div className="spacer" />
-                  <button className="btn primary sm" onClick={() => void handleCreateTask()}
-                    disabled={!newName.trim() || createBusy}>{createBusy ? '创建中…' : '创建并选中'}</button>
+                  <button className="btn primary sm" type="submit"
+                    disabled={!newName.trim() || createBusy || newProjectLoading || !!newProjectLoadError}>
+                    {createBusy ? '创建中…' : '创建并选中'}
+                  </button>
                 </div>
-              </div>
+              </form>
             )}
           </div>
 

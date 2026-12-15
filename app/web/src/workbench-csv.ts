@@ -2,6 +2,7 @@ export interface WorkbenchCsvElement {
   seq: number;
   start_ms: number;
   dur_s: number;
+  actor_kind?: 'person' | 'machine';
   hand: string;
   type: string;
   desc: string;
@@ -58,7 +59,7 @@ export function buildWorkbenchDraftCsv({
 }: BuildWorkbenchCsvOptions): string {
   const headers = [
     '工位编码', '版本', '序号', '起点ms', '止点ms', '时长s',
-    '手别', '类型', '描述', 'VA类别', 'VA改判理由',
+    '作业主体', '手别', '类型', '描述', 'VA类别', 'VA改判理由',
     '评比', '宽放', '评定状态', '单件标准工时',
     '异常标记', '异常原因', '要素来源',
     '循环号',
@@ -83,15 +84,16 @@ export function buildWorkbenchDraftCsv({
         Math.round(element.start_ms),
         Math.round(element.start_ms + element.dur_s * 1000),
         element.dur_s,
-        element.hand || '未记录',
+        element.actor_kind === 'machine' ? '设备' : '人员',
+        element.actor_kind === 'machine' ? '—' : element.hand || '未记录',
         element.type || '未填写',
         element.desc.trim() || '未填写',
         element.va_class || '未判定',
         vaReasonOf(element),
-        element.rating,
-        element.allowance,
-        ratingLabel,
-        standardTime(element),
+        element.actor_kind === 'machine' ? '—' : element.rating,
+        element.actor_kind === 'machine' ? '—' : element.allowance,
+        element.actor_kind === 'machine' ? '—' : ratingLabel,
+        element.actor_kind === 'machine' ? '—' : standardTime(element),
         isOutlier ? '是' : '否',
         isOutlier ? (element.outlier_reason?.trim() || '未填写') : '—',
         element.source === 'ai_assisted' ? 'AI辅助' : '人工',
@@ -100,16 +102,24 @@ export function buildWorkbenchDraftCsv({
         element.activity_kind === 'periodic'
           ? `每 ${Number(element.frequency_qty ?? 1)} ${element.frequency_unit === 'cycle' ? '循环' : '件'}`
           : '每循环一次',
-        element.machine_enabled
+        element.actor_kind === 'machine'
+          ? element.desc.trim() || '未填写'
+          : element.machine_enabled
           ? element.machine_desc?.trim() || '未填写'
           : '—',
-        element.machine_enabled && element.machine_start_ms != null
+        element.actor_kind === 'machine'
+          ? Math.round(element.start_ms)
+          : element.machine_enabled && element.machine_start_ms != null
           ? Math.round(element.machine_start_ms)
           : '—',
-        element.machine_enabled && element.machine_end_ms != null
+        element.actor_kind === 'machine'
+          ? Math.round(element.start_ms + element.dur_s * 1000)
+          : element.machine_enabled && element.machine_end_ms != null
           ? Math.round(element.machine_end_ms)
           : '—',
-        element.machine_enabled
+        element.actor_kind === 'machine'
+          ? element.dur_s
+          : element.machine_enabled
           && element.machine_start_ms != null
           && element.machine_end_ms != null
           && element.machine_end_ms > element.machine_start_ms

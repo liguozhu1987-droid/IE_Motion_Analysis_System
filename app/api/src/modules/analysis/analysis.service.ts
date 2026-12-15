@@ -18,10 +18,12 @@ import {
   elementsWithPeriodicUnitTime,
   type CycleActionSampleStats,
   type CycleElementTime,
+  type CycleSample,
 } from '../elements/cycle-metrics';
 import { loadCycleTemplateActions } from '../elements/cycle-template-actions';
 import { aggregateStationSegments, type StationSegmentAggregation } from '../elements/segment-metrics';
 import { makeBucketResolver } from '../batch-export/time-buckets';
+import { round2 } from '../../core/shared/util';
 
 export type AnalysisSource = 'manual' | 'ai_assisted';
 
@@ -47,6 +49,150 @@ function cycleActionOutliers(actions: Array<CycleElementTime & CycleActionSample
       effective_sample_count: action.effective_sample_count,
       eligible_cycle_count: action.eligible_cycle_count,
     }));
+}
+
+type MachineCtBreakdown = { va: number; rnva: number; nva: number };
+type MachineVaClass = keyof MachineCtBreakdown;
+
+function machineVaClass(element: CycleElementTime): MachineVaClass {
+  const explicitClassification = /\[VA(?:改判|确认)\|/.test(String(element.desc ?? ''));
+  if (element.va_class === 'NVA' && !explicitClassification) return 'rnva';
+  if (element.va_class === 'VA') return 'va';
+  if (element.va_class === 'NVA') return 'nva';
+  return 'rnva';
+}
+
+function intervalUnionSeconds(intervals: Array<{ start: number; end: number }>) {
+  const ordered = intervals.filter((interval) => interval.end > interval.start)
+    .sort((left, right) => left.start - right.start || left.end - right.end);
+  let totalMs = 0;
+  let start: number | null = null;
+  let end = 0;
+  for (const interval of ordered) {
+    if (start === null) {
+      start = interval.start;
+      end = interval.end;
+    } else if (interval.start <= end) {
+      end = Math.max(end, interval.end);
+    } else {
+      totalMs += end - start;
+      start = interval.start;
+      end = interval.end;
+    }
+  }
+  if (start !== null) totalMs += end - start;
+  return totalMs / 1000;
+}
+
+function machineOnlyCategoryBreakdown(
+  elements: CycleElementTime[],
+  cycles: CycleSample[],
+  ct: number,
+): MachineCtBreakdown {
+  const classWeights: MachineCtBreakdown = { va: 0, rnva: 0, nva: 0 };
+  const included = cycles.filter((cycle) =>
+    (cycle.include_in_stats === true || Number(cycle.include_in_stats) === 1)
+    && Number(cycle.good_qty ?? 1) > 0);
+  if (included.length > 0) {
+    const standardCycles = included.filter((cycle) =>
+      ['normal', 'variant'].includes(String(cycle.status ?? 'normal').toLowerCase()));
+    for (const cycle of standardCycles) {
+      const quantity = Number(cycle.good_qty ?? 1);
+      const byClass: Record<MachineVaClass, Array<{ start: number; end: number }>> = {
+        va: [], rnva: [], nva: [],
+      };
+      for (const element of elements) {
+        if (element.actor_kind !== 'machine' || element.cycle_id !== cycle.cycle_id
+          || Number(element.outlier_flag) === 1) continue;
+        const start = Math.max(Number(cycle.start_ms), Number(element.start_ms ?? 0));
+        const end = Math.min(
+          Number(cycle.end_ms),
+          Number(element.start_ms ?? 0) + Math.round(Number(element.dur_s ?? 0) * 1000),
+        );
+        if (end > start) byClass[machineVaClass(element)].push({ start, end });
+      }
+      for (const key of Object.keys(byClass) as MachineVaClass[]) {
+        classWeights[key] += intervalUnionSeconds(byClass[key]) / quantity;
+      }
+    }
+  } else {
+    const groups = new Map<string, CycleElementTime[]>();
+    for (const element of elements) {
+      if (element.actor_kind !== 'machine' || Number(element.outlier_flag) === 1) continue;
+      const group = String(element.cycle_id ?? 'unassigned');
+      groups.set(group, [...(groups.get(group) ?? []), element]);
+    }
+    for (const group of groups.values()) {
+      const byClass: Record<MachineVaClass, Array<{ start: number; end: number }>> = {
+        va: [], rnva: [], nva: [],
+      };
+      for (const element of group) {
+        const start = Number(element.start_ms ?? 0);
+        const end = start + Math.round(Number(element.dur_s ?? 0) * 1000);
+        if (end > start) byClass[machineVaClass(element)].push({ start, end });
+      }
+      for (const key of Object.keys(byClass) as MachineVaClass[]) {
+        classWeights[key] += intervalUnionSeconds(byClass[key]) / Math.max(1, groups.size);
+      }
+    }
+  }
+
+  const weightTotal = classWeights.va + classWeights.rnva + classWeights.nva;
+  if (ct <= 0) return { va: 0, rnva: 0, nva: 0 };
+  if (weightTotal <= 0) return { va: 0, rnva: ct, nva: 0 };
+
+  const breakdown: MachineCtBreakdown = {
+    va: round2(ct * classWeights.va / weightTotal),
+    rnva: round2(ct * classWeights.rnva / weightTotal),
+    nva: round2(ct * classWeights.nva / weightTotal),
+  };
+  const primary = (Object.keys(classWeights) as MachineVaClass[])
+    .sort((left, right) => classWeights[right] - classWeights[left])[0];
+  breakdown[primary] = round2(breakdown[primary] + ct
+    - breakdown.va - breakdown.rnva - breakdown.nva);
+  return breakdown;
+}
+
+function applyMachineOnlyStationMetrics(
+  result: any,
+  elements: CycleElementTime[],
+  cycles: CycleSample[],
+  standardCt: number,
+  segmented?: StationSegmentAggregation,
+) {
+  const ct = round2(Number(standardCt) || 0);
+  const breakdown = segmented
+    ? segmented.segments.reduce<MachineCtBreakdown>((total, segment) => {
+      if (!segment.include_in_ct) return total;
+      const values = machineOnlyCategoryBreakdown(
+        segment.elements,
+        segment.cycles,
+        Number(segment.metrics.standard_ct_average ?? 0),
+      );
+      return {
+        va: round2(total.va + values.va),
+        rnva: round2(total.rnva + values.rnva),
+        nva: round2(total.nva + values.nva),
+      };
+    }, { va: 0, rnva: 0, nva: 0 })
+    : machineOnlyCategoryBreakdown(elements, cycles, ct);
+  const machineElementCount = elements.filter((element) =>
+    element.actor_kind === 'machine' && Number(element.outlier_flag) !== 1).length;
+  return {
+    ...result,
+    metrics: {
+      ...result.metrics,
+      ct,
+      tt_gap: round2(ct - Number(result.metrics.tt ?? 0)),
+      element_count: machineElementCount,
+      va: breakdown.va,
+      rnva: breakdown.rnva,
+      nva: breakdown.nva,
+      va_pct: ct > 0 ? round2(breakdown.va / ct * 100) : 0,
+      rnva_pct: ct > 0 ? round2(breakdown.rnva / ct * 100) : 0,
+      nva_pct: ct > 0 ? round2(breakdown.nva / ct * 100) : 0,
+    },
+  };
 }
 
 /**
@@ -123,23 +269,33 @@ export class AnalysisService {
         order: { segment_no: 'ASC' },
       })
       : [];
-    const segmented = aggregateStationSegments(cycles, rawElements as any[], templateActions, segments);
+    const operationMode = taskLink?.operation_mode ?? 'person_only';
+    const segmented = aggregateStationSegments(cycles, rawElements as any[], templateActions, segments, operationMode);
     const cycleActions = segmented ?? (cycles.length ? aggregateCycleElements(rawElements as any[], cycles, templateActions) : null);
     const allElements = cycleActions?.actions ?? elementsWithPeriodicUnitTime(rawElements as any[], cycles);
     const elements = filterBySource(allElements, source);
     const metricElements = filterBySource(rawElements, source);
     const sourceSegmented = source
-      ? aggregateStationSegments(cycles, metricElements as any[], templateActions, segments)
+      ? aggregateStationSegments(cycles, metricElements as any[], templateActions, segments, operationMode)
       : segmented;
     const sourceCycleActions = source
       ? sourceSegmented ?? aggregateCycleElements(metricElements as any[], cycles, templateActions)
       : cycleActions;
-    const cycleMetrics = !segmented && cycles.length
-      ? computeCycleMetrics(cycles, metricElements as any[], templateActions)
+    const cycleMetrics = !segmented && (cycles.length > 0 || operationMode === 'machine_only')
+      ? computeCycleMetrics(cycles, metricElements as any[], templateActions, operationMode)
       : null;
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
-    const result = analyzeStation(analysisStation, elements, vaRules.json, wasteRules.json);
+    const baseResult = analyzeStation(analysisStation, elements, vaRules.json, wasteRules.json);
+    const result = operationMode === 'machine_only'
+      ? applyMachineOnlyStationMetrics(
+        baseResult,
+        metricElements,
+        cycles,
+        sourceSegmented?.standard_ct_average ?? cycleMetrics?.standard_ct_average ?? 0,
+        sourceSegmented ?? undefined,
+      )
+      : baseResult;
     return {
       ...result,
       detail: this.buildMotionDetail(result.elements, result.wastes),
@@ -205,8 +361,24 @@ export class AnalysisService {
   }
 
   /** 指定版本工位分析（compare 模块用：对比任意两版；封存版本同样可分析——只读） */
-  async analyzeStationAtVersion(station: any, version: number, taskId?: string | null, source?: AnalysisSource) {
+  async analyzeStationAtVersion(
+    station: any,
+    version: number,
+    taskId?: string | null,
+    source?: AnalysisSource,
+    operationModeOverride?: TaskStation['operation_mode'],
+  ) {
     const scope = await this.scope.resolveCurrent(station.station_id, taskId);
+    const taskLink = scope.task_id
+      ? await this.ds.getRepository(TaskStation).findOne({
+        where: {
+          tenant_id: currentTenantId() ?? 'DEFAULT',
+          task_id: scope.task_id,
+          station_id: station.station_id,
+        },
+      } as any)
+      : null;
+    const operationMode = operationModeOverride ?? taskLink?.operation_mode ?? 'person_only';
     const rawElements = await this.elementRepo.find(
       withTask({ station_id: station.station_id, bol_version: version }, scope),
       { order: { seq: 'ASC' } },
@@ -239,27 +411,37 @@ export class AnalysisService {
         order: { segment_no: 'ASC' },
       })
       : [];
-    const segmented = aggregateStationSegments(cycles, rawElements as any[], templateActions, segments);
+    const segmented = aggregateStationSegments(cycles, rawElements as any[], templateActions, segments, operationMode);
     const cycleActions = segmented ?? (cycles.length ? aggregateCycleElements(rawElements as any[], cycles, templateActions) : null);
     const allElements = cycleActions?.actions ?? elementsWithPeriodicUnitTime(rawElements as any[], cycles);
     const elements = filterBySource(allElements, source);
     const metricElements = filterBySource(rawElements, source);
     const sourceSegmented = source
-      ? aggregateStationSegments(cycles, metricElements as any[], templateActions, segments)
+      ? aggregateStationSegments(cycles, metricElements as any[], templateActions, segments, operationMode)
       : segmented;
     const sourceCycleActions = source
       ? sourceSegmented ?? aggregateCycleElements(metricElements as any[], cycles, templateActions)
       : cycleActions;
+    const cycleMetrics = !segmented && (cycles.length > 0 || operationMode === 'machine_only')
+      ? computeCycleMetrics(cycles, metricElements as any[], templateActions, operationMode)
+      : null;
     const vaRules = this.rules.getActive('va_rules');
     const wasteRules = this.rules.getActive('waste_triggers');
-    const result = analyzeStation(station, elements, vaRules.json, wasteRules.json);
+    const baseResult = analyzeStation(station, elements, vaRules.json, wasteRules.json);
+    const result = operationMode === 'machine_only'
+      ? applyMachineOnlyStationMetrics(
+        baseResult,
+        metricElements,
+        cycles,
+        sourceSegmented?.standard_ct_average ?? cycleMetrics?.standard_ct_average ?? 0,
+        sourceSegmented ?? undefined,
+      )
+      : baseResult;
     return {
       ...result,
       element_source: source ?? 'all',
       source_counts: sourceCounts,
-      cycle_metrics: !segmented && cycles.length
-        ? computeCycleMetrics(cycles, metricElements as any[], templateActions)
-        : null,
+      cycle_metrics: cycleMetrics,
       segment_metrics: sourceSegmented,
       cycle_action_variations: (cycleActions?.variations ?? [])
         .filter((variation) => !source || variation.source === source),
@@ -374,15 +556,19 @@ export class AnalysisService {
           order: { segment_no: 'ASC' },
         })
         : [];
-      const segmented = aggregateStationSegments(cycles, raw as any[], templateActions, segments);
+      const taskLink = taskLinks.find((link) => link.station_id === station.station_id);
+      const operationMode = taskLink?.operation_mode ?? 'person_only';
+      const segmented = aggregateStationSegments(cycles, raw as any[], templateActions, segments, operationMode);
       const cycleActions = segmented ?? (cycles.length ? aggregateCycleElements(raw as any[], cycles, templateActions) : null);
       const all = cycleActions?.actions ?? elementsWithPeriodicUnitTime(raw as any[], cycles);
       const metricElements = filterBySource(raw, source);
       const sourceSegmented = source
-        ? aggregateStationSegments(cycles, metricElements as any[], templateActions, segments)
+        ? aggregateStationSegments(cycles, metricElements as any[], templateActions, segments, operationMode)
         : segmented;
       if (sourceSegmented) segmentMetricsByStation[station.station_id] = sourceSegmented;
-      else if (cycles.length) cycleMetricsByStation[station.station_id] = computeCycleMetrics(cycles, metricElements as any[], templateActions);
+      else if (cycles.length) {
+        cycleMetricsByStation[station.station_id] = computeCycleMetrics(cycles, metricElements as any[], templateActions, operationMode);
+      }
       for (const variation of cycleActions?.variations ?? []) {
         if (source && variation.source !== source) continue;
         cycleActionVariations.push({ station_id: station.station_id, ...variation });

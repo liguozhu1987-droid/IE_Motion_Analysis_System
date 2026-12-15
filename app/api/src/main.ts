@@ -29,8 +29,10 @@ function isTransientDbError(reason: unknown): boolean {
   const r = reason as Record<string, any> | null | undefined;
   const codes = [r?.code, r?.driverError?.code, r?.originalError?.code, r?.cause?.code];
   if (codes.some((c) => typeof c === 'string' && TRANSIENT_DB_CODES.has(c))) return true;
+  // tedious 的查询超时只有 name=TimeoutError、无 error code（2026-12-14 实锤会让后台任务把进程带走）
+  if (r?.driverError?.name === 'TimeoutError' || r?.name === 'TimeoutError') return true;
   const msg = String(r?.message ?? reason ?? '');
-  return /getaddrinfo|Failed to connect to .*:1433|Connection lost|Connection is closed/i.test(msg);
+  return /getaddrinfo|Failed to connect to .*:1433|Connection lost|Connection is closed|operation timed out/i.test(msg);
 }
 const processGuardLog = new Logger('ProcessGuard');
 process.on('unhandledRejection', (reason) => {

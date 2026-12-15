@@ -13,7 +13,29 @@ esbuild.buildSync({
 });
 
 try {
-  const { attachWorkbenchKeyboardHandlers } = require(output);
+  const {
+    attachWorkbenchKeyboardHandlers,
+    focusedMachineTimelineKey,
+    resolveTimelineEditKey,
+    shouldYieldSpaceToTimelineBlock,
+  } = require(output);
+  const timelineTarget = {
+    closest: (selector) => selector === '[data-wb-timeline-block]' ? {} : null,
+  };
+  assert.equal(shouldYieldSpaceToTimelineBlock(' ', timelineTarget), true);
+  assert.equal(shouldYieldSpaceToTimelineBlock('ArrowLeft', timelineTarget), false);
+  assert.equal(shouldYieldSpaceToTimelineBlock(' ', { closest: () => null }), false);
+  const focusedMachineTarget = {
+    closest: (selector) => selector === '[data-wb-machine-element-key]'
+      ? { getAttribute: () => 'machine-action-1' }
+      : null,
+  };
+  assert.equal(focusedMachineTimelineKey(focusedMachineTarget), 'machine-action-1');
+  assert.equal(focusedMachineTimelineKey({ closest: () => null }), null);
+  assert.equal(resolveTimelineEditKey('person-action', 'machine-action-1'), 'machine-action-1');
+  assert.equal(resolveTimelineEditKey('selected-action', null), 'selected-action');
+  assert.equal(resolveTimelineEditKey(null, null), null);
+
   const target = new EventTarget();
   const calls = [];
   const handlersRef = {

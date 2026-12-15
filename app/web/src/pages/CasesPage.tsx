@@ -7,7 +7,8 @@ import { getCurrentTaskId, taskRouteHref } from '../taskContext';
 /**
  * 改善闭环（#/cases/:stationId · 阶段 1 新页签）。
  *
- * 三条生产者 → 统一 Case → 人工补全 5W1H/ECRS/动作经济 → 审核 → 实施回填 → 效果验证。
+ * 三条生产者 → 统一 Case → 人工补全/审核 → 实施回填 → 人工效果确认；
+ * 复测 CT 验证在任务产线改善对比中按版本和要素映射完成。
  * 来源线隔离：列表默认显示全部，但生成/提升必须落在单一 manual / ai_assisted。
  */
 
@@ -99,7 +100,6 @@ export default function CasesPage({ stationId }: { stationId: string }) {
   const [actMeasure, setActMeasure] = useState('');
   const [actCompleted, setActCompleted] = useState('');
   const [actSave, setActSave] = useState('');
-  const [afterCt, setAfterCt] = useState('');
 
   const [summaryOpen, setSummaryOpen] = useState(false);
 
@@ -219,7 +219,6 @@ export default function CasesPage({ stationId }: { stationId: string }) {
       setActMeasure(c.actual_measure ?? '');
       setActCompleted((c.actual_completed_at ?? '').slice(0, 10));
       setActSave(c.actual_save_s == null ? '' : String(c.actual_save_s));
-      setAfterCt(c.after_ct == null ? '' : String(c.after_ct));
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -288,7 +287,7 @@ export default function CasesPage({ stationId }: { stationId: string }) {
         ...(actSave !== '' ? { actual_save_s: Number(actSave) } : {}),
       });
       await refreshDetail(detail.case_id);
-      setMsg('实施回填已保存（actual_save_s 将参与效果对账）');
+      setMsg('实施回填已保存；实际节省只与预估效果对账，不会作为工位 CT。');
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -300,9 +299,9 @@ export default function CasesPage({ stationId }: { stationId: string }) {
     if (!detail) return;
     setBusy(true); setError(null); setMsg(null);
     try {
-      await api.cases.verify(detail.case_id, afterCt !== '' ? { after_ct: Number(afterCt) } : {});
+      await api.cases.verify(detail.case_id, {});
       await refreshDetail(detail.case_id);
-      setMsg('效果验证已记录');
+      setMsg('人工效果确认已记录；未写入复测 CT，也未将改善任务标记为“已验证”。');
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -343,7 +342,7 @@ export default function CasesPage({ stationId }: { stationId: string }) {
       </div>
 
       {error && <div className="error-banner">{error}</div>}
-      {msg && <div className="success-banner">{msg}</div>}
+      {msg && <div className="success-banner" role="status" aria-live="polite">{msg}</div>}
 
       <div className="filter-bar no-print">
         <div className="filter-item">
@@ -505,7 +504,7 @@ export default function CasesPage({ stationId }: { stationId: string }) {
               </div>
             </div>
 
-            <div className="grid cols2" style={{ marginTop: 12 }}>
+            <div className="grid cols2 case-detail-summary">
               <div>
                 <div className="muted" style={{ fontSize: 12 }}>溯源</div>
                 <table>
@@ -542,13 +541,18 @@ export default function CasesPage({ stationId }: { stationId: string }) {
               </div>
               <div>
                 <div className="muted" style={{ fontSize: 12 }}>评分 / 效果</div>
-                <table>
+                <table className="case-score-table">
                   <tbody>
                     <tr><td>预估节省</td><td className="num">{detail.est_save_s}s</td></tr>
                     <tr><td>优先级</td><td className="num">{detail.priority} {detail.tier ?? ''}</td></tr>
                     <tr><td>难度</td><td className="num">{detail.difficulty}/3</td></tr>
                     <tr><td>实际节省</td><td className="num">{detail.actual_save_s == null ? '待回填' : `${detail.actual_save_s}s`}</td></tr>
                     <tr><td>效果差 / 达成率</td><td className="num">{detail.effect_gap ?? '—'} / {detail.effect_ratio == null ? '—' : `${Math.round(detail.effect_ratio * 100)}%`}</td></tr>
+                    <tr><td>确认类型</td><td>{detail.after_ct !== null
+                      ? `复测验证 · v${detail.after_bol_version ?? '—'} · CT ${detail.after_ct}s`
+                      : detail.verified_at
+                        ? `人工效果确认 · ${detail.verified_at.slice(0, 10)}`
+                        : '待确认'}</td></tr>
                     <tr><td>执行任务</td><td className="mono">{detail.imp_id ?? '—'}</td></tr>
                   </tbody>
                 </table>
@@ -668,14 +672,19 @@ export default function CasesPage({ stationId }: { stationId: string }) {
                   <label className="field"><span>实际节省秒数</span>
                     <input type="number" min={0} step="0.01" value={actSave} onChange={(e) => setActSave(e.target.value)} />
                   </label>
-                  <label className="field"><span>复测后 CT（after_ct）</span>
-                    <input type="number" min={0} step="0.01" value={afterCt} onChange={(e) => setAfterCt(e.target.value)} />
-                  </label>
                 </div>
                 <div className="row" style={{ gap: 8, marginTop: 8 }}>
-                  <button className="btn sm primary" disabled={busy} onClick={() => void saveActuals()}>保存回填</button>
-                  <button className="btn sm" disabled={busy} onClick={() => void verify()}>效果验证</button>
-                  <span className="muted" style={{ fontSize: 12 }}>实际节省与预估的差值写入 Case，供反馈校准。</span>
+                  <button type="button" className="btn sm primary" disabled={busy} onClick={() => void saveActuals()}>保存回填</button>
+                  {detail.after_ct === null && (
+                    <button type="button" className="btn sm" disabled={busy || !detail.actual_measure?.trim()
+                      || !detail.actual_completed_at || detail.actual_save_s === null}
+                      onClick={() => void verify()}>
+                      {detail.verified_at ? '重新确认人工效果' : '人工确认效果'}
+                    </button>
+                  )}
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    先保存实际措施、完成日期和实际节省再确认。人工确认不产生工位 CT；复测 CT 需在产线改善对比中按复测版本和要素映射计算。
+                  </span>
                 </div>
               </div>
             )}

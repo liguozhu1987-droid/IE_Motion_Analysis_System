@@ -47,6 +47,7 @@ async function main() {
   const created = await request('POST', '/tasks', token, {
     line_id: station.data.line_id,
     name: `S1 lifecycle ${Date.now()}`,
+    no_project: true,
     station_ids: ['L01-ST01'],
   });
   check('新任务默认草稿且纳入工位', created.status === 201
@@ -55,11 +56,23 @@ async function main() {
   if (!created.data?.task_id) throw new Error('task create failed');
   const taskId = encodeURIComponent(created.data.task_id);
 
+  const laterCreated = await request('POST', '/tasks', token, {
+    line_id: station.data.line_id,
+    name: `S1 later lifecycle ${Date.now()}`,
+    no_project: true,
+    station_ids: [],
+  });
+  check('创建较新的空草稿任务', laterCreated.status === 201 && laterCreated.data?.task_id, laterCreated);
+  if (!laterCreated.data?.task_id) throw new Error('later task create failed');
+
   const myWorkbench = await request('GET', '/tasks/workbench?scope=owned&page=1&limit=20', token);
   check('我的工作台列出负责人任务和启动待办', myWorkbench.status === 200
     && myWorkbench.data?.items?.some((item) => item.task_id === created.data.task_id
       && item.todo_items?.some((todo) => todo.kind === 'start_task'
         && todo.href === `#/tasks/${taskId}`)), myWorkbench);
+  check('工作台为任务返回最近活动时间', myWorkbench.status === 200
+    && typeof myWorkbench.data?.items?.find((item) => item.task_id === laterCreated.data.task_id)?.last_activity_at === 'string',
+  myWorkbench);
   const digestDefault = await request('GET', '/me/workbench/digest', token);
   check('每周邮件摘要默认关闭且账号邮箱配置可见', digestDefault.status === 200
     && digestDefault.data?.enabled === false
@@ -144,6 +157,7 @@ async function main() {
   const emptyDeleteTask = await request('POST', '/tasks', token, {
     line_id: station.data.line_id,
     name: `S1 empty delete ${Date.now()}`,
+    no_project: true,
     station_ids: [],
   });
   check('创建无工位的空任务用于删除权限验证', emptyDeleteTask.status === 201
@@ -165,6 +179,7 @@ async function main() {
   const taskAfterDelete = await request('POST', '/tasks', token, {
     line_id: station.data.line_id,
     name: `S1 post-delete ${Date.now()}`,
+    no_project: true,
     station_ids: [],
   });
   check('新任务不会重用已删除任务号', taskAfterDelete.status === 201
@@ -174,6 +189,11 @@ async function main() {
     member_role: 'operator',
   });
   check('负责人可调整参与者角色', roleChanged.status === 200 && roleChanged.data?.member_role === 'operator', roleChanged);
+  // SQLite CURRENT_TIMESTAMP has second precision; separate the edit from task creation.
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  const afterEditWorkbench = await request('GET', '/tasks/workbench?scope=owned&page=1&limit=20', token);
+  check('较早创建但最近编辑的任务排到新建任务之前', afterEditWorkbench.status === 200
+    && afterEditWorkbench.data?.items?.[0]?.task_id === created.data.task_id, afterEditWorkbench);
   const operatorDetail = await request('GET', `/tasks/${taskId}`, member.token);
   check('参与者角色立即生效', operatorDetail.status === 200 && operatorDetail.data?.can_operate_task === true, operatorDetail);
   const memberCreateStation = await request('POST', '/stations', member.token, {
