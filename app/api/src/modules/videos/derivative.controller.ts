@@ -52,6 +52,24 @@ export class DerivativeController {
     return this.derivatives.derive(name, kinds);
   }
 
+  /** 以短样片实测当前服务器编码速度，不会创建或写入视频文件。 */
+  @Post(':name/transcode-estimate')
+  @RequirePermission('station:read')
+  async estimateTranscode(@Param('name') name: string, @Req() req: AuthedRequest) {
+    const user = this.requireUser(req);
+    await this.assertVideo(name, user);
+    return this.videos.estimateTranscode(name);
+  }
+
+  /** 用户确认后才将完整 MP4 转码任务放入持久派生队列。 */
+  @Post(':name/transcode')
+  @RequirePermission('station:read')
+  async fullTranscode(@Param('name') name: string, @Req() req: AuthedRequest) {
+    const user = this.requireUser(req);
+    await this.assertVideo(name, user);
+    return this.derivatives.derive(name, ['mp4']);
+  }
+
   /** §4-2：该视频全部派生 meta 数组（status/fps/frames/duration_ms/size/retry） */
   @Get(':name/derivatives')
   @RequirePermission('station:read')
@@ -74,15 +92,47 @@ export class DerivativeController {
     @Res() res: Response,
   ) {
     const user = await requireStationRead(this.jwt, this.loader, req, name);
-    if (kind !== 'proxy' && kind !== 'sprite') {
-      throw new BadRequestException('kind 仅支持 proxy / sprite');
+    if (kind !== 'proxy' && kind !== 'sprite' && kind !== 'mp4') {
+      throw new BadRequestException('kind 仅支持 proxy / sprite / mp4');
     }
     await this.assertVideo(name, user);
     const filePath = await this.derivatives.fileOf(name, kind);
     if (!filePath) throw new NotFoundException('派生未就绪或不存在');
     sendFileSafe(this.log, res, filePath, {
       'Accept-Ranges': 'bytes',
-      'Content-Type': kind === 'proxy' ? 'video/mp4' : 'image/jpeg',
+      'Content-Type': kind === 'sprite' ? 'image/jpeg' : 'video/mp4',
+      'Cache-Control': 'private, max-age=3600',
+    });
+  }
+
+  /** HLS 清单/分段支持后台生成期间读取，清单中的分段 URL 继承媒体令牌。 */
+  @Public()
+  @Get(':name/stream/:asset')
+  async stream(
+    @Param('name') name: string,
+    @Param('asset') asset: string,
+    @Req() req: AuthedRequest,
+    @Res() res: Response,
+  ) {
+    const user = await requireStationRead(this.jwt, this.loader, req, name);
+    await this.assertVideo(name, user);
+    const filePath = await this.derivatives.streamFileOf(name, asset);
+    if (!filePath) throw new NotFoundException('视频流尚未生成或资源不存在');
+    if (asset === 'index.m3u8') {
+      const query = (req as unknown as { query?: Record<string, unknown> }).query;
+      const token = typeof query?.token === 'string' ? query.token : '';
+      const prefix = `/api/videos/${encodeURIComponent(name)}/stream/`;
+      const playlist = fs.readFileSync(filePath, 'utf8').replace(
+        /^(?!#).*?(segment\d{5}\.ts)$/gm,
+        (_line, segment: string) => `${prefix}${segment}${token ? `?token=${encodeURIComponent(token)}` : ''}`,
+      );
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(playlist);
+      return;
+    }
+    sendFileSafe(this.log, res, filePath, {
+      'Content-Type': 'video/mp2t',
       'Cache-Control': 'private, max-age=3600',
     });
   }

@@ -176,9 +176,9 @@ export class VideosController {
     if (!user) throw new UnauthorizedException('无效或缺失的访问令牌');
     return {
       ffmpeg: !!this.videos.resolveFfmpeg(),
-      native: ['MP4(H.264/AAC)', 'WebM(VP8/VP9)', 'MOV(H.264)', 'M4V', '3GP'],
+      native: ['MP4(H.264)', 'WebM(VP8/VP9)', 'MOV(H.264)', 'M4V', '3GP'],
       convertible: this.videos.resolveFfmpeg()
-        ? ['AVI', 'MKV', 'FLV', 'WMV', 'TS/MTS', 'HEVC/H.265', 'ProRes', 'RMVB 等（自动转 MP4）']
+        ? ['AVI', 'MKV', 'FLV', 'WMV', 'TS/MTS', 'HEVC/H.265', 'ProRes', 'RMVB 等（后台生成兼容视频流；不处理音频）']
         : [],
     };
   }

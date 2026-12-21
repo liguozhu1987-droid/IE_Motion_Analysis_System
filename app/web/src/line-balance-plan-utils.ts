@@ -99,6 +99,10 @@ const ISSUE_LABELS: Record<string, string> = {
   'operator-parallel-conflict': '同一 OP 的人员作业发生并行冲突',
   'machine-parallel-conflict': '同一工位的设备作业发生并行冲突',
   'dependency-cycle': '工位与 OP 顺序形成循环依赖',
+  'route-stage-order': '跨工位工艺路线顺序被破坏',
+  'route-anchor-moved': '关键工序被移出固定工位',
+  'time-conservation': '计划工时与来源标准时间不守恒',
+  'over-takt': '全线瓶颈超过客户 Takt',
   'no-operators': '方案至少需要一个 OP',
   'no-items': '方案尚无计划作业',
   'missing-takt': '客户 takt 尚未确认',
@@ -193,33 +197,24 @@ export function groupParallelMachineItems<T extends LineBalancePlanItem & { clie
     });
 }
 
-export function planCumulativeCtByItemKey(
-  rows: readonly {
-    client_key: string;
-    station_code: string | null;
-    time_category: LineBalancePlanItem['time_category'];
-    standard_time_s: LineBalancePlanItem['standard_time_s'];
-    source_actor_kind?: LineBalancePlanItem['source_actor_kind'];
-    station_operation_mode?: LineBalancePlanItem['station_operation_mode'];
-  }[],
+/**
+ * 工位 CT 展示值：只做「所属工位 → 分析结果」的取数映射，不在前端重算。
+ * 计算唯一真源是 `analyzeLineBalancePlan()` 产出的 `station_rows[].ct_s`
+ *（同一 station_order 的并行作业取最大值，设备辅助时间不计入），平衡图与本表共用该结果。
+ * 分析尚未返回（草稿编辑中）时由调用方传空数组，CT 显示为空，避免把旧方案结果当作当前值。
+ */
+export function planStationCtByItemKey(
+  rows: readonly { client_key: string; station_id: string }[],
+  stationRows: readonly { station_id?: string | null; ct_s?: number | null }[],
 ): Map<string, number | null> {
-  const totalByCode = new Map<string, number>();
-  const ctByItemKey = new Map<string, number | null>();
-  for (const row of rows) {
-    const code = row.station_code?.trim();
-    const groupKey = code ? `code:${code}` : `item:${row.client_key}`;
-    const rawTime = Number(row.standard_time_s);
-    const rowTime = (row.station_operation_mode === 'machine_only'
-      ? row.time_category === 'machine'
-      : ['work', 'walk', 'wait'].includes(row.time_category ?? ''))
-      && Number.isFinite(rawTime)
-      && rawTime > 0
-      ? rawTime
-      : 0;
-    const cumulativeCt = (totalByCode.get(groupKey) ?? 0) + rowTime;
-    totalByCode.set(groupKey, cumulativeCt);
-    ctByItemKey.set(row.client_key, cumulativeCt > 0 ? cumulativeCt : null);
+  const ctByStation = new Map<string, number | null>();
+  for (const row of stationRows) {
+    if (!row.station_id) continue;
+    const ct = Number(row.ct_s);
+    ctByStation.set(row.station_id, Number.isFinite(ct) && ct > 0 ? ct : null);
   }
+  const ctByItemKey = new Map<string, number | null>();
+  for (const row of rows) ctByItemKey.set(row.client_key, ctByStation.get(row.station_id) ?? null);
   return ctByItemKey;
 }
 

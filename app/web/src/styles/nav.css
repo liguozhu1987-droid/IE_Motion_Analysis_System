@@ -64,4 +64,42 @@
 .stack-legend { display: flex; gap: 12px; font-size: 11px; color: var(--ink3); flex-wrap: wrap; }
 .stack-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; }
 
+/* ================= 产线总览 L2：先选产线 → 再看工位 ================= */
+/* ① 产线选择层：显式的第一层入口，带工位数/平衡率/待办，紧凑两行卡片 */
+.line-select { padding: 12px 14px; margin-bottom: 10px; }
+.line-select-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.line-select-head h3 { margin: 0; font-size: 14px; }
+.line-search { width: 200px; padding: 4px 9px; font-size: 12px; border-radius: 7px; }
+.line-picker { display: grid; grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); gap: 7px; }
+.line-pick {
+  display: grid; gap: 2px; min-width: 0; padding: 7px 10px; text-align: left; cursor: pointer;
+  border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg);
+  transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+.line-pick:hover { border-color: var(--steel-400); background: var(--stone-100); }
+.line-pick:focus-visible { outline: 2px solid var(--blue-line); outline-offset: 1px; }
+.line-pick.on { border-color: var(--blue); background: var(--blue-bg); box-shadow: inset 3px 0 0 var(--blue); }
+.line-pick-main { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.line-pick-name { font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.line-pick.on .line-pick-name { color: var(--blue); }
+.line-pick-id { flex: 0 0 auto; font-size: 11px; color: var(--ink3); }
+.line-pick-meta { font-size: 11px; color: var(--ink3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.line-pick-foot { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.line-pick-count { font-size: 11px; font-weight: 600; color: var(--ink2); font-variant-numeric: tabular-nums; }
+
+/* 当前产线摘要（选中后回答"我在看哪条线、状态如何"） */
+.line-current {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 9px 12px; margin-bottom: 12px; border: 1px solid var(--blue-line);
+  border-radius: var(--r-md); background: var(--blue-bg);
+}
+.line-current-main { min-width: 0; }
+.line-current-name { font-size: 15px; font-weight: 700; }
+.line-current-meta { font-size: 11.5px; color: var(--ink3); margin-top: 1px; }
+
+/* ② 当前产线工位区标题 + 视角切换 */
+.line-stations-head { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.line-stations-head .eyebrow { margin: 0 0 2px; }
+.line-stations-title { font-size: 16px; font-weight: 700; }
+
 /* ================= v3.7 新建分析对象向导（工厂→产线→项目→工位） ================= */

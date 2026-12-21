@@ -31,9 +31,11 @@
     "test:ai-segment-evidence-frames": "node test/ai-segment-evidence-frames.test.cjs",
     "test:ai-segment-hand": "node test/ai-segment-hand.test.cjs",
     "test:video-chunked-upload": "node test/video-chunked-upload.test.cjs",
+    "test:batch-video-preparation": "node test/batch-video-preparation.test.cjs",
     "test:workbench-csv": "node test/workbench-csv.test.cjs",
     "test:task-station-navigation": "node test/task-station-navigation.test.cjs",
     "test:task-line-balance-chart": "node test/task-line-balance-chart.test.cjs",
+    "test:line-balance-ai-panel": "node test/line-balance-ai-panel.test.cjs",
     "test:line-scenario-print": "node test/line-scenario-print.test.cjs",
     "test:line-scenario-attribution": "node test/line-scenario-attribution.test.cjs",
     "test:my-workbench-priority": "node test/my-workbench-priority.test.cjs",
@@ -49,6 +51,7 @@
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.1.1",
+    "hls.js": "^1.7.5",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

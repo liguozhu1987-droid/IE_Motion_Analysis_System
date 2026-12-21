@@ -56,7 +56,10 @@ async function main() {
     assert.equal(await page.$('.sm-menu'), null, 'normal-page menu should close after selection');
 
     await page.click('#fixture-code-filter-trigger');
-    await page.waitForFunction(() => document.querySelector('#fixture-code-filter-popover')?.matches(':popover-open'));
+    await page.waitForFunction(() => {
+      const popover = document.querySelector('#fixture-code-filter-popover');
+      return Boolean(popover) && popover instanceof HTMLElement && getComputedStyle(popover).visibility === 'visible';
+    });
     await page.click('#fixture-code-filter-popover-option-0');
     await page.waitForFunction(() =>
       document.querySelector('#fixture-code-filter-popover [role="status"]')?.textContent.includes('已选 1 项'));
@@ -67,7 +70,7 @@ async function main() {
     );
     const filterPopoverStaysOpen = await page.$eval(
       '#fixture-code-filter-popover',
-      (popover) => popover.matches(':popover-open'),
+      (popover) => popover instanceof HTMLElement && getComputedStyle(popover).visibility === 'visible',
     );
     assert.ok(filterPopoverStaysOpen, 'multi-select filter should stay open while options are checked');
     await page.click('#fixture-code-filter-popover-option-1');
@@ -78,11 +81,14 @@ async function main() {
     await page.waitForFunction(() =>
       document.querySelector('#fixture-code-filter-popover [role="status"]')?.textContent.includes('全部显示'));
     await page.keyboard.press('Escape');
-    await page.waitForFunction(() => !document.querySelector('#fixture-code-filter-popover')?.matches(':popover-open'));
+    await page.waitForFunction(() => !document.querySelector('#fixture-code-filter-popover'));
 
     await page.setViewport({ width: 375, height: 812 });
     await page.click('#fixture-code-filter-trigger');
-    await page.waitForFunction(() => document.querySelector('#fixture-code-filter-popover')?.matches(':popover-open'));
+    await page.waitForFunction(() => {
+      const popover = document.querySelector('#fixture-code-filter-popover');
+      return Boolean(popover) && popover instanceof HTMLElement && getComputedStyle(popover).visibility === 'visible';
+    });
     const narrowFilterBounds = await page.$eval('#fixture-code-filter-popover', (popover) => {
       const { left, right, top, bottom } = popover.getBoundingClientRect();
       return { left, right, top, bottom };
@@ -95,7 +101,7 @@ async function main() {
       `column filter should fit the narrow viewport: ${JSON.stringify(narrowFilterBounds)}`,
     );
     await page.keyboard.press('Escape');
-    await page.waitForFunction(() => !document.querySelector('#fixture-code-filter-popover')?.matches(':popover-open'));
+    await page.waitForFunction(() => !document.querySelector('#fixture-code-filter-popover'));
 
     await page.click('#open-action-popover');
     await page.waitForFunction(() => document.querySelector('#test-action-popover')?.matches(':popover-open'));
@@ -152,7 +158,7 @@ async function main() {
 
     assert.deepEqual(pageErrors, [], 'browser should not report JavaScript errors');
 
-    console.log('PASS: column filters and SelectMenu work with native popovers across viewport contexts');
+    console.log('PASS: column filter overlay and SelectMenu popovers work across dialog, fullscreen, popover and narrow viewports');
   } finally {
     if (browser) await browser.close();
     await server.close();

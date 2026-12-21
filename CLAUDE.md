@@ -20,7 +20,7 @@
 
 ### 1.2 写入/建表范围（DDL + DML）
 
-**只允许**在 `CN_AME` 数据库内、对下列 **47 张本系统表**执行建表、改表、写入、删除：
+**只允许**在 `CN_AME` 数据库内、对下列 **50 张本系统表**执行建表、改表、写入、删除：
 
 ```
 t_tenant                 t_user                    t_role
@@ -43,6 +43,7 @@ t_ai_waste_analysis_set    t_ai_waste_analysis_item
 t_system_feedback
 t_line_balance_plan       t_line_balance_plan_op
 t_line_balance_plan_item  t_line_balance_plan_dependency
+t_line_balance_route_node  t_line_balance_route_edge  t_line_balance_station_capacity
 ```
 
 > 2026-11-20 经用户书面同意，由 30 张扩为 33 张：新增 `t_decomposition_task`（分解任务主表）、`t_task_station`（任务-工位关联）、`t_batch_export_record`（批量导出留档）。三者由 Phase 2/3 任务归属与批量导出功能引入（`migrate.ts:419/448/468`）。
@@ -54,11 +55,12 @@ t_line_balance_plan_item  t_line_balance_plan_dependency
 > 2026-12-07 经用户书面同意，由 41 张扩为 **42 张**：新增 `t_system_feedback`，用于租户隔离的问题/建议收集、管理分诊与脱敏 Agent 导出；生产迁移/部署仍需另行授权。
 > 2026-12-08 经用户书面同意，由 42 张扩为 **43 张**：新增 `t_decomposition_segment`，用于同一工位版本下多个独立视频作业段的定义与归属；本次授权仅用于白名单登记和后续代码/迁移设计，不包含生产迁移、数据库写入或部署授权。
 > 2026-12-09 经用户书面同意，由 43 张扩为 **47 张**：新增 `t_line_balance_plan`、`t_line_balance_plan_op`、`t_line_balance_plan_item`、`t_line_balance_plan_dependency`，用于租户隔离的任务级产线平衡规划方案、OP 角色、作业分配与工序依赖；本次授权包含本地功能开发和白名单更新，不包含生产迁移、数据库写入或部署授权。
+> 2026-12-20 经用户书面同意，由 47 张扩为 **50 张**：新增 `t_line_balance_route_node`（工序节点）、`t_line_balance_route_edge`（显式前置边）、`t_line_balance_station_capacity`（工位产能/设备/夹具约束），用于显式优先图与资源层校验；同时登记 `t_line_balance_plan_item` 新列 `route_node_id` 与 `t_line_balance_plan` 唯一索引 `uq_line_balance_plan_version (tenant_id, task_id, version_no)`。本次授权**只包含白名单登记**，不包含生产迁移、数据库写入或部署。
 
 **禁止**：
 
 - 对任何**其他数据库**执行 `CREATE / ALTER / DROP / TRUNCATE / INSERT / UPDATE / DELETE / MERGE`。
-- 对 `CN_AME` 内**上述 47 张表以外**的任何表执行写入或 DDL（包括 `CN_AME_SSO_*`、CMC 表、任何第三方表）。
+- 对 `CN_AME` 内**上述 50 张表以外**的任何表执行写入或 DDL（包括 `CN_AME_SSO_*`、CMC 表、任何第三方表）。
 - `CREATE DATABASE`、`ALTER DATABASE`、`DROP DATABASE`、`USE <非 CN_AME 库>`。
 - 链接服务器、`OPENROWSET`、`OPENQUERY`、`xp_cmdshell`、`sp_addlinkedserver`。
 - 通过动态 SQL / 变量拼接绕过上述限制。
@@ -85,11 +87,12 @@ t_line_balance_plan_item  t_line_balance_plan_dependency
 
 ### 1.5 布署与升级的强制流程
 
-1. `npm run migrate:prod`（只创建/升级上述 47 张表，幂等）。
+1. `npm run migrate:prod`（只创建/升级上述 50 张表，幂等）。
 2. 手工执行 `deploy/sql/manual/2026-11-06-auth-sso.sql`（只改 `t_user` / `t_refresh_token`）。
 3. 手工执行 `deploy/sql/manual/2026-11-06-video-retention.sql`（只改 `t_video_asset`）。
-4. `npm run seed`（只写上述 47 张表）。
-5. 任何新增 SQL 脚本必须放在 `deploy/sql/manual/` 并在本文件登记其目标表。
+4. 手工执行 `deploy/sql/manual/2026-12-20-line-balance-route-graph.sql`（目标表：`t_line_balance_route_node`、`t_line_balance_route_edge`、`t_line_balance_station_capacity`、`t_line_balance_plan_item`（新增列 `route_node_id`）、`t_line_balance_plan`（唯一索引 `uq_line_balance_plan_version`）；可回滚，见文件 `-- >>> DOWN` 段；与 `migrate.ts` 的 DDL/MIGRATIONS/INDEXES 严格对齐）。
+5. `npm run seed`（只写上述 50 张表）。
+6. 任何新增 SQL 脚本必须放在 `deploy/sql/manual/` 并在本文件登记其目标表。
 
 ### 1.6 强制校验
 
@@ -101,7 +104,7 @@ npm run ops:db-scope-check
 
 该脚本会检查：
 
-- `migrate.ts` 与手工 SQL 中出现的建表/写表语句是否全部命中 47 张白名单；
+- `migrate.ts` 与手工 SQL 中出现的建表/写表语句是否全部命中 50 张白名单；
 - 是否存在跨库写、`CREATE/ALTER/DROP DATABASE`、`USE` 其他库、链接服务器/`OPENROWSET` 等；
 - `app/api/.env` 在生产模式下是否确实指向 `CN_AME@IRSCNYTFINEREPORT.ap.inalfa.local`、账号 `publicUser`。
 
@@ -113,7 +116,7 @@ npm run ops:db-scope-check
 
 - 生产 `NODE_ENV=production` 时 TypeORM `synchronize=false`：表结构只能来自 `migrate.ts` 与手工 SQL，**禁止靠同步自动建表**。
 - 生产数据库连接配置一律来自 `app/api/.env`；代码中不得硬编码其他 SQL Server 地址/库名/账号。
-- 任何新增实体必须先落 `migrate.ts` 的幂等 DDL、加入 43 表白名单、再更新本文件；三者缺一不可。
+- 任何新增实体必须先落 `migrate.ts` 的幂等 DDL、加入 50 表白名单、再更新本文件；三者缺一不可。
 - CMC 查询保持 SELECT-only；不得引入 CMC 的物化同步表（会形成跨库写）。
 - 不启用 OIDC 时不读取 `CN_AME_SSO_*`；启用 OIDC 需先取得用户书面同意，并确认只读。
 

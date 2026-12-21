@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useR
 import { api, ApiError, videoFileUrl, videoFileReadable, ensureMediaToken, mediaTokenLeftSec, AUTH_REFRESHED_EVENT, refreshTokens, STATION_OPERATION_MODE_LABELS, type CycleMetrics, type CycleObservation, type CycleTemplate, type Element, type Station, type StationOperationMode, type StationVersion, type ValidationIssue, type WorkSegmentRecord, type SubmitPayload } from '../api';
 import { videoDerivatives, type DerivativeMeta } from '../video/derivatives';
 import { uploadVideo } from '../video/chunkedUpload';
+import { BatchVideoPreparation } from '../video/BatchVideoPreparation';
 import { useVideoEngine } from '../video/useVideoEngine';
 import { useAuth } from '../auth';
 import { HAND_LABEL, PX_PER_SEC, THERBLIG_GROUPS, TYPE_DEFAULTS, VA_CLASS_LABEL, stdTime, today } from '../constants';
@@ -609,6 +610,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [showHelp, setShowHelp] = useState(false);
+  const [batchVideoPreparationOpen, setBatchVideoPreparationOpen] = useState(false);
   const [modePreference, setModePreference] = useState(() =>
     readWorkbenchModePreference(() => localStorage.getItem(WORKBENCH_MODE_STORAGE_KEY)));
   const beginnerMode = modePreference.mode === 'guided';
@@ -893,6 +895,17 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const netRetriedRef = useRef(false);
   /** 服务端转码中进行态（显示源文件名）：浮层提示，避免用户面对黑屏以为卡死 */
   const [videoConverting, setVideoConverting] = useState<string | null>(null);
+  const [streamMeta, setStreamMeta] = useState<DerivativeMeta | null>(null);
+  const [mp4Meta, setMp4Meta] = useState<DerivativeMeta | null>(null);
+  const [transcodeEstimate, setTranscodeEstimate] = useState<{
+    sample_seconds: number;
+    estimate_seconds_min: number;
+    estimate_seconds_max: number;
+    encoder: string;
+  } | null>(null);
+  const [estimateBusy, setEstimateBusy] = useState(false);
+  const [fullTranscodeBusy, setFullTranscodeBusy] = useState(false);
+  const [streamPlaybackError, setStreamPlaybackError] = useState<string | null>(null);
 
   /** 播放速度档位（慢放是精细分解的刚需：0.25x 看快速动作） */
   const SPEED_STEPS = [0.25, 0.5, 0.75, 1] as const;
@@ -1055,6 +1068,62 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       include_in_ct: segment.include_in_ct,
     })),
   );
+  const saveBatchVideo = useCallback((
+    targetStationId: string,
+    segmentId: string | null,
+    name: string,
+    label: string,
+  ) => {
+    if (targetStationId === stationId && segmentId) {
+      const current = loadedRef.current;
+      if (current) {
+        const segments = current.segments.map((segment) => segment.segment_id === segmentId
+          ? { ...segment, video_id: name }
+          : segment);
+        const nextLoaded = { ...current, segments };
+        loadedRef.current = nextLoaded;
+        setLoaded(nextLoaded);
+        writeStoredSegments(stationId, taskId, segments.map((segment) => ({
+          segment_id: segment.segment_id,
+          segment_no: segment.segment_no,
+          segment_name: segment.segment_name,
+          segment_kind: segment.segment_kind,
+          video_id: segment.video_id,
+          is_required: segment.is_required,
+          include_in_ct: segment.include_in_ct,
+        })));
+      }
+    }
+    writeStoredVideo(targetStationId, name, label, segmentId ?? undefined);
+    const isCurrentTarget = targetStationId === stationId
+      && (!segmentId || segmentId === activeSegmentIdRef.current);
+    if (isCurrentTarget && !label.includes('等待 MP4 H.264 转码')) {
+      const oldObjectUrl = objectUrlRef.current;
+      if (oldObjectUrl) URL.revokeObjectURL(oldObjectUrl);
+      objectUrlRef.current = null;
+      pendingFileRef.current = null;
+      serverTriedRef.current = false;
+      netRetriedRef.current = false;
+      setUploadPct(0);
+      serverFpsRef.current = null;
+      keyframesRef.current = [];
+      setKeyframesSec([]);
+      fpsSampled.current = false;
+      void ensureMediaToken(name).then(() => {
+        setVideoUrl(videoFileUrl(name));
+        setVideoName(label);
+        setServerName(name);
+        setProxyActive(false);
+        setStreamMeta(null);
+        setMp4Meta(null);
+        setTranscodeEstimate(null);
+        setPlayhead(0);
+        setPlaying(false);
+      }).catch((error) => {
+        setError(`视频已上传，但无法载入媒体令牌：${(error as Error).message}`);
+      });
+    }
+  }, [stationId, taskId]);
   const rememberActiveSegment = () => {
     if (!activeSegmentId || !loaded) return;
     segmentWorkspaceRef.current.set(activeSegmentId, {
@@ -1188,6 +1257,49 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
 
   useEffect(() => { videoUrlRef.current = videoUrl; }, [videoUrl]);
 
+  useEffect(() => {
+    setStreamPlaybackError(null);
+    if (!videoUrl?.includes('/stream/index.m3u8')) return;
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = videoUrl;
+      return () => { video.removeAttribute('src'); };
+    }
+    let alive = true;
+    let hls: import('hls.js').default | null = null;
+    void import('hls.js/light').then(({ default: Hls }) => {
+      if (!alive) return;
+      if (!Hls.isSupported()) {
+        setStreamPlaybackError('当前浏览器不支持边转边播');
+        return;
+      }
+      const player = new Hls({
+        enableWorker: true,
+        manifestLoadingMaxRetry: 20,
+        manifestLoadingRetryDelay: 1000,
+        manifestLoadingMaxRetryTimeout: 10000,
+        fragLoadingMaxRetry: 20,
+        fragLoadingRetryDelay: 1000,
+        fragLoadingMaxRetryTimeout: 10000,
+      });
+      hls = player;
+      player.attachMedia(video);
+      player.on(Hls.Events.ERROR, (_event, data) => {
+        if (data.fatal) setStreamPlaybackError('边转边播播放失败');
+      });
+      player.loadSource(videoUrl);
+    }).catch((err: unknown) => {
+      if (alive) setStreamPlaybackError(`边转边播播放器加载失败：${(err as Error).message}`);
+    });
+    return () => {
+      alive = false;
+      hls?.destroy();
+      video.removeAttribute('src');
+      video.load();
+    };
+  }, [videoUrl]);
+
   /**
    * v3.63：保留播放头/播放态的服务端视频换源（令牌轮换、代理接管共用）。
    * 同一地址直接跳过——避免"其实没变"却触发视频整段重载。换源后重置鉴权自救额度。
@@ -1217,7 +1329,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
   const restoreStoredVideo = useCallback(async () => {
     if (!loaded) return;
     const activeSegment = loaded.segments.find((segment) => segment.segment_id === activeSegmentId);
-    const stored = readStoredVideo(stationId, activeSegmentId ?? undefined);
+    const stored = readStoredVideo(stationId, activeSegmentId ?? undefined)
+      ?? (activeSegmentId ? readStoredVideo(stationId) : null);
     const name = stored?.name ?? activeSegment?.video_id ?? elementVideoOf(loaded.elements);
     if (!name) return;
     await ensureMediaToken(name); // 恢复后同样不随 access token 15min 到期而重载
@@ -3706,7 +3819,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
 
   /**
    * v3.28 格式兼容回退：浏览器无法直播（MediaError 3=SRC_NOT_SUPPORTED / 4=DECODE_ERROR）→
-   * 上传后端 ffmpeg 转码为 MP4（H.264+yuv420p+AAC+faststart）后继续播放。
+   * 先尝试无损重封装；否则服务器保存源片并后台生成无音轨 HLS 流。
    * 播放地址带 ?token=（video 标签发不了 Authorization 头，后端 file 端点回退查询参数鉴权）。
    * 失败走 error 横幅（v3.28 起三态有底色），明确告知原因与替代方案，不黑屏静默。
    */
@@ -3715,6 +3828,9 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
     const sourceObjectUrl = objectUrlRef.current;
     setVideoConverting(file.name);
     setUploadPct(0);
+    setStreamMeta(null);
+    setMp4Meta(null);
+    setTranscodeEstimate(null);
     setError(null);
     try {
       // SPEC-VID-P0 §7.1：≤8MB 单文件直传、>8MB 自动分片（规避 IIS 28.6MB 413 拦截）
@@ -3728,8 +3844,14 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       // v3.63：先申领长时效媒体令牌。access token 从登录时刻起算 15min，若转码/上传耗时较长，
       // 直接用它拼 src 会让视频几分钟后就到期重载——这正是"放着不动视频自己刷新"的根因。
       await ensureMediaToken(res.name);
-      const label = res.transcoded ? `${file.name} → MP4（已转换）` : `${file.name}（格式可直接播放）`;
-      const sourceUrl = videoFileUrl(res.name);
+      const label = res.streaming
+        ? `${file.name}（后台生成边播流）`
+        : res.remuxed
+          ? `${file.name}（快速封装）`
+          : res.transcoded
+            ? `${file.name} → MP4（已转换）`
+            : `${file.name}（格式可直接播放）`;
+      const sourceUrl = res.streaming ? videoDerivatives.streamUrl(res.name) : videoFileUrl(res.name);
       if (segmentIdAtStart) {
         updateSegmentMetadata(segmentIdAtStart, { video_id: res.name });
         writeStoredVideo(stationId, res.name, label, segmentIdAtStart);
@@ -3750,10 +3872,48 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         });
       }
       setVideoConverting(null);
-      setMsg(`视频已就绪：${res.transcoded ? '服务器已转换为 MP4（H.264）' : '该格式浏览器可直接播放'}`);
+      setMsg(res.streaming
+        ? '上传已完成，后台正在生成可边转边播的视频流'
+        : res.remuxed
+          ? '视频已快速封装为 MP4（未重编码，未保留音轨）'
+          : `视频已就绪：${res.transcoded ? '服务器已转换为 MP4（H.264）' : '该格式浏览器可直接播放'}`);
     } catch (err) {
       setVideoConverting(null);
       setError(`视频转换失败：${(err as Error).message}`);
+    }
+  };
+
+  const estimateFullTranscode = async () => {
+    if (!serverName) return;
+    setEstimateBusy(true);
+    setError(null);
+    try {
+      setTranscodeEstimate(await videoDerivatives.estimateTranscode(serverName));
+    } catch (err) {
+      setError(`耗时估算失败：${(err as Error).message}`);
+    } finally {
+      setEstimateBusy(false);
+    }
+  };
+
+  const startFullTranscode = async () => {
+    if (!serverName || !transcodeEstimate) return;
+    const min = transcodeEstimate.estimate_seconds_min;
+    const max = transcodeEstimate.estimate_seconds_max;
+    const timeLabel = max >= 60
+      ? `${Math.max(1, Math.round(min / 60))}–${Math.max(1, Math.round(max / 60))} 分钟`
+      : `${min}–${max} 秒`;
+    if (!window.confirm(`服务器实测估算完整转码约需 ${timeLabel}。确认开始后台转码？`)) return;
+    setFullTranscodeBusy(true);
+    setError(null);
+    try {
+      const rows = await videoDerivatives.transcode(serverName);
+      setMp4Meta(rows.find((row) => row.kind === 'mp4') ?? null);
+      setMsg('完整 MP4 转码已加入后台队列，可继续等待进度或稍后回来');
+    } catch (err) {
+      setError(`无法开始完整转码：${(err as Error).message}`);
+    } finally {
+      setFullTranscodeBusy(false);
     }
   };
 
@@ -3766,7 +3926,8 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
    */
   useEffect(() => {
     const onRefresh = () => {
-      if (!videoUrl || (!videoUrl.includes('/videos/file/') && !videoUrl.includes('/derivative/proxy'))) return;
+      if (!videoUrl || (!videoUrl.includes('/videos/file/') && !videoUrl.includes('/derivative/proxy')
+        && !videoUrl.includes('/stream/index.m3u8') && !videoUrl.includes('/derivative/mp4'))) return;
       const left = videoUrlTokenLeft(videoUrl);
       if (left != null && left > 60) return; // 本次刷新与该视频无关
       if (videoUrl.includes('/videos/file/')) {
@@ -3776,6 +3937,10 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       }
       const m = /\/videos\/([0-9a-f-]{36}\.mp4)\/derivative\/proxy/.exec(videoUrl);
       if (m) applyVideoSrc(videoDerivatives.fileUrl(m[1], 'proxy'));
+      const stream = /\/videos\/([0-9a-f-]{36}\.mp4)\/stream\/index\.m3u8/.exec(videoUrl);
+      if (stream) applyVideoSrc(videoDerivatives.streamUrl(stream[1]));
+      const converted = /\/videos\/([0-9a-f-]{36}\.mp4)\/derivative\/mp4/.exec(videoUrl);
+      if (converted) applyVideoSrc(videoDerivatives.fileUrl(converted[1], 'mp4'));
     };
     window.addEventListener(AUTH_REFRESHED_EVENT, onRefresh);
     return () => window.removeEventListener(AUTH_REFRESHED_EVENT, onRefresh);
@@ -3789,15 +3954,28 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
    */
   useEffect(() => {
     const src = videoUrl;
-    if (!src || (!src.includes('/videos/file/') && !src.includes('/derivative/proxy'))) return;
+    if (!src || (!src.includes('/videos/file/') && !src.includes('/derivative/proxy')
+      && !src.includes('/stream/index.m3u8') && !src.includes('/derivative/mp4'))) return;
     const isProxy = src.includes('/derivative/proxy');
+    const isStream = src.includes('/stream/index.m3u8');
+    const isFullMp4 = src.includes('/derivative/mp4');
     const nameOf = serverName
       ?? (isProxy
         ? /\/videos\/([0-9a-f-]{36}\.mp4)\/derivative\/proxy/.exec(src)?.[1] ?? null
-        : src.split('/videos/file/')[1]?.split('?')[0] ?? null);
+        : isStream
+          ? /\/videos\/([0-9a-f-]{36}\.mp4)\/stream\/index\.m3u8/.exec(src)?.[1] ?? null
+          : isFullMp4
+            ? /\/videos\/([0-9a-f-]{36}\.mp4)\/derivative\/mp4/.exec(src)?.[1] ?? null
+            : src.split('/videos/file/')[1]?.split('?')[0] ?? null);
     const rotate = () => {
       if (!nameOf) return;
-      applyVideoSrc(isProxy ? videoDerivatives.fileUrl(nameOf, 'proxy') : videoFileUrl(nameOf));
+      applyVideoSrc(isProxy
+        ? videoDerivatives.fileUrl(nameOf, 'proxy')
+        : isStream
+          ? videoDerivatives.streamUrl(nameOf)
+          : isFullMp4
+            ? videoDerivatives.fileUrl(nameOf, 'mp4')
+            : videoFileUrl(nameOf));
     };
     const maybeRefresh = async () => {
       if (document.visibilityState !== 'visible') return;
@@ -3848,6 +4026,10 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
       try {
         const list = await videoDerivatives.list(serverName);
         if (!alive) return;
+        const stream = findKind(list, 'stream');
+        const mp4 = findKind(list, 'mp4');
+        setStreamMeta(stream);
+        setMp4Meta(mp4);
         const idx = findKind(list, 'index');
         if (idx?.status === 'ready' && idx.fps && idx.fps > 0) {
           fpsSampled.current = true; // 服务端 canonical fps 优先，rVFC 不再覆盖
@@ -3868,18 +4050,32 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
             } catch { /* 载荷拉取失败静默：吸附回退 1/fps 网格 */ }
           }
         }
+        if (mp4?.status === 'ready') {
+          stop();
+          await ensureMediaToken(serverName);
+          if (!alive) return;
+          setProxyActive(false);
+          applyVideoSrc(videoDerivatives.fileUrl(serverName, 'mp4'));
+          setMsg('完整 MP4 转码完成，已切换到兼容视频');
+          return;
+        }
         const proxy = findKind(list, 'proxy');
         if (proxy?.status === 'ready') {
-          stop();
           await ensureMediaToken(serverName);
           if (!alive) return; // 等令牌期间可能已卸载（切页/换视频）
           switchToProxy(videoDerivatives.fileUrl(serverName, 'proxy'));
+          if (!['pending', 'running'].includes(stream?.status ?? '')
+            && !['pending', 'running'].includes(mp4?.status ?? '')) {
+            stop();
+          }
         } else if (proxy?.status === 'error' && proxy.retry >= 2) {
-          stop(); // 终态错误：保持原始视频，不再空轮询
+          if (!['pending', 'running'].includes(stream?.status ?? '')
+            && !['pending', 'running'].includes(mp4?.status ?? '')) stop();
         } else if (proxy?.status === 'evicted') {
           // P0-1 磁盘治理 LRU 已淘汰代理（源视频保留）：按终态回落原视频，不空轮询。
           // 再次进入工作台时 derive 会把 evicted 重置为 pending，实现"按需重生成"。
-          stop();
+          if (!['pending', 'running'].includes(stream?.status ?? '')
+            && !['pending', 'running'].includes(mp4?.status ?? '')) stop();
         }
       } catch { /* 轮询失败静默下一拍重试（增强项不阻断分解） */ }
       polls += 1;
@@ -4206,6 +4402,14 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               triggerClassName="wb-top-btn"
             />
           )}
+          {taskId && (
+            <button type="button" className="wb-top-btn wb-batch-video-btn"
+              onClick={() => setBatchVideoPreparationOpen(true)}
+              aria-label="批量视频准备"
+              title="一次选择多个视频，分别分配到本任务的工位/作业段并按序上传">
+              多视频
+            </button>
+          )}
           {videoUrl && (
             <label className="wb-top-btn" title="更换当前作业段的视频（MP4/MOV/WebM 浏览器直接播放；AVI/MKV/FLV 等自动转码）">
               更换视频
@@ -4230,6 +4434,13 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
             aria-label="全屏切换">{isFull ? '⤡' : '⤢'}</button>
         </div>
       </header>
+      {batchVideoPreparationOpen && taskId && (
+        <BatchVideoPreparation
+          taskId={taskId}
+          onClose={() => setBatchVideoPreparationOpen(false)}
+          onVideoSaved={saveBatchVideo}
+        />
+      )}
       {!modePreference.persistenceAvailable && (
         <div className="wb-mode-save-warning" role="status">
           新手辅助设置无法保存在此浏览器；当前选择仅在本次页面打开期间有效。
@@ -4340,7 +4551,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               <div className="wb-frame" style={videoBox ? { width: videoBox.w, height: videoBox.h } : undefined}>
               <video
                 ref={videoRef}
-                src={videoUrl}
+                src={videoUrl.includes('/stream/index.m3u8') ? undefined : videoUrl}
                 tabIndex={-1}
                 preload="metadata"
                 onPlay={() => setPlaying(true)}
@@ -4351,7 +4562,11 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   // 每文件只试一次（serverTriedRef 防循环）；其余错误明确提示，不黑屏静默
                   const v = e.currentTarget;
                   const code = v.error?.code;
-                  const isServerSrc = !!(videoUrl && (videoUrl.includes('/videos/file/') || videoUrl.includes('/derivative/proxy')));
+                  const isServerSrc = !!(videoUrl && (videoUrl.includes('/videos/file/') || videoUrl.includes('/derivative/proxy')
+                    || videoUrl.includes('/stream/index.m3u8') || videoUrl.includes('/derivative/mp4')));
+                  if (videoUrl?.includes('/stream/index.m3u8')) {
+                    setStreamPlaybackError('边转边播播放失败');
+                  }
                   if ((code === 3 || code === 4) && pendingFileRef.current && !serverTriedRef.current) {
                     serverTriedRef.current = true;
                     void convertOnServer(pendingFileRef.current);
@@ -4370,15 +4585,20 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                         const name = serverName
                           ?? (videoUrl?.includes('/videos/file/')
                             ? videoUrl.split('/videos/file/')[1]?.split('?')[0] ?? null
-                            : /\/videos\/([0-9a-f-]{36}\.mp4)\/derivative\/proxy/.exec(videoUrl ?? '')?.[1] ?? null);
+                            : /\/videos\/([0-9a-f-]{36}\.mp4)\/(?:derivative\/(?:proxy|mp4)|stream\/index\.m3u8)/.exec(videoUrl ?? '')?.[1] ?? null);
                         const minted = name ? await ensureMediaToken(name, 0, true) : false;
                         // 媒体令牌重签成功即够（它不依赖 access token）；重签不了才轮换 access token 走回落
                         const ok = minted || await refreshTokens();
                         if (!ok) { setError('视频加载失败：登录状态已过期，请重新登录后再载入视频。'); return; }
                         setMsg('视频鉴权已刷新，正在恢复播放…');
                         if (name) {
-                          applyVideoSrc(videoUrl?.includes('/derivative/proxy')
-                            ? videoDerivatives.fileUrl(name, 'proxy') : videoFileUrl(name));
+                          applyVideoSrc(videoUrl?.includes('/stream/index.m3u8')
+                            ? videoDerivatives.streamUrl(name)
+                            : videoUrl?.includes('/derivative/mp4')
+                              ? videoDerivatives.fileUrl(name, 'mp4')
+                              : videoUrl?.includes('/derivative/proxy')
+                                ? videoDerivatives.fileUrl(name, 'proxy')
+                                : videoFileUrl(name));
                         }
                       })();
                       return;
@@ -4387,7 +4607,7 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
                   if (code) {
                     const reason = code === 1 ? '加载被中止' : code === 2 ? '网络中断或鉴权失败'
                       : code === 3 ? '视频解码失败' : code === 4 ? '该格式或编码无法播放' : '未知错误';
-                    setError(`视频加载失败（${reason}）——可重试；若仍失败请改用 MP4(H.264+AAC) 格式。`);
+                    setError(`视频加载失败（${reason}）——可重试；若仍失败请使用 MP4(H.264、无需音轨)，建议 1080p/30fps、固定机位拍摄。`);
                   }
                 }}
                 onLoadedMetadata={(e) => {
@@ -4415,17 +4635,102 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
               <button className="wb-drop" type="button" onClick={() => fileRef.current?.click()}>
                 <span className="wb-drop-ico" aria-hidden>▶</span>
                 <span className="wb-drop-t">载入工位视频开始分解</span>
-                <span className="wb-drop-d">MP4/MOV/WebM 浏览器直接播放 · AVI/MKV/FLV 等自动转码 · 建议 30fps 以上、固定机位</span>
+                <span className="wb-drop-format">推荐 MP4(H.264/AVC) · 1080p/25–30fps · 无音轨</span>
+                <span className="wb-drop-d">长视频或 HEVC/H.265：建议先转换为上述格式再导入；.mp4 后缀不代表视频编码一定是 H.264</span>
                 <span className="wb-drop-k">点击选择文件</span>
               </button>
             )}
-            {videoConverting && (
-              <div className="wb-converting" role="status">
+            {(videoConverting || streamMeta?.status === 'pending' || streamMeta?.status === 'running'
+              || mp4Meta?.status === 'pending' || mp4Meta?.status === 'running') && (
+              <div className="wb-converting">
                 <span className="wb-converting-spin" aria-hidden="true">◌</span>
                 <div className="wb-converting-txt">
-                  <div className="wb-converting-t">正在服务器转换视频格式…</div>
+                  {videoConverting && (
+                    <>
+                      <div className="wb-converting-t">上传视频…</div>
+                      <div className="wb-converting-d">{videoConverting} · 上传 {uploadPct}%</div>
+                      <progress max={100} value={uploadPct} aria-label={`视频上传 ${uploadPct}%`} style={{ width: '100%' }} />
+                    </>
+                  )}
+                  {(streamMeta?.status === 'pending' || streamMeta?.status === 'running') && (
+                    <>
+                      <div className="wb-converting-t">后台生成边转边播流</div>
+                      <div className="wb-converting-d">上传已完成；流生成进度 {streamMeta.progress_pct ?? 0}%</div>
+                      <progress
+                        max={100}
+                        value={streamMeta.progress_pct ?? undefined}
+                        aria-label="边转边播流生成进度"
+                        style={{ width: '100%' }}
+                      />
+                    </>
+                  )}
+                  {(mp4Meta?.status === 'pending' || mp4Meta?.status === 'running') && (
+                    <>
+                      <div className="wb-converting-t">完整 MP4 后台转码</div>
+                      <div className="wb-converting-d">转码进度 {mp4Meta.progress_pct ?? 0}%</div>
+                      <progress
+                        max={100}
+                        value={mp4Meta.progress_pct ?? undefined}
+                        aria-label="完整 MP4 转码进度"
+                        style={{ width: '100%' }}
+                      />
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+            {streamPlaybackError && (
+              <div className="wb-converting" role="status">
+                <div className="wb-converting-txt">
+                  <div className="wb-converting-t">{streamPlaybackError}</div>
                   <div className="wb-converting-d">
-                    {videoConverting} —— 该格式浏览器不能直接播放，转码为 MP4(H.264) 后自动继续；大文件可能需要几十秒到几分钟{uploadPct > 0 && uploadPct < 100 ? `（上传 ${uploadPct}%）` : ''}
+                    可估算完整转码耗时后选择服务器转码；若耗时不合适，建议重拍为 MP4(H.264)、1080p/30fps、固定机位（无需音频）。
+                  </div>
+                  {transcodeEstimate && (
+                    <div className="wb-converting-d">
+                      实测 {transcodeEstimate.sample_seconds} 秒样片 · 预计 {transcodeEstimate.estimate_seconds_min}–{transcodeEstimate.estimate_seconds_max} 秒
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                    <button type="button" className="btn sm ghost" onClick={() => void estimateFullTranscode()} disabled={estimateBusy || !serverName}>
+                      {estimateBusy ? '正在实测…' : transcodeEstimate ? '重新估算' : '估算完整转码时间'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => void startFullTranscode()}
+                      disabled={!transcodeEstimate || fullTranscodeBusy || !serverName}
+                    >
+                      {fullTranscodeBusy ? '正在提交…' : '选择完整转码'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+            {streamMeta?.status === 'error' && streamMeta.retry >= 2 && !streamPlaybackError && (
+              <div className="wb-converting">
+                <div className="wb-converting-txt">
+                  <div className="wb-converting-t">边转边播失败</div>
+                  <div className="wb-converting-d">
+                    可先估算服务器完整转码耗时；若耗时不合适，建议重拍为 MP4(H.264)、1080p/30fps、固定机位（无需音频）。
+                  </div>
+                  {transcodeEstimate && (
+                    <div className="wb-converting-d">
+                      实测 {transcodeEstimate.sample_seconds} 秒样片 · 预计 {transcodeEstimate.estimate_seconds_min}–{transcodeEstimate.estimate_seconds_max} 秒
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                    <button type="button" className="btn sm ghost" onClick={() => void estimateFullTranscode()} disabled={estimateBusy}>
+                      {estimateBusy ? '正在实测…' : transcodeEstimate ? '重新估算' : '估算完整转码时间'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => void startFullTranscode()}
+                      disabled={!transcodeEstimate || fullTranscodeBusy}
+                    >
+                      {fullTranscodeBusy ? '正在提交…' : '选择完整转码'}
+                    </button>
                   </div>
                 </div>
               </div>
@@ -6124,6 +6429,22 @@ export default function WorkbenchPage({ stationId, taskId }: { stationId: string
         <div className="modal-mask" onClick={() => setShowHelp(false)}>
           <div className="modal shortcut-modal" onClick={(e) => e.stopPropagation()}>
             <h3>动作分解作业指导</h3>
+            <section className="sc-video-guide" aria-labelledby="sc-video-guide-title">
+              <h4 id="sc-video-guide-title">视频导入最佳实践｜先准备兼容格式，减少等待和播放失败</h4>
+              <p className="sc-video-spec">
+                <b>推荐规格：</b>MP4 容器 + H.264/AVC 视频编码 · 1920×1080 · 25 或 30 fps · 无需音轨。
+                拍摄时固定机位、完整拍入双手和作业区域、光线充足，避免移动镜头和变焦。
+              </p>
+              <ol>
+                <li><b>已经是推荐规格：</b>直接导入，无需预先转换；系统会先尝试原片播放和快速封装。</li>
+                <li><b>大/长视频，或 HEVC/H.265、AVI/MKV 等格式：</b>为减少服务器等待并提高兼容性，优先在本地转换成推荐规格后再导入；保留原片备份。</li>
+                <li><b>不确定格式是否合适：</b>先导出约 10 秒的代表性片段，按推荐规格转换并在系统里试播，确认画面正常后再处理完整视频。</li>
+              </ol>
+              <p className="sc-video-fallback">
+                <b>系统回退路径：</b>原片播放 → 兼容时快速重封装 → 后台边转边播；若流播放失败，可先估算完整转码时间再决定服务器转码。
+                对大文件或已遇到播放失败的视频，提前本地转换通常更稳妥。注意：<code>.mp4</code> 只是容器名，不能单凭扩展名判断编码。
+              </p>
+            </section>
             <p className="muted">先选择作业段；每段可独立载入视频、标记循环并分解动作。下面以单段连续分析 3 个循环为例；批量分段加工时，各段分别分解，工位 CT 按勾选纳入的段汇总，段间样本不合并。</p>
             <ol className="sc-flow">
               <li><b>选择作业段并载入视频</b><span>顶部可增加作业段、切换段名和作业方式；未载入视频时点击播放器中央入口选择文件，已载入后可用右上「更换视频」替换当前段。左右侧焊接等分批次加工，应分别选择对应段和视频，不能把不同视频时间轴的循环样本混在一起。</span></li>

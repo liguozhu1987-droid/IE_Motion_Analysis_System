@@ -1,32 +1,32 @@
 {
-  "generated_at": "2026-11-11T14:18:54.379Z",
+  "generated_at": "2026-12-19T10:34:38.717Z",
   "dist": "app/web/dist",
   "initial": [
     {
-      "file": "index-CovRhOJ9.js",
-      "raw_bytes": 291778,
-      "gzip_bytes": 90746
+      "file": "index-BXGDunSm.js",
+      "raw_bytes": 314345,
+      "gzip_bytes": 96814
     }
   ],
-  "initial_gzip_bytes": 90746,
+  "initial_gzip_bytes": 96814,
   "route_chunks": {
     "DashboardPage": {
-      "file": "DashboardPage-D_o_0oxX.js",
-      "raw_bytes": 11238,
-      "gzip_bytes": 3031
+      "file": "DashboardPage-FujM9olF.js",
+      "raw_bytes": 12425,
+      "gzip_bytes": 3489
     },
     "WorkbenchPage": {
-      "file": "WorkbenchPage-BverLvuT.js",
-      "raw_bytes": 113690,
-      "gzip_bytes": 37671
+      "file": "WorkbenchPage-CjWeN0bj.js",
+      "raw_bytes": 237277,
+      "gzip_bytes": 76333
     },
     "AnalysisPage": {
-      "file": "AnalysisPage-DNyF4lA6.js",
-      "raw_bytes": 26685,
-      "gzip_bytes": 8286
+      "file": "AnalysisPage-CiaVzq3c.js",
+      "raw_bytes": 18969,
+      "gzip_bytes": 6312
     }
   },
-  "total_js_chunks": 27,
+  "total_js_chunks": 43,
   "passed": 6,
   "failed": 0,
   "checks": [
@@ -34,37 +34,37 @@
       "name": "首屏只有一个入口 script",
       "pass": true,
       "evidence": [
-        "/assets/index-CovRhOJ9.js"
+        "/assets/index-BXGDunSm.js"
       ]
     },
     {
       "name": "首屏 JS gzip ≤120KB",
       "pass": true,
       "evidence": {
-        "gzip_bytes": 90746,
+        "gzip_bytes": 96814,
         "limit": 122880
       }
     },
     {
       "name": "DashboardPage 独立路由 chunk",
       "pass": true,
-      "evidence": "DashboardPage-D_o_0oxX.js"
+      "evidence": "DashboardPage-FujM9olF.js"
     },
     {
       "name": "WorkbenchPage 独立路由 chunk",
       "pass": true,
-      "evidence": "WorkbenchPage-BverLvuT.js"
+      "evidence": "WorkbenchPage-CjWeN0bj.js"
     },
     {
       "name": "AnalysisPage 独立路由 chunk",
       "pass": true,
-      "evidence": "AnalysisPage-DNyF4lA6.js"
+      "evidence": "AnalysisPage-CiaVzq3c.js"
     },
     {
       "name": "首屏 HTML 不预载重工作台",
       "pass": true,
       "evidence": [
-        "/assets/index-CovRhOJ9.js"
+        "/assets/index-BXGDunSm.js"
       ]
     }
   ],

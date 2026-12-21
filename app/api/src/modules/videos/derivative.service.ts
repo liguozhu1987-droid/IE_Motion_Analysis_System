@@ -10,9 +10,10 @@ import { dirBytes, diskGuardRuntime, loadCapacityConfig } from './derivative-cap
 import { readAvailableBytes, readSourceVideoFiles } from './video-storage-capacity';
 import { retentionRuntime } from '../../core/alert/alert-runtime';
 
-/** 派生类型（SPEC-VID-P0 §3） */
-export type DerivativeKind = 'proxy' | 'sprite' | 'index';
-export const DERIVATIVE_KINDS: readonly DerivativeKind[] = ['proxy', 'sprite', 'index'];
+/** 派生类型：stream 为按需边转边播，mp4 为用户显式选择的完整转码。 */
+export type DerivativeKind = 'proxy' | 'sprite' | 'index' | 'stream' | 'mp4';
+export const DERIVATIVE_KINDS: readonly DerivativeKind[] = ['proxy', 'sprite', 'index', 'stream', 'mp4'];
+const DEFAULT_DERIVATIVE_KINDS: readonly DerivativeKind[] = ['proxy', 'sprite', 'index'];
 
 /** 派生 meta 视图（端点 2/4 返回形状；不含磁盘 path，避免暴露服务端布局） */
 export interface DerivativeMetaView {
@@ -26,6 +27,7 @@ export interface DerivativeMetaView {
   fps: number | null;
   vfr: boolean | null;
   retry: number;
+  progress_pct: number | null;
   error_msg: string | null;
   updated_at: Date | null;
 }
@@ -97,20 +99,31 @@ export class DerivativeService {
     return row ?? null;
   }
 
-  /** 派生文件磁盘路径（Spec §4-3）：仅 ready 且文件存在；kind 限 proxy/sprite。
-   *  proxy 命中时回写 last_accessed_at（P0.5 LRU 时钟——发过一次就算被访问，失败仅少一次刷新）。 */
-  async fileOf(fileName: string, kind: 'proxy' | 'sprite'): Promise<string | null> {
+  /** 派生文件磁盘路径：仅 ready 且文件存在；proxy/mp4 命中时回写 LRU 访问时间。 */
+  async fileOf(fileName: string, kind: 'proxy' | 'sprite' | 'mp4'): Promise<string | null> {
     const row = await this.findRow(fileName, kind);
     if (!row || row.status !== 'ready' || !row.path) return null;
     try {
       if (!fs.existsSync(row.path)) return null;
-      if (kind === 'proxy') {
+      if (kind === 'proxy' || kind === 'mp4') {
         this.repo().update({ id: row.id }, { last_accessed_at: new Date() } as any).catch(() => undefined);
       }
       return row.path;
     } catch {
       return null;
     }
+  }
+
+  /** HLS 清单与已完成分段在任务 running 时也可读，以便尽早开始播放。 */
+  async streamFileOf(fileName: string, assetName: string): Promise<string | null> {
+    if (!/^(index\.m3u8|segment\d{5}\.ts)$/.test(assetName)) return null;
+    const row = await this.findRow(fileName, 'stream');
+    if (!row || !['running', 'ready'].includes(row.status)) return null;
+    const filePath = path.join(this.dirOf(fileName), 'stream', assetName);
+    if (assetName === 'index.m3u8' && row.status === 'ready') {
+      this.repo().update({ id: row.id }, { last_accessed_at: new Date() } as any).catch(() => undefined);
+    }
+    return fs.existsSync(filePath) ? filePath : null;
   }
 
   /**
@@ -231,6 +244,7 @@ export class DerivativeService {
       fps: row.fps == null ? null : Number(row.fps),
       vfr: row.vfr == null ? null : Boolean(row.vfr),
       retry: Number(row.retry ?? 0),
+      progress_pct: row.progress_pct == null ? null : Number(row.progress_pct),
       error_msg: row.error_msg ?? null,
       updated_at: row.updated_at ?? null,
     };
@@ -238,11 +252,11 @@ export class DerivativeService {
 
   /** kinds 归一：去重 + 白名单校验；缺省 = 全三种 */
   private normalizeKinds(kinds?: DerivativeKind[]): DerivativeKind[] {
-    const list = kinds && kinds.length > 0 ? kinds : [...DERIVATIVE_KINDS];
+    const list = kinds && kinds.length > 0 ? kinds : [...DEFAULT_DERIVATIVE_KINDS];
     const uniq = [...new Set(list)];
     for (const k of uniq) {
       if (!DERIVATIVE_KINDS.includes(k as DerivativeKind)) {
-        throw new BadRequestException(`非法派生类型 ${String(k)}（仅支持 proxy/sprite/index）`);
+        throw new BadRequestException(`非法派生类型 ${String(k)}（仅支持 proxy/sprite/index/stream/mp4）`);
       }
     }
     return uniq as DerivativeKind[];

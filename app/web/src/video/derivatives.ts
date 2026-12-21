@@ -8,9 +8,9 @@
 import { mediaUrlWithToken, request } from '../api';
 
 /** 派生类型（SPEC-VID-P0 §3 表 t_video_derivative.kind） */
-export type DerivativeKind = 'proxy' | 'sprite' | 'index';
-/** 可下发文件的派生类型（端点 3 仅 proxy / sprite；index 只走 meta） */
-export type DerivativeFileKind = 'proxy' | 'sprite';
+export type DerivativeKind = 'proxy' | 'sprite' | 'index' | 'stream' | 'mp4';
+/** 可下发文件的派生类型（HLS 分段走独立鉴权端点） */
+export type DerivativeFileKind = 'proxy' | 'sprite' | 'mp4';
 /**
  * 派生状态机（§5：pending → running → ready 填 meta / error 且 retry<2 自动重入）
  * evicted：P0-1 磁盘治理 LRU 已淘汰代理（源视频保留）；前端按终态回落原视频，不空轮询。
@@ -30,6 +30,7 @@ export interface DerivativeMeta {
   fps: number | null;
   vfr: boolean | null;
   retry: number;
+  progress_pct: number | null;
   error_msg: string | null;
   updated_at: string | null;
 }
@@ -55,6 +56,20 @@ export const videoDerivatives = {
    *  v3.63：优先用该视频的媒体令牌（长时效），令牌轮换不再导致整段视频重载。 */
   fileUrl: (name: string, kind: DerivativeFileKind) =>
     mediaUrlWithToken(`/videos/${encodeURIComponent(name)}/derivative/${kind}`, name),
+
+  streamUrl: (name: string) =>
+    mediaUrlWithToken(`/videos/${encodeURIComponent(name)}/stream/index.m3u8`, name),
+
+  estimateTranscode: (name: string) =>
+    request<{
+      sample_seconds: number;
+      estimate_seconds_min: number;
+      estimate_seconds_max: number;
+      encoder: string;
+    }>(`/videos/${encodeURIComponent(name)}/transcode-estimate`, { method: 'POST' }),
+
+  transcode: (name: string) =>
+    request<DerivativeMeta[]>(`/videos/${encodeURIComponent(name)}/transcode`, { method: 'POST' }),
 
   /** §4-4 单 kind JSON meta（预载前探活，不暴露列表） */
   meta: (name: string, kind: DerivativeKind) =>

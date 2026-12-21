@@ -716,6 +716,7 @@ export interface LineBalancePlanAnalysis {
   takt_load_pct: number | null;
   station_balance_rate: number;
   operator_balance_rate: number;
+  smoothness_index: number;
   timeline: { item_id: string; start_s: number; end_s: number }[];
   elapsed_s: number;
   issues: { code: string; item_ids: string[]; message: string }[];
@@ -737,6 +738,96 @@ export interface LineBalancePlanBundle {
   can_edit: boolean;
   can_approve: boolean;
   stations: LineBalancePlanStation[];
+}
+
+/* ---------------- 线平衡 AI 提案（LBP-PV1 协议 · D 批评审面板） ---------------- */
+
+export type LineBalanceProposalIntent =
+  'reduce_bottleneck' | 'improve_smoothness' | 'meet_takt' | 'minimal_change';
+
+export type LineBalanceProposalOperationType =
+  'move_item' | 'move_group' | 'reorder_station' | 'assign_op' | 'merge_items'
+  | 'split_item' | 'set_parallel' | 'unset_parallel' | 'remove_item' | 'add_note';
+
+export interface LineBalanceProposalOperation {
+  type: LineBalanceProposalOperationType;
+  item_key?: string;
+  item_keys?: string[];
+  station_id?: string;
+  ordered_item_keys?: string[];
+  op_code?: string;
+  label?: string;
+  part_count?: number;
+  parallel_group?: string;
+  reason_text?: string;
+  note?: string;
+  target?: { station_id: string; op_code: string; station_order: number; op_order: number };
+}
+
+export interface LineBalanceProposalDocument {
+  proposal_id: string;
+  plan_id: string;
+  baseline_version_no: number;
+  intent: LineBalanceProposalIntent;
+  summary: string | null;
+  model: string | null;
+  prompt_version: string | null;
+  operations: LineBalanceProposalOperation[];
+  ecrs_notes: { method: 'E' | 'C' | 'R' | 'S'; targets: string[]; why: string }[];
+  risks: string[];
+}
+
+export interface LineBalanceProposalViolation {
+  code: string;
+  severity: 'blocking' | 'drop_op' | 'flag';
+  item_keys: string[];
+  message: string;
+}
+
+export interface LineBalanceScorecardDimension {
+  score: number;
+  weight: number;
+  baseline_value: number | null;
+  candidate_value: number | null;
+}
+
+export interface LineBalanceScorecard {
+  total: number;
+  reference_total: number;
+  passed_gate: boolean;
+  gate_codes: string[];
+  dimensions: Record<string, LineBalanceScorecardDimension>;
+  metrics: {
+    bottleneck: { baseline: number; candidate: number; delta: number };
+    smoothness: { baseline: number; candidate: number; delta: number };
+    balance: { baseline: number; candidate: number; delta: number };
+    takt_load_pct: { baseline: number | null; candidate: number | null; delta: number | null };
+    changed_item_count: number;
+  };
+}
+
+export interface LineBalanceAiProposalResult {
+  accepted: boolean;
+  applied: boolean;
+  discarded?: boolean;
+  plan_id: string | null;
+  source?: 'provided' | 'llm';
+  violations: LineBalanceProposalViolation[];
+  scorecard: LineBalanceScorecard | null;
+  proposal_hash: string;
+  proposal?: LineBalanceProposalDocument;
+}
+
+export interface LineBalanceAiProposalRequest {
+  apply?: boolean;
+  discard?: boolean;
+  discard_reason?: string;
+  intent?: LineBalanceProposalIntent;
+  baseline_version_no?: number;
+  proposal?: LineBalanceProposalDocument | Record<string, unknown>;
+  proposal_hash?: string;
+  model?: string;
+  prompt_version?: string;
 }
 
 /* ---------------- 主数据：项目 / 产线（v3.7 新建分析对象向导） ---------------- */
@@ -1366,6 +1457,9 @@ export const api = {
   rejectLineBalancePlan: (taskId: string, planId: string, review_note: string) =>
     post<LineBalancePlanBundle>(
       `/tasks/${encodeURIComponent(taskId)}/line-balance-plans/${encodeURIComponent(planId)}/reject`, { review_note }),
+  aiProposeLineBalancePlan: (taskId: string, planId: string, payload: LineBalanceAiProposalRequest) =>
+    post<LineBalanceAiProposalResult>(
+      `/tasks/${encodeURIComponent(taskId)}/line-balance-plans/${encodeURIComponent(planId)}/ai-proposals`, payload),
   generateTaskLineBalanceSuggestions: (id: string) =>
     post<TaskLineBalanceSuggestionResult>(
       `/tasks/${encodeURIComponent(id)}/line-balance/suggestions`, {}),
@@ -2168,8 +2262,10 @@ export function apiUrlWithToken(path: string): string {
 export interface VideoIngestResult {
   url: string;
   name: string;
-  probe: { container: string; videoCodec: string; audioCodec: string | null; width: number; height: number; durationS: number | null };
+  probe: { container: string; videoCodec: string; audioCodec: string | null; pixelFormat: string | null; width: number; height: number; durationS: number | null };
   transcoded: boolean;
+  remuxed?: boolean;
+  streaming?: boolean;
 }
 export interface VideoCapabilities {
   ffmpeg: boolean;

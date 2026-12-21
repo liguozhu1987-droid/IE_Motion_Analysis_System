@@ -1,5 +1,5 @@
 import { Injectable, Logger, BadRequestException, ForbiddenException, PayloadTooLargeException, ServiceUnavailableException } from '@nestjs/common';
-import { spawn, spawnSync } from 'child_process';
+import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { DataSource } from 'typeorm';
@@ -10,6 +10,7 @@ import { DerivativeService } from './derivative.service';
 import { loadCapacityConfig } from './derivative-capacity';
 import { assertDiskReserve, assertSourceCapacity, readAvailableBytes, readSourceVideoFiles } from './video-storage-capacity';
 import { resolveEncoder, encoderOrderFrom, invalidateEncoderCache, EncoderKind } from './derivative-ffmpeg';
+import { formatFfmpegExit, probeFfmpeg } from './ffmpeg-health';
 
 /** 上传/转码结果 */
 export interface VideoHandle {
@@ -19,8 +20,12 @@ export interface VideoHandle {
   name: string;
   /** 源文件探测信息 */
   probe: VideoProbe;
-  /** 是否经过了转码（false=直通播放） */
+  /** 是否重新编码了视频流（false=直通或仅重封装） */
   transcoded: boolean;
+  /** 是否仅重封装了兼容的视频流，没有重新编码视频 */
+  remuxed?: boolean;
+  /** 上传完成后将由后台任务生成可边编码边播放的 HLS 流 */
+  streaming?: boolean;
 }
 
 export interface VideoProbe {
@@ -28,6 +33,8 @@ export interface VideoProbe {
   container: string;
   videoCodec: string;
   audioCodec: string | null;
+  /** 仅识别浏览器安全直通/快速封装所需的 H.264 8-bit 4:2:0 */
+  pixelFormat: string | null;
   width: number;
   height: number;
   durationS: number | null;
@@ -78,24 +85,17 @@ export class VideosService {
     candidates.push('ffmpeg'); // PATH 兜底
     for (const c of candidates) {
       if (!c) continue;
-      try {
-        if (fs.existsSync(c)) { this.ffmpegPath = c; return c; }
-      } catch { /* existsSync 对 PATH 名字不抛，继续 */ }
+      if (c !== 'ffmpeg' && !fs.existsSync(c)) continue;
+      const probe = probeFfmpeg(c);
+      if (probe.ok) {
+        this.ffmpegPath = c;
+        this.log.log(`FFmpeg 可用: ${c} (${probe.detail})`);
+        return c;
+      }
+      this.log.warn(`跳过不可用 FFmpeg: ${c} (${probe.detail})`);
     }
-    // PATH 兜底：existsSync('ffmpeg') 为 false（相对当前目录），需实跑验证
-    const ok = this.probeVersion('ffmpeg');
-    this.ffmpegPath = ok ? 'ffmpeg' : null;
-    return this.ffmpegPath;
-  }
-
-  private probeVersion(bin: string): boolean {
-    // 必须实跑：spawn 对 ENOENT 不抛同步异常（错误走 async 'error' 事件），不能用来探测 PATH
-    try {
-      const r = spawnSync(bin, ['-version'], { stdio: 'ignore', timeout: 8000 });
-      return r.status === 0;
-    } catch {
-      return false;
-    }
+    this.ffmpegPath = null;
+    return null;
   }
 
   /**
@@ -147,20 +147,34 @@ export class VideosService {
       if (!ffmpeg) {
         throw new ServiceUnavailableException(
           `该视频格式（${probe.container} / ${probe.videoCodec}）浏览器无法直接播放，且服务器未配置 ffmpeg 无法自动转换。`
-          + `请先用格式工厂等工具转为 MP4(H.264+AAC)，或让管理员在服务器安装 ffmpeg 后重试。`,
+          + `请先转为 MP4(H.264，无需音轨)，或让管理员在服务器安装 ffmpeg 后重试。`,
         );
+      }
+      const name = `${this.newId()}.mp4`;
+      if (!this.canRemux(probe)) {
+        return await this.preserveForStreaming(sourcePath, size, probe, owner, sourceBytes, capacity, name);
       }
       // Reserve room for a transcoded output up to the input size while the temp input remains.
       this.assertUploadDiskReserve(path.dirname(sourcePath), size);
-      const name = `${this.newId()}.mp4`;
       const outPath = path.join(this.dir, name);
-      const job = this.queue.then(() => {
+      let remuxed = false;
+      let remuxError: unknown = null;
+      const job = this.queue.then(async () => {
         assertSourceCapacity(sourceBytes(), 0, capacity);
         this.assertUploadDiskReserve(path.dirname(sourcePath), size);
-        return this.transcode(ffmpeg, sourcePath, outPath, probe);
+        try {
+          remuxed = (await this.transcode(ffmpeg, sourcePath, outPath, probe)) === 'remuxed';
+        } catch (e) {
+          remuxError = e;
+        }
       });
       this.queue = job.then(() => undefined, () => undefined);
       await job;
+      if (!remuxed) {
+        this.cleanup(outPath);
+        this.log.warn(`快速封装失败，转入后台 HLS: ${(remuxError as Error)?.message?.slice(0, 180) ?? '未生成封装文件'}`);
+        return await this.preserveForStreaming(sourcePath, size, probe, owner, sourceBytes, capacity, name);
+      }
       this.cleanup(sourcePath);
       try {
         assertSourceCapacity(sourceBytes(), 0, capacity);
@@ -171,11 +185,34 @@ export class VideosService {
       }
       await this.registerAsset(name, owner);
       this.autoDerive(name, allowRaw);
-      return { url: `/api/videos/file/${name}`, name, probe, transcoded: true };
+      return { url: `/api/videos/file/${name}`, name, probe, transcoded: false, remuxed: true };
     } catch (e) {
       this.cleanup(sourcePath);
       throw e;
     }
+  }
+
+  private async preserveForStreaming(
+    sourcePath: string,
+    size: number,
+    probe: VideoProbe,
+    owner: { userId: string; username: string; tenantId: string } | undefined,
+    sourceBytes: () => number,
+    capacity: ReturnType<typeof loadCapacityConfig>,
+    name: string,
+  ): Promise<VideoHandle> {
+    assertSourceCapacity(sourceBytes(), size, capacity);
+    this.assertUploadDiskReserve(path.dirname(sourcePath), 0);
+    const storedPath = path.join(this.dir, name);
+    fs.renameSync(sourcePath, storedPath);
+    try {
+      await this.derivatives.derive(name, ['stream']);
+      await this.registerAsset(name, owner);
+    } catch (e) {
+      this.cleanup(storedPath);
+      throw e;
+    }
+    return { url: `/api/videos/file/${name}`, name, probe, transcoded: false, streaming: true };
   }
 
   assertUploadDiskReserve(directory: string, additionalBytes: number): void {
@@ -266,16 +303,18 @@ export class VideosService {
     if (!ffmpeg) {
       // 无 ffmpeg 时按扩展名兜底（直通判断会偏保守：未知容器一律转码→但转码也不可用→明确报错）
       const ext = path.extname(filePath).toLowerCase();
-      return { container: ext.replace('.', '') || 'unknown', videoCodec: 'unknown', audioCodec: null, width: 0, height: 0, durationS: null };
+      return { container: ext.replace('.', '') || 'unknown', videoCodec: 'unknown', audioCodec: null, pixelFormat: null, width: 0, height: 0, durationS: null };
     }
     const stderr = await this.runCapture(ffmpeg, ['-i', filePath]);
     const container = /Input #0, ([^,]+),/.exec(stderr)?.[1]?.trim() ?? 'unknown';
     const videoCodec = /Video:\s*([a-zA-Z0-9]+)/.exec(stderr)?.[1]?.toLowerCase() ?? 'unknown';
     const audioCodec = /Audio:\s*([a-zA-Z0-9]+)/.exec(stderr)?.[1]?.toLowerCase() ?? null;
+    const videoLine = stderr.split(/\r?\n/).find((line) => /Video:/.test(line)) ?? '';
+    const pixelFormat = /\b(yuv420p)(?:\([^)]*\))?\b/.exec(videoLine)?.[1] ?? null;
     const wh = /(\d{2,5})x(\d{2,5})/.exec(stderr);
     const dur = /Duration:\s*(\d+):(\d+):([\d.]+)/.exec(stderr);
     const durationS = dur ? Number(dur[1]) * 3600 + Number(dur[2]) * 60 + Number(dur[3]) : null;
-    return { container, videoCodec, audioCodec, width: wh ? Number(wh[1]) : 0, height: wh ? Number(wh[2]) : 0, durationS };
+    return { container, videoCodec, audioCodec, pixelFormat, width: wh ? Number(wh[1]) : 0, height: wh ? Number(wh[2]) : 0, durationS };
   }
 
   /**
@@ -290,6 +329,7 @@ export class VideosService {
     if (!ffmpeg) {
       throw new ServiceUnavailableException('服务器未配置 ffmpeg，无法自动切分场景。请管理员安装 ffmpeg 后重试。');
     }
+
     const probe = await this.probe(videoPath);
     const durMs = probe.durationS != null ? Math.round(probe.durationS * 1000) : null;
     const args = ['-hide_banner', '-i', videoPath, '-filter_complex', "[0:v]select='gt(scene,0.3)',showinfo", '-f', 'null', '-'];
@@ -320,10 +360,55 @@ export class VideosService {
     return { scenes, durationS: probe.durationS };
   }
 
+  /** 以当前服务器编码器实测片段并外推完整转码耗时，返回区间而非秒级承诺。 */
+  async estimateTranscode(name: string): Promise<{
+    sample_seconds: number;
+    estimate_seconds_min: number;
+    estimate_seconds_max: number;
+    encoder: EncoderKind;
+  }> {
+    const source = this.filePathOf(name);
+    if (!source || !fs.existsSync(source)) throw new BadRequestException('视频文件不存在或名称非法');
+    const ffmpeg = this.resolveFfmpeg();
+    if (!ffmpeg) throw new ServiceUnavailableException('服务器未配置 ffmpeg，无法估算完整转码时间');
+    const probe = await this.probe(source);
+    if (!probe.durationS || probe.durationS <= 0) throw new BadRequestException('无法探测视频时长，暂不能估算转码时间');
+    const preferred = await resolveEncoder(ffmpeg, source);
+    if (!preferred) throw new ServiceUnavailableException('未发现可用 H.264 编码器，无法估算完整转码时间');
+
+    const sampleSeconds = Math.min(8, probe.durationS);
+    const startSeconds = Math.max(0, Math.min(probe.durationS - sampleSeconds, probe.durationS * 0.2));
+    const base = [
+      '-y', '-hide_banner', '-loglevel', 'error', '-ss', startSeconds.toFixed(2),
+      '-i', source, '-t', sampleSeconds.toFixed(2), '-map', '0:v:0', '-an',
+    ];
+    if (probe.width > MAX_OUT_WIDTH) base.push('-vf', `scale=${MAX_OUT_WIDTH}:-2`);
+    let lastError: unknown = null;
+    for (const enc of encoderOrderFrom(preferred)) {
+      const startedAt = Date.now();
+      try {
+        await this.run(ffmpeg, [...base, ...this.encoderArgs(enc), '-f', 'null', '-']);
+        const measuredSeconds = Math.max(0.1, (Date.now() - startedAt) / 1000);
+        const extrapolated = (measuredSeconds / sampleSeconds) * probe.durationS;
+        return {
+          sample_seconds: sampleSeconds,
+          estimate_seconds_min: Math.max(1, Math.floor(extrapolated * 0.75)),
+          estimate_seconds_max: Math.max(1, Math.ceil(extrapolated * 1.4)),
+          encoder: enc,
+        };
+      } catch (e) {
+        lastError = e;
+        invalidateEncoderCache();
+        this.log.warn(`转码估算样片编码失败(${enc})，回退下一编码器: ${(e as Error).message.slice(0, 160)}`);
+      }
+    }
+    throw new ServiceUnavailableException(`转码耗时估算失败：${(lastError as Error)?.message?.slice(-240) ?? '无可用编码器'}`);
+  }
+
   /**
    * 是否需要转码（以 Chrome 实际可解为口径）：
-   *  - mp4 家族（mp4/mov/m4v/3gp）+ h264/vp8/vp9/av1 + aac/mp3/无音轨 → 直通
-   *  - webm（扩展名 .webm）+ vp8/vp9/av1 + vorbis/opus → 直通
+   *  - mp4 家族（mp4/mov/m4v/3gp）+ 浏览器支持的视频编码 → 直通
+   *  - webm（扩展名 .webm）+ vp8/vp9/av1 → 直通
    *  - matroska（mkv）、avi、flv、wmv/asf、mpegts、rmvb 等 → 转码
    *    （Chrome 对 MKV 只认 VP8/VP9/AV1，H.264-in-MKV 不可播；其余容器基本不可播）
    * 注意：ffmpeg 对 mkv 和 webm 都报容器名 "matroska,webm"——**必须靠扩展名区分**，
@@ -331,15 +416,14 @@ export class VideosService {
    */
   needsTranscode(p: VideoProbe, ext: string): boolean {
     const vOk = ['h264', 'vp8', 'vp9', 'av1'].includes(p.videoCodec);
-    const aOk = p.audioCodec == null || ['aac', 'mp3', 'vorbis', 'opus'].includes(p.audioCodec);
-    if (!vOk || !aOk) return true;
+    if (!vOk) return true;
+    if (p.videoCodec === 'h264' && p.pixelFormat !== 'yuv420p') return true;
     if (/mp4|mov|m4v|3gp/.test(p.container) && /\.(mp4|mov|m4v|3gp)$/.test(ext)) return false; // iPhone MOV(H.264) 在内
     if (/webm/.test(p.container) && /\.webm$/.test(ext) && ['vp8', 'vp9', 'av1'].includes(p.videoCodec)) return false;
     return true;
   }
 
-  /** 转码为浏览器友好的 MP4：H.264 + yuv420p + AAC + faststart；宽度封顶 MAX_OUT_WIDTH */
-  /** 上传转码的 H.264 8bit 规范化输出参数（普通 GOP，区别于派生代理的 all-intra -g 1） */
+  /** 上传耗时估算与后台 MP4 使用的 H.264 8bit 参数（音轨始终丢弃）。 */
   private encoderArgs(enc: EncoderKind): string[] {
     switch (enc) {
       case 'h264_qsv':  return ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '23', '-pix_fmt', 'yuv420p'];
@@ -348,33 +432,31 @@ export class VideosService {
     }
   }
 
-  private async transcode(ffmpeg: string, input: string, output: string, probe: VideoProbe): Promise<void> {
-    const base = ['-y', '-hide_banner', '-i', input];
-    if (probe.width > MAX_OUT_WIDTH) base.push('-vf', `scale=${MAX_OUT_WIDTH}:-2`);
-    base.push('-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-f', 'mp4', output);
+  private canRemux(probe: VideoProbe): boolean {
+    return probe.videoCodec === 'h264'
+      && probe.pixelFormat === 'yuv420p';
+  }
 
-    // 硬件编码优先（QSV→NVENC→libx264），与派生路径同一探测机制；
-    // 探测通过≠全片稳定（本机 QSV 曾有探测过、全片翻车的历史），失败回退下一候选。
-    const resolved = await resolveEncoder(ffmpeg, input);
-    const order: EncoderKind[] = resolved ? encoderOrderFrom(resolved) : ['libx264'];
-    let lastErr: unknown = null;
-    for (const enc of order) {
-      const t0 = Date.now();
+  private async transcode(
+    ffmpeg: string, input: string, output: string, probe: VideoProbe,
+  ): Promise<'remuxed'> {
+    const startedAt = Date.now();
+    const hasOutput = () => fs.existsSync(output) && fs.statSync(output).size > 0;
+    if (this.canRemux(probe)) {
       try {
-        await this.run(ffmpeg, [...base, ...this.encoderArgs(enc)]);
-        if (!fs.existsSync(output) || fs.statSync(output).size === 0) {
-          throw new Error('转码输出为空');
-        }
-        this.log.log(`转码完成(${enc}): ${path.basename(input)} → ${path.basename(output)} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
-        return;
+        await this.run(ffmpeg, [
+          '-y', '-hide_banner', '-i', input, '-map', '0:v:0',
+          '-c:v', 'copy', '-an', '-movflags', '+faststart', '-f', 'mp4', output,
+        ]);
+        if (!hasOutput()) throw new Error('封装输出为空');
+        this.log.log(`快速封装完成: ${path.basename(input)} → ${path.basename(output)} (${((Date.now() - startedAt) / 1000).toFixed(1)}s)`);
+        return 'remuxed';
       } catch (e) {
-        lastErr = e;
-        this.log.warn(`编码器 ${enc} 转码失败，回退下一候选: ${(e as Error).message?.slice(0, 200)}`);
-        invalidateEncoderCache();
+        this.log.warn(`快速封装失败，交由后台处理: ${(e as Error).message?.slice(0, 200)}`);
         try { fs.unlinkSync(output); } catch { /* 半截输出不存在 */ }
       }
     }
-    throw new ServiceUnavailableException(`视频转换失败：${(lastErr as Error)?.message?.slice(-300) ?? '未知错误'}`);
+    throw new Error('当前视频不满足无损快速封装条件');
   }
 
   /** 文件名安全解析：仅接受 <uuid>.mp4，杜绝路径穿越 */
@@ -399,9 +481,9 @@ export class VideosService {
       let err = '';
       child.stderr?.on('data', (d) => { err += String(d); });
       child.on('error', (e) => reject(new ServiceUnavailableException(`ffmpeg 启动失败: ${e.message}`)));
-      child.on('close', (code) => {
+      child.on('close', (code, signal) => {
         if (code === 0) resolve(err);
-        else reject(new ServiceUnavailableException(`ffmpeg 退出码 ${code}: ${err.slice(-600)}`));
+        else reject(new ServiceUnavailableException(`ffmpeg ${bin} ${formatFfmpegExit(code, signal)}: ${err.slice(-600)}`));
       });
     });
   }

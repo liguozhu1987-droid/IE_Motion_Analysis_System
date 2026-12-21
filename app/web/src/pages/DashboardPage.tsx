@@ -9,7 +9,7 @@ interface Props {
   summary: DashboardSummary | null;
   /** 无筛选维度字典（下拉选项源，只随数据变更刷新） */
   dim: DashboardSummary | null;
-  /** 可读的生效分解任务（同一工位可归属多个任务，看板按任务取数） */
+  /** 可选任务下钻的数据源（不选 = 全系统口径） */
   tasks: DecompositionTask[];
   loading: boolean;
   error: string | null;
@@ -34,13 +34,11 @@ const fmtTime = (t: string | null) => (t ? t.slice(0, 16).replace('T', ' ') : '�
  * 用户在真实桌面实测「产品类型/项目类型」下拉飞走 → 全部换 SelectMenu 根治。
  * 空值统一 ''（=「全部」），与 DashboardFilters 的 undefined 语义在此转换。
  */
-function DimSelect({ label, value, options, onChange, allowAll = true }: {
+function DimSelect({ label, value, options, onChange }: {
   label: string;
   value: string;
   options: SelectOption[];
   onChange: (v: string) => void;
-  /** false 时不提供「全部」（任务维度必须选一个具体任务） */
-  allowAll?: boolean;
 }) {
   return (
     <label className="filter-item">
@@ -48,8 +46,8 @@ function DimSelect({ label, value, options, onChange, allowAll = true }: {
       <SelectMenu
         ariaLabel={`按${label}筛选`}
         value={value}
-        placeholder={allowAll ? '全部' : '请选择'}
-        options={allowAll ? [{ value: '', label: '全部' }, ...options] : options}
+        placeholder="全部"
+        options={[{ value: '', label: '全部' }, ...options]}
         onChange={onChange}
       />
     </label>
@@ -58,12 +56,15 @@ function DimSelect({ label, value, options, onChange, allowAll = true }: {
 
 /**
  * L1 综合看板（v3.3 · #/dashboard；v3.42 由「集团看板」改名并全角色开放）。
- * 跨公司/跨工艺/跨产品综合视图：筛选条五维联动 → KPI → 五分布 → 产线横评表（平衡率升序）。
+ * 默认口径 = 全系统：跨公司/跨工艺/跨产品聚合，**不需要先选任务**；
+ * 任务仅是可选下钻条件（选中后仅统计该任务产线的工位）。
  * 铁律：只含聚合指标（计数/均值/汇总），不含工位要素明细；下钻即筛选（无独立公司页）。
  */
 export default function DashboardPage({ filters, summary, dim, tasks, loading, error, onChange, onReset, onRetry, onOpenLine }: Props) {
   const { can } = useAuth();
-  const activeCount = Object.entries(filters).filter(([k, v]) => k !== 'task_id' && Boolean(v)).length;
+  const activeCount = Object.values(filters).filter(Boolean).length;
+  const activeTask = filters.task_id ? tasks.find((t) => t.task_id === filters.task_id) : undefined;
+  const taskLabel = activeTask ? `${activeTask.task_no} · ${activeTask.name}` : filters.task_id;
 
   /* 空态分级：全库无数据 → 引导；筛选无数据 → 提示重置 */
   const noDataAtAll = dim != null && dim.kpis.station_count === 0;
@@ -73,7 +74,7 @@ export default function DashboardPage({ filters, summary, dim, tasks, loading, e
     return (
       <div className="card empty" style={{ textAlign: 'left', padding: '28px 32px' }}>
         <h3>综合看板还没有任何数据</h3>
-        <p className="muted">按下面任一步骤开始，30 秒后本页即出现跨公司综合视图：</p>
+        <p className="muted">本页汇总系统内全部公司/产线/工位的聚合指标，不需要先选任务。按下面任一步骤开始，30 秒后即出现综合视图：</p>
         <ol className="dash-guide">
           <li><b>建真实数据</b>：以 IE 工程师身份到「产线总览 → 新建工位 → 分解工作台」录入第一条分解。</li>
           <li><b>灌演示数据</b>（管理员）：在服务器执行 <code>npm run seed:demo</code>，生成 3 公司 / 11 产线 / 62 工位演示集，可随时按清理 SQL 移除。</li>
@@ -90,20 +91,16 @@ export default function DashboardPage({ filters, summary, dim, tasks, loading, e
     <div>
       <div className="page-head">
         <div>
-          <div className="eyebrow">Level 1 · Multi-dimension View</div>
+          <div className="eyebrow">Level 1 · 全系统总览</div>
           <h1>综合看板</h1>
         </div>
-        <span className="sub">跨公司 · 跨工艺 · 跨产品 综合视图（聚合指标，不含要素明细）</span>
+        <span className="sub">全系统 · 跨公司 · 跨工艺 · 跨产品 聚合视图（不绑定单个任务，不含要素明细）</span>
         <div className="spacer" />
         {activeCount > 0 && <button className="btn sm" onClick={onReset}>重置筛选（{activeCount}）</button>}
       </div>
 
-      {/* 维度筛选条：五维联动，全部卡片随之重算（v3.59 下拉全部 SelectMenu 自绘，根治原生 popup 漂移） */}
+      {/* 维度筛选条：默认全系统；任务为可选下钻项（v3.59 下拉全部 SelectMenu 自绘，根治原生 popup 漂移） */}
       <div className="filter-bar no-print">
-        {/* 任务维度：同一工位可归属多个生效任务，任务+工位才是取数主键 */}
-        <DimSelect label="任务" value={filters.task_id ?? ''} allowAll={false}
-          options={tasks.map((t) => ({ value: t.task_id, label: `${t.task_no} · ${t.name}` }))}
-          onChange={(v) => onChange({ task_id: v || undefined })} />
         <DimSelect label="大区" value={filters.region ?? ''}
           options={(dim?.by_region ?? []).map((r) => ({ value: r.region, label: r.region }))}
           onChange={(v) => onChange({ region: v || undefined })} />
@@ -120,8 +117,19 @@ export default function DashboardPage({ filters, summary, dim, tasks, loading, e
         <DimSelect label="项目类型" value={filters.project ?? ''}
           options={(dim?.by_project ?? []).map((p) => ({ value: p.project_type, label: p.project_type }))}
           onChange={(v) => onChange({ project: v || undefined })} />
+        {/* 任务：可选下钻（缺省「全部」= 全系统），选中后只统计该任务产线的工位 */}
+        <DimSelect label="任务" value={filters.task_id ?? ''}
+          options={tasks.map((t) => ({ value: t.task_id, label: `${t.task_no} · ${t.name}` }))}
+          onChange={(v) => onChange({ task_id: v || undefined })} />
         {loading && <span className="filter-loading">刷新中…</span>}
       </div>
+
+      {filters.task_id && (
+        <div className="task-context-banner" role="note">
+          当前按任务「{taskLabel}」下钻，仅统计该任务产线的工位；
+          <button className="btn ghost sm" onClick={() => onChange({ task_id: undefined })}>返回全系统</button>
+        </div>
+      )}
 
       {error ? (
         <div className="card empty" role="alert">
@@ -133,10 +141,16 @@ export default function DashboardPage({ filters, summary, dim, tasks, loading, e
         <div className="card empty" aria-live="polite">正在加载综合看板…</div>
       ) : noDataForFilter ? (
         <div className="card empty">
-          该筛选组合暂无数据。<button className="btn sm" onClick={onReset}>重置筛选</button>
+          当前筛选组合暂无数据。<button className="btn sm" onClick={onReset}>重置筛选</button>
         </div>
       ) : summary && (
         <>
+          {/* 统计范围说明：默认全系统；选中任务时才收窄到该任务 */}
+          <div className="muted" style={{ margin: '0 0 8px', fontSize: 12 }}>
+            统计范围：{filters.task_id ? `任务「${taskLabel}」` : '全系统全部生效任务'}
+            {activeCount > 0 ? ` · 已应用 ${activeCount} 项筛选` : ' · 未筛选（可点下方任意分布下钻）'}
+          </div>
+
           {/* KPI 覆盖范围 */}
           <div className="metrics" style={{ marginBottom: 14 }}>
             <div className="metric"><div className="v">{summary.kpis.region_count}</div><div className="l">大区</div></div>

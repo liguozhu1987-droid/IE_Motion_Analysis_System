@@ -22,7 +22,7 @@ export class VideoDerivative {
   @PrimaryColumn({ length: 36 }) id: string;
   /** 源视频文件名（uuid.mp4，对应 t_video_asset.file_name） */
   @Column({ length: 64 }) file_name: string;
-  /** proxy | sprite | index */
+  /** proxy | sprite | index | stream | mp4 */
   @Column({ length: 16 }) kind: string;
   /** pending | running | ready | error | evicted */
   @Column({ length: 16, default: 'pending' }) status: string;
@@ -30,6 +30,8 @@ export class VideoDerivative {
   @Column({ length: 512, nullable: true }) path: string | null;
   /** 派生文件字节数（mssql bigint，读取时须 Number() 归一） */
   @Column({ type: 'bigint', nullable: true }) size: number | null;
+  /** FFmpeg 的按时长进度（0-100）；仅 running 任务使用 */
+  @Column({ type: 'smallint', nullable: true }) progress_pct: number | null;
   /** 帧数（CFR=按 fps 换算；VFR=entries 实数；sprite=缩略图张数） */
   @Column({ type: 'int', nullable: true }) frames: number | null;
   @Column({ type: 'int', nullable: true }) duration_ms: number | null;

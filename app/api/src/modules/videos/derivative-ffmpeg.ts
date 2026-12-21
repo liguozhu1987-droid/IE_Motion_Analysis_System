@@ -22,6 +22,7 @@ export interface VideoMeta {
   /** 可变帧率标记（差异超阈值 → 前端须用逐帧 entries） */
   vfr: boolean;
   codec: string;
+  pixelFormat?: string | null;
   bitRateKbps: number | null;
 }
 
@@ -48,6 +49,7 @@ export async function probeVideoMeta(ffmpeg: string, filePath: string): Promise<
     width: wh ? Number(wh[1]) : 0,
     height: wh ? Number(wh[2]) : 0,
     vfr, codec,
+    pixelFormat: /\b(yuv420p)(?:\([^)]*\))?\b/.exec(stderr.split(/\r?\n/).find((line) => /Video:/.test(line)) ?? '')?.[1] ?? null,
     bitRateKbps: br ? Number(br[1]) : null,
   };
 }
@@ -112,10 +114,13 @@ function jobTimeoutMs(): number {
  * spawn 执行：退出码非 0 抛错（stderr 尾部进消息）；超时 SIGKILL 并抛错。
  * stdout（-progress pipe:1）只排水不解析。
  */
-export function runFfmpeg(bin: string, args: string[]): Promise<string> {
+export function runFfmpeg(bin: string, args: string[], onProgress?: (outTimeSeconds: number) => void): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let err = '';
+    let stdoutBuffer = '';
+    let outTimeUs: number | null = null;
+    let outTimeSeconds: number | null = null;
     let timedOut = false;
     const limit = jobTimeoutMs();
     const timer = setTimeout(() => {
@@ -123,7 +128,26 @@ export function runFfmpeg(bin: string, args: string[]): Promise<string> {
       try { child.kill('SIGKILL'); } catch { /* 进程可能已退出 */ }
     }, limit);
     timer.unref?.();
-    child.stdout?.on('data', () => { /* progress 行排水，防背压阻塞 */ });
+    child.stdout?.on('data', (data) => {
+      stdoutBuffer += String(data);
+      const lines = stdoutBuffer.split(/\r?\n/);
+      stdoutBuffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line.startsWith('out_time_us=')) {
+          const value = Number(line.slice('out_time_us='.length));
+          if (Number.isFinite(value)) outTimeUs = value;
+        } else if (line.startsWith('out_time_ms=')) {
+          const value = Number(line.slice('out_time_ms='.length));
+          if (Number.isFinite(value)) outTimeUs = value;
+        } else if (line.startsWith('out_time=')) {
+          const m = /(\d+):(\d+):([\d.]+)/.exec(line);
+          if (m) outTimeSeconds = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+        } else if (line.startsWith('progress=') && onProgress) {
+          const seconds = outTimeUs != null ? outTimeUs / 1_000_000 : outTimeSeconds;
+          if (seconds != null) onProgress(Math.max(0, seconds));
+        }
+      }
+    });
     child.stderr?.on('data', (d) => { err += String(d); });
     child.on('error', (e) => { clearTimeout(timer); reject(new Error(`ffmpeg 启动失败: ${e.message}`)); });
     child.on('close', (code) => {

@@ -3,7 +3,8 @@ import { RequirePermission } from '../../rbac/require-permission.decorator';
 import { CurrentUser } from '../../rbac/current-user.decorator';
 import { AuthUser } from '../../auth/auth-user.interface';
 import {
-  CreateLineBalancePlanDto, PlanItemRemovalHistoryQueryDto, RejectLineBalancePlanDto, SaveLineBalancePlanDto,
+  AiProposalRequestDto, CreateLineBalancePlanDto, PlanDiffQueryDto, PlanItemRemovalHistoryQueryDto,
+  RejectLineBalancePlanDto, SaveLineBalancePlanDto,
 } from './line-balance-planning.dto';
 import { LineBalancePlanningService } from './line-balance-planning.service';
 
@@ -46,6 +47,28 @@ export class LineBalancePlanningController {
     @CurrentUser() user: AuthUser,
   ) {
     return this.plans.itemRemovalHistory(taskId, planId, query.q, query.page ?? 1, user);
+  }
+
+  @Get(':planId/diff')
+  @RequirePermission('element:read')
+  diff(
+    @Param('taskId') taskId: string,
+    @Param('planId') planId: string,
+    @Query() query: PlanDiffQueryDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.plans.diff(taskId, planId, query.baseline, user);
+  }
+
+  @Post(':planId/ai-proposals')
+  @RequirePermission('element:write')
+  handleAiProposal(
+    @Param('taskId') taskId: string,
+    @Param('planId') planId: string,
+    @Body() body: AiProposalRequestDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.plans.handleAiProposal(taskId, planId, body, user);
   }
 
   @Delete(':planId')

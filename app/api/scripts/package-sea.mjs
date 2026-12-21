@@ -2,6 +2,7 @@
  * 单文件可执行程序打包管线（Node SEA + esbuild）。
  *
  *   node scripts/package-sea.mjs
+ *   $env:IE_PACKAGE_BUILD_TAG='YYYYMMDD-HHmm'; node scripts/package-sea.mjs
  *
  * 产物：build/sea/IE-Platform.exe（自包含 Node 运行时 + 全站 bundle，
  *       目标机器无需 Node/npm/源码，双击即跑）。
@@ -34,15 +35,24 @@ import { createHash } from 'node:crypto';
 
 const require = createRequire(import.meta.url);
 const postject = require('postject');
+const ffmpegStaticPath = require('ffmpeg-static');
 
 const apiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const projectRoot = path.resolve(apiRoot, '..', '..');
+const standardFormatDir = path.join(projectRoot, 'standard_format');
+const requiredStandardTemplates = [
+  '增值非增值分析表.xlsx',
+  '动作分析表(LCA).xlsx',
+  'BOL Template v01 20201015.xlsx',
+];
 const workDir = path.join(apiRoot, 'build', 'sea');
 const bundleFile = path.join(workDir, 'ie-platform.bundle.cjs');
 const blobFile = path.join(workDir, 'sea-prep.blob');
 const exeName = 'IE-Platform.exe';
 const exeFile = path.join(workDir, exeName);
-const releaseName = 'IE-Platform-v1.0.2';
+const packageBuildTag = process.env.IE_PACKAGE_BUILD_TAG?.trim();
+if (packageBuildTag && !/^\d{8}(?:-\d{4})?$/.test(packageBuildTag)) fail('IE_PACKAGE_BUILD_TAG 必须为 YYYYMMDD 或 YYYYMMDD-HHmm');
+const releaseName = `IE-Platform-v1.0.2${packageBuildTag ? `-${packageBuildTag}` : ''}`;
 const releaseDir = path.join(projectRoot, 'deliverables', releaseName);
 const zipFile = `${releaseDir}.zip`;
 
@@ -54,8 +64,27 @@ function fail(msg) {
 if (process.platform !== 'win32') fail('本打包脚本面向 Windows Server 部署，仅支持 win32');
 if (process.arch !== 'x64') fail(`仅支持 x64，当前 ${process.arch}`);
 if (!fs.existsSync(path.join(apiRoot, 'dist', 'src', 'cli.js'))) fail('缺少 dist/src/cli.js，请先执行 npx tsc -p tsconfig.json');
+if (typeof ffmpegStaticPath !== 'string' || !fs.existsSync(ffmpegStaticPath)) fail('缺少 ffmpeg-static Windows 可执行文件');
+const missingTemplates = requiredStandardTemplates.filter((name) => !fs.existsSync(path.join(standardFormatDir, name)));
+if (missingTemplates.length > 0) fail(`standard_format 模板缺失：${missingTemplates.join(', ')}`);
 if (fs.existsSync(releaseDir)) fail(`发布目录已存在：${releaseDir}；请归档旧包或提升版本号后再构建`);
 if (fs.existsSync(zipFile)) fail(`发布 ZIP 已存在：${zipFile}；请归档旧包或提升版本号后再构建`);
+
+let ffmpegVersion;
+try {
+  const versionOutput = execFileSync(ffmpegStaticPath, ['-hide_banner', '-version'], { encoding: 'utf8' });
+  ffmpegVersion = versionOutput.split(/\r?\n/, 1)[0].trim();
+  execFileSync(ffmpegStaticPath, [
+    '-hide_banner', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', 'color=c=black:s=16x16:d=0.1',
+    '-frames:v', '1', '-threads', '1', '-c:v', 'libx264',
+    '-pix_fmt', 'yuv420p', '-f', 'null', 'NUL',
+  ], { stdio: 'ignore', timeout: 15000 });
+} catch (e) {
+  fail(`ffmpeg-static 未通过 libx264 冒烟测试：${e.message}`);
+}
+const ffmpegHash = createHash('sha256').update(fs.readFileSync(ffmpegStaticPath)).digest('hex').toUpperCase();
+console.log(`[package-sea] FFmpeg：${ffmpegVersion}（libx264 smoke PASS，SHA-256 ${ffmpegHash}）`);
 
 // 0) 清理工作目录（幂等重打）
 fs.rmSync(workDir, { recursive: true, force: true });
@@ -129,9 +158,10 @@ const cpFile = (src, dest) => {
 };
 
 cpFile(exeFile, path.join(apiReleaseDir, exeName));                                 // 主程序
-cpFile(path.join(apiRoot, 'bin', 'ffmpeg.exe'), path.join(apiReleaseDir, 'bin', 'ffmpeg.exe'));
+cpFile(ffmpegStaticPath, path.join(apiReleaseDir, 'bin', 'ffmpeg.exe'));
 cpTree(path.join(apiRoot, '..', 'config', 'rules'), path.join(releaseDir, 'app', 'config', 'rules'));
 cpFile(path.join(apiRoot, '..', 'config', 'benefit_params.json'), path.join(releaseDir, 'app', 'config', 'benefit_params.json'));
+cpTree(standardFormatDir, path.join(releaseDir, 'standard_format'));
 cpTree(path.join(apiRoot, '..', 'web', 'dist'), path.join(apiReleaseDir, 'web', 'dist')); // 前端（exe 托管）
 for (const d of ['storage/videos', 'logs']) {
   fs.mkdirSync(path.join(apiReleaseDir, d), { recursive: true });
@@ -150,13 +180,16 @@ const sourceCommit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd
 const sourceWorktree = execFileSync('git', ['status', '--porcelain'], { cwd: projectRoot, encoding: 'utf8' }).trim()
   ? 'modified'
   : 'clean';
+const standardFormatFileCount = fs.readdirSync(path.join(releaseDir, 'standard_format'))
+  .filter((name) => fs.statSync(path.join(releaseDir, 'standard_format', name)).isFile()).length;
 fs.writeFileSync(path.join(releaseDir, 'RELEASE-MANIFEST.txt'),
-  `version=${releaseName}\nsource_commit=${sourceCommit}\nsource_worktree=${sourceWorktree}\nnode_runtime=${process.version}\nplatform=${process.platform}-${process.arch}\n`,
+  `version=${releaseName}\nsource_commit=${sourceCommit}\nsource_worktree=${sourceWorktree}\nnode_runtime=${process.version}\nplatform=${process.platform}-${process.arch}\nffmpeg_version=${ffmpegVersion}\nffmpeg_sha256=${ffmpegHash}\nstandard_format_file_count=${standardFormatFileCount}\n`,
   'utf8');
 
 const pkgSizeMb = (fs.statSync(path.join(apiReleaseDir, exeName)).size
   + fs.statSync(path.join(apiReleaseDir, 'bin', 'ffmpeg.exe')).size
-  + dirSize(path.join(apiReleaseDir, 'web', 'dist'))) / 1024 / 1024;
+  + dirSize(path.join(apiReleaseDir, 'web', 'dist'))
+  + dirSize(path.join(releaseDir, 'standard_format'))) / 1024 / 1024;
 function dirSize(dir) {
   let total = 0;
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {

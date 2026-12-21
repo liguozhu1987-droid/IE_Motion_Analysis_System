@@ -65,6 +65,8 @@ export interface PlanningAnalysis {
   takt_load_pct: number | null;
   station_balance_rate: number;
   operator_balance_rate: number;
+  /** 平滑指数 SX = √Σ(工位最大 CT − 各工位 CT)²，基于 station_rows[].ct_s，越小越均衡 */
+  smoothness_index: number;
   timeline: { item_id: string; start_s: number; end_s: number }[];
   elapsed_s: number;
   issues: PlanningIssue[];
@@ -321,6 +323,11 @@ export function analyzeLineBalancePlan(
   const operatorBalanceRate = lineBottleneck > 0 && operatorRows.length > 0
     ? round2((operatorRows.reduce((sum, row) => sum + row.workload_s, 0) / (operatorRows.length * lineBottleneck)) * 100)
     : 0;
+  // 平滑指数按 SALBP 定义：C 取工位最大 CT（不含人员负荷），衡量工位负荷离散度；0 表示各工位完全一致。
+  const stationMax = round2(Math.max(0, ...stationRows.map((row) => row.ct_s)));
+  const smoothnessIndex = stationMax > 0 && stationRows.length > 0
+    ? round2(Math.sqrt(stationRows.reduce((sum, row) => sum + (stationMax - row.ct_s) ** 2, 0)))
+    : 0;
 
   return {
     station_rows: stationRows,
@@ -330,6 +337,7 @@ export function analyzeLineBalancePlan(
     takt_load_pct: validTakt && lineBottleneck > 0 ? round2((lineBottleneck / validTakt) * 100) : null,
     station_balance_rate: stationBalanceRate,
     operator_balance_rate: operatorBalanceRate,
+    smoothness_index: smoothnessIndex,
     timeline,
     elapsed_s: round2(Math.max(0, ...timeline.map((row) => row.end_s))),
     issues,

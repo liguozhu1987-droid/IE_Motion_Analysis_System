@@ -9,7 +9,7 @@ import OnboardingStrip from './components/OnboardingStrip';
 import UserMenu from './components/UserMenu';
 import ErrorBoundary from './components/ErrorBoundary';
 import { api, type AiSuggestElementSource, type AiWasteElementSource, type DashboardFilters, type DashboardSummary, type DecompositionTask, type LinesSummary, type Station } from './api';
-import { getRecentTaskId, setRouteTaskId } from './taskContext';
+import { setRouteTaskId } from './taskContext';
 import { buildTaskStationNavigationScope, filterStationsForTask, getTaskStationNavigationScopeKey, type TaskStationNavigationScope } from './task-station-navigation';
 
 // 按路由拆包（报告 W3）：页面组件走 React.lazy 动态导入，避免单 chunk 过大拖累驾驶舱首屏 LCP。
@@ -273,19 +273,10 @@ function Shell() {
     return () => { alive = false; };
   }, [user, dashDimVersion]);
 
-  /* 默认任务：优先最近访问任务，否则取最新创建的生効任务（与后端聚合默认口径一致） */
-  useEffect(() => {
-    if (dashTasks.length === 0) return;
-    setDashFilters((prev) => {
-      if (prev.task_id && dashTasks.some((t) => t.task_id === prev.task_id)) return prev;
-      const recent = getRecentTaskId();
-      const pick = dashTasks.find((t) => t.task_id === recent)
-        ?? [...dashTasks].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())[0];
-      return pick ? { ...prev, task_id: pick.task_id } : prev;
-    });
-  }, [dashTasks]);
+  /* 综合看板默认不绑定任务：不带 task_id = 全系统聚合（后端按各工位所属最新生效任务取数）。
+     任务仅作为可选下钻条件，由用户在筛选条显式选择。 */
 
-  /* 维度字典：按当前任务取全量一次（数据变更时重取） */
+  /* 维度字典：按当前下钻范围取全量一次（数据变更时重取）；未选任务时为全系统字典 */
   useEffect(() => {
     if (!canGroup) return;
     let alive = true;
@@ -723,13 +714,14 @@ function Shell() {
                 loading={dashLoading}
                 error={dashSummaryError}
                 onChange={patchDashFilters}
-                onReset={() => setDashFilters((prev) => ({ task_id: prev.task_id }))}
+                onReset={() => setDashFilters({})}
                 onOpenLine={openLine}
                 onRetry={retryDashboard}
               />
             ) : route.page === 'stations' ? (
               <StationListPage
                 stations={stations}
+                lines={linesSummary?.lines ?? []}
                 lineId={selectedLine}
                 onLineChange={setSelectedLine}
                 createSignal={createSignal}

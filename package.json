@@ -14,8 +14,11 @@
     "test:gate": "node scripts/gates/run-gates.cjs",
     "test:gate:full": "node scripts/gates/run-gates.cjs --profile full",
     "test:eval": "node scripts/gates/run-eval-gate.cjs",
+    "eval:line-balance": "node scripts/gates/run-line-balance-eval-gate.cjs",
+    "eval:line-balance:run": "node scripts/eval/eval-line-balance.cjs",
     "ops:startup-check": "npm --prefix app/api run ops:startup-check",
     "ops:db-scope-check": "node app/api/scripts/db-scope-check.cjs",
+    "ops:line-balance-route-graph-check": "node scripts/ops/check-line-balance-route-graph-migration.cjs",
     "ops:audit-retention": "npm --prefix app/api run audit:retention",
     "ops:audit-retention:apply": "npm --prefix app/api run audit:retention:apply",
     "ops:backup": "powershell -ExecutionPolicy Bypass -File deploy/sql/backup.ps1"

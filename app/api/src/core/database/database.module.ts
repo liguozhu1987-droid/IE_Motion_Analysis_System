@@ -48,6 +48,9 @@ import { LineBalancePlan } from '../../entities/line-balance-plan.entity';
 import { LineBalancePlanOp } from '../../entities/line-balance-plan-op.entity';
 import { LineBalancePlanItem } from '../../entities/line-balance-plan-item.entity';
 import { LineBalancePlanDependency } from '../../entities/line-balance-plan-dependency.entity';
+import { LineBalanceRouteNode } from '../../entities/line-balance-route-node.entity';
+import { LineBalanceRouteEdge } from '../../entities/line-balance-route-edge.entity';
+import { LineBalanceStationCapacity } from '../../entities/line-balance-station-capacity.entity';
 
 /**
  * 全部实体必须显式列出而非 glob 路径：
@@ -65,6 +68,7 @@ export const ENTITIES = [
   AiCustomDict, AiFeedbackPattern, AiLlmProfile, AiSetting, AiSuggestionBatch, AiSuggestion,
   AiWasteBatch, AiWasteFinding, AiWasteIssue, AiWasteKb, AiWasteAnalysisSet, AiWasteAnalysisItem,
   SystemFeedback, LineBalancePlan, LineBalancePlanOp, LineBalancePlanItem, LineBalancePlanDependency,
+  LineBalanceRouteNode, LineBalanceRouteEdge, LineBalanceStationCapacity,
 ] as const;
 
 /** 双数据源：DB_TYPE=mssql（SQL Server 生产）/ sqlite（开发演示）。

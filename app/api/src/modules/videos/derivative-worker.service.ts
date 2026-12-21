@@ -8,7 +8,7 @@ import { VideoDerivative } from '../../entities/video-derivative.entity';
 import { VideosService } from './videos.service';
 import { DerivativeService } from './derivative.service';
 import { probeVideoMeta, resolveEncoder, encoderOrderFrom, invalidateEncoderCache } from './derivative-ffmpeg';
-import { buildProxy, buildSprite, buildIndex } from './derivative-build';
+import { buildProxy, buildSprite, buildIndex, buildStream, buildFullTranscode } from './derivative-build';
 import { CapacityConfig, dirBytes, diskGuardRuntime, loadCapacityConfig } from './derivative-capacity';
 
 /**
@@ -22,8 +22,8 @@ import { CapacityConfig, dirBytes, diskGuardRuntime, loadCapacityConfig } from '
  *  - 顺带清理分片目录 TTL>24h 残留（Spec §7.1 防中断遗留）；
  *  - P0.5 磁盘治理（Spec §10）：每 VIDEO_DERIVED_DU_SEC 秒 du 派生目录，
  *    超 VIDEO_DERIVED_MAX_GB → 更新 diskGuardRuntime（overLimit/字节数）并按
- *    last_accessed_at（NULL 回落 created_at）升序 LRU 淘汰 proxy（删文件 + status='evicted'）；
- *    只删 derived/<id>/proxy.mp4，**源视频 storage/videos/<uuid>.mp4 永不触碰**；
+ *    last_accessed_at（NULL 回落 created_at）升序 LRU 淘汰 proxy/stream/mp4 派生物；
+ *    **源视频 storage/videos/<uuid>.mp4 永不触碰**；
  *    P0-4 起，告警的日志/邮件通知统一由 AlertMonitorService 发出（本 worker 不再重复发信）；
  *  - P0-1 孤儿巡检（VIDEO_ORPHAN_SWEEP=1 才开，默认关）：源视频已不存在的派生行会被清理。
  * 领取用条件更新（CAS）防同库多进程/同轮重复领取。
@@ -49,6 +49,19 @@ export class DerivativeWorkerService implements OnModuleInit, OnModuleDestroy {
     private readonly derivatives: DerivativeService,
   ) {
     this.capacity = loadCapacityConfig();
+  }
+
+  private progressReporter(id: string, durationS: number | null): (outTimeSeconds: number) => void {
+    let lastAt = 0;
+    return (outTimeSeconds) => {
+      if (!durationS || durationS <= 0) return;
+      const now = Date.now();
+      if (now - lastAt < 1000) return;
+      lastAt = now;
+      const pct = Math.max(0, Math.min(99, Math.floor((outTimeSeconds / durationS) * 100)));
+      void this.repo().update({ id }, { progress_pct: pct, updated_at: new Date() } as any)
+        .catch((e) => this.log.warn(`转码进度写入失败 ${id}: ${(e as Error).message}`));
+    };
   }
 
   async onModuleInit(): Promise<void> {
@@ -139,7 +152,7 @@ export class DerivativeWorkerService implements OnModuleInit, OnModuleDestroy {
   private async claim(id: string): Promise<boolean> {
     const r = await this.repo().createQueryBuilder()
       .update()
-      .set({ status: 'running', updated_at: new Date() })
+      .set({ status: 'running', progress_pct: 0, updated_at: new Date() })
       .where('id = :id AND status IN (:...st)', { id, st: ['pending', 'error'] })
       .execute();
     return (r.affected ?? 0) > 0;
@@ -153,8 +166,12 @@ export class DerivativeWorkerService implements OnModuleInit, OnModuleDestroy {
       if (!src || !fs.existsSync(src)) throw new Error('源视频文件不存在');
       if (!ffmpeg) throw new Error('服务器未配置 ffmpeg，无法生成派生');
       const meta = await probeVideoMeta(ffmpeg, src);
+      await this.repo().update({ id: row.id }, {
+        duration_ms: meta.durationMs ?? null, progress_pct: 0, updated_at: new Date(),
+      } as any);
       const outDir = this.derivatives.dirOf(row.file_name);
       fs.mkdirSync(outDir, { recursive: true });
+      const onProgress = this.progressReporter(row.id, meta.durationS);
       let res;
       if (row.kind === 'proxy') {
         const preferred = await resolveEncoder(ffmpeg, src);
@@ -174,6 +191,43 @@ export class DerivativeWorkerService implements OnModuleInit, OnModuleDestroy {
         if (!res) throw lastEncErr ?? new Error('代理编码失败');
       } else if (row.kind === 'sprite') {
         res = await buildSprite(ffmpeg, src, outDir, meta);
+      } else if (row.kind === 'stream') {
+        const directCopy = meta.codec === 'h264' && meta.pixelFormat === 'yuv420p';
+        const preferred = directCopy ? null : await resolveEncoder(ffmpeg, src);
+        if (!directCopy && !preferred) throw new Error('无可用 H.264 编码器，无法生成边转边播流');
+        let lastErr: Error | null = null;
+        const encoders: (typeof preferred)[] = directCopy ? [null] : encoderOrderFrom(preferred as NonNullable<typeof preferred>);
+        for (let index = 0; index < encoders.length; index += 1) {
+          const enc = encoders[index];
+          try {
+            res = await buildStream(ffmpeg, src, outDir, meta, enc, onProgress);
+            break;
+          } catch (e) {
+            lastErr = e as Error;
+            if (enc) invalidateEncoderCache();
+            else if (directCopy) {
+              const fallback = await resolveEncoder(ffmpeg, src);
+              if (fallback) encoders.push(...encoderOrderFrom(fallback));
+            }
+            this.log.warn(`HLS ${enc ?? 'stream-copy'} 实跑失败，尝试回退: ${lastErr.message.slice(0, 120)}`);
+          }
+        }
+        if (!res) throw lastErr ?? new Error('HLS 流生成失败');
+      } else if (row.kind === 'mp4') {
+        const preferred = await resolveEncoder(ffmpeg, src);
+        if (!preferred) throw new Error('无可用 H.264 编码器，无法生成兼容 MP4');
+        let lastErr: Error | null = null;
+        for (const enc of encoderOrderFrom(preferred)) {
+          try {
+            res = await buildFullTranscode(ffmpeg, src, outDir, enc, meta, onProgress);
+            break;
+          } catch (e) {
+            lastErr = e as Error;
+            this.log.warn(`MP4 转码 ${enc} 实跑失败，回退下一编码器: ${lastErr.message.slice(0, 120)}`);
+            invalidateEncoderCache();
+          }
+        }
+        if (!res) throw lastErr ?? new Error('MP4 转码失败');
       } else {
         // index：VFR 优先取代理逐帧 pts（all-intra 解码快）；代理未就绪时回退源文件（时间戳保持）。
         // srcPath 另传源视频：keyframes（P0.5）须取源 I 帧——代理 all-intra 每帧都是 I 帧无参考价值。
@@ -181,7 +235,7 @@ export class DerivativeWorkerService implements OnModuleInit, OnModuleDestroy {
         res = await buildIndex(ffmpeg, fs.existsSync(proxy) ? proxy : src, outDir, meta, src);
       }
       await this.repo().update({ id: row.id }, {
-        status: 'ready', path: res.path, size: res.size,
+        status: 'ready', path: res.path, size: res.size, progress_pct: 100,
         frames: res.frames ?? null, duration_ms: res.durationMs ?? null,
         width: res.width ?? null, height: res.height ?? null,
         fps: res.fps ?? null, vfr: res.vfr ?? null,
@@ -253,11 +307,11 @@ export class DerivativeWorkerService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * P0-1 磁盘护栏（异步）：du → 告警 → LRU 只删 proxy → 回读真实 du。
-   * - 只对 derivedRoot 内的 proxy.mp4 动手，源视频目录 storage/videos/*.mp4 永不触碰；
+   * P0-1 磁盘护栏（异步）：du → 告警 → LRU 删除派生物 → 回读真实 du。
+   * - 仅删除 derivedRoot 内的 proxy/HLS/full-MP4 产物，源视频目录 storage/videos/*.mp4 永不触碰；
    * - 淘汰记账用删除前的真实文件大小（行 size 可能为空，避免"减 0 导致全删"）；
    * - evicted 行若因占用残留文件，先清扫一轮，保证磁盘实际回落；
-   * - in-flight 的 proxy 不动（防与 runOne 写文件竞态）。
+   * - in-flight 的派生任务不动（防与 runOne 写文件竞态）。
    */
   private async runDiskGuard(maxGb: number): Promise<void> {
     const root = this.derivatives.rootOf();
@@ -288,30 +342,37 @@ export class DerivativeWorkerService implements OnModuleInit, OnModuleDestroy {
     }
     diskGuardRuntime.overLimit = true;
 
-    // 2) LRU：ready 的 proxy，按最后访问时间升序（NULL 回落 created_at）
+    // 2) LRU：ready 的大体积派生物，按最后访问时间升序（NULL 回落 created_at）
     const rows = await this.repo().find({
-      where: { kind: 'proxy', status: 'ready' } as any,
+      where: [
+        { kind: 'proxy', status: 'ready' },
+        { kind: 'stream', status: 'ready' },
+        { kind: 'mp4', status: 'ready' },
+      ] as any,
       order: { created_at: 'ASC' },
     } as any) as any[];
     const keyOf = (r: any) => new Date(r.last_accessed_at ?? r.created_at ?? 0).getTime();
     const sorted = rows
-      .filter((r) => !this.inflight.has(`${r.file_name}|proxy`))
+      .filter((r) => !this.inflight.has(`${r.file_name}|${r.kind}`))
       .sort((a, b) => keyOf(a) - keyOf(b));
 
     for (const r of sorted) {
       if (total <= limit) break;
-      const proxyPath = r.path || path.join(this.derivatives.dirOf(r.file_name), 'proxy.mp4');
+      const artifactPath = r.kind === 'stream'
+        ? path.join(this.derivatives.dirOf(r.file_name), 'stream')
+        : r.path || path.join(this.derivatives.dirOf(r.file_name), r.kind === 'mp4' ? 'transcoded.mp4' : 'proxy.mp4');
       let freed = 0;
       try {
-        freed = fs.statSync(proxyPath).size;
-        fs.rmSync(proxyPath, { force: true });
+        const stat = fs.statSync(artifactPath);
+        freed = stat.isDirectory() ? dirBytes(artifactPath) : stat.size;
+        fs.rmSync(artifactPath, { recursive: stat.isDirectory(), force: true });
       } catch { /* 文件不存在/占用：状态照置，磁盘按 0 记 */ }
       await this.repo().update({ id: r.id }, {
         status: 'evicted', path: null, size: null, last_accessed_at: null, updated_at: new Date(),
       } as any).catch(() => undefined);
       total -= freed || Number(r.size ?? 0);
       diskGuardRuntime.evictedTotal += 1;
-      this.log.log(`LRU 淘汰代理: ${r.file_name}（释放 ${((freed || Number(r.size ?? 0)) / 1024 / 1024).toFixed(1)}MB，源视频保留，再次访问时按需重生成）`);
+      this.log.log(`LRU 淘汰派生 ${r.file_name}/${r.kind}（释放 ${((freed || Number(r.size ?? 0)) / 1024 / 1024).toFixed(1)}MB，源视频保留）`);
     }
 
     // 3) 回读真实 du（避免记账偏差掩盖"仍超限"）
@@ -319,7 +380,7 @@ export class DerivativeWorkerService implements OnModuleInit, OnModuleDestroy {
     diskGuardRuntime.lastTotalBytes = total;
     diskGuardRuntime.lastSweepAt = Date.now();
     if (total > limit) {
-      this.log.warn(`LRU 淘汰后仍超限: ${gb(total)}GB > 上限 ${gb(limit)}GB（proxy 已清完，剩余为 sprite/index 或不可删项，请扩盘或调低派生产出）`);
+      this.log.warn(`LRU 淘汰后仍超限: ${gb(total)}GB > 上限 ${gb(limit)}GB（大体积派生物已清理，剩余为 sprite/index 或不可删项，请扩盘或调低派生产出）`);
     }
   }
 
@@ -358,17 +419,26 @@ export class DerivativeWorkerService implements OnModuleInit, OnModuleDestroy {
     return { active: Math.max(0, total - permanent), permanent };
   }
 
-  /** 补删 evicted 行的残留 proxy 文件；返回释放字节数 */
+  /** 补删 evicted 行残留的大体积派生物；返回释放字节数 */
   private async sweepEvictedLeftovers(): Promise<number> {
-    const rows = await this.repo().find({ where: { kind: 'proxy', status: 'evicted' } as any }) as any[];
+    const rows = await this.repo().find({
+      where: [
+        { kind: 'proxy', status: 'evicted' },
+        { kind: 'stream', status: 'evicted' },
+        { kind: 'mp4', status: 'evicted' },
+      ] as any,
+    }) as any[];
     let freed = 0;
     for (const r of rows) {
-      const p = path.join(this.derivatives.dirOf(r.file_name), 'proxy.mp4');
+      const p = r.kind === 'stream'
+        ? path.join(this.derivatives.dirOf(r.file_name), 'stream')
+        : r.path || path.join(this.derivatives.dirOf(r.file_name), r.kind === 'mp4' ? 'transcoded.mp4' : 'proxy.mp4');
       try {
         const st = fs.statSync(p);
-        fs.rmSync(p, { force: true });
-        freed += st.size;
-        this.log.log(`清理 evicted 残留代理文件: ${r.file_name}（${(st.size / 1024 / 1024).toFixed(1)}MB）`);
+        const bytes = st.isDirectory() ? dirBytes(p) : st.size;
+        fs.rmSync(p, { recursive: st.isDirectory(), force: true });
+        freed += bytes;
+        this.log.log(`清理 evicted 残留派生文件: ${r.file_name}/${r.kind}（${(bytes / 1024 / 1024).toFixed(1)}MB）`);
       } catch { /* 不存在/占用 */ }
     }
     return freed;

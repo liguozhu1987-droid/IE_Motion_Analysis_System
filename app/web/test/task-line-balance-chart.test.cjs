@@ -30,7 +30,7 @@ async function main() {
       isOperatorAssignablePlanItem,
       movePlanItemWithinOperator,
       normalizePlanCode,
-      planCumulativeCtByItemKey,
+      planStationCtByItemKey,
       planCodeRowBackgrounds,
       planWctTimeCells,
     } = await server.ssrLoadModule('/src/line-balance-plan-utils.ts');
@@ -436,28 +436,34 @@ async function main() {
       ct: 3.25,
     });
 
-    const cumulativeCtByItemKey = planCumulativeCtByItemKey([
-      { client_key: 'station-a-first', station_code: 'PA10', time_category: 'work', standard_time_s: 20 },
-      { client_key: 'station-b-first', station_code: 'PA12', time_category: 'work', standard_time_s: 5 },
-      { client_key: 'station-a-second', station_code: 'PA10', time_category: 'walk', standard_time_s: 4 },
-      { client_key: 'station-a-machine', station_code: 'PA10', time_category: 'machine', standard_time_s: 99 },
-      { client_key: 'station-a-independent-machine', station_code: 'PA10', time_category: 'machine', standard_time_s: 6, source_actor_kind: 'machine' },
-      { client_key: 'station-machine-only', station_code: 'PA11', time_category: 'machine', standard_time_s: 12, station_operation_mode: 'machine_only' },
-      { client_key: 'station-a-wait', station_code: 'PA10', time_category: 'wait', standard_time_s: 2 },
-      { client_key: 'no-code-first', station_code: null, time_category: 'work', standard_time_s: 7 },
-      { client_key: 'no-code-second', station_code: null, time_category: 'work', standard_time_s: 3 },
+    const ctByItemKey = planStationCtByItemKey([
+      { client_key: 'station-a-first', station_id: 'station-a' },
+      { client_key: 'station-a-parallel', station_id: 'station-a' },
+      { client_key: 'station-b-first', station_id: 'station-b' },
+      { client_key: 'station-machine', station_id: 'station-machine' },
+      { client_key: 'unknown-station', station_id: 'station-x' },
+    ], [
+      { station_id: 'station-a', ct_s: 48 },
+      { station_id: 'station-b', ct_s: 26 },
+      { station_id: 'station-machine', ct_s: 12 },
     ]);
-    assert.deepEqual([...cumulativeCtByItemKey], [
-      ['station-a-first', 20],
-      ['station-b-first', 5],
-      ['station-a-second', 24],
-      ['station-a-machine', 24],
-      ['station-a-independent-machine', 24],
-      ['station-machine-only', 12],
-      ['station-a-wait', 26],
-      ['no-code-first', 7],
-      ['no-code-second', 3],
-    ], 'CT accumulates Work/Walk/Wait except pure machine stations, which count Machine rows only');
+    assert.deepEqual([...ctByItemKey], [
+      ['station-a-first', 48],
+      ['station-a-parallel', 48],
+      ['station-b-first', 26],
+      ['station-machine', 12],
+      ['unknown-station', null],
+    ], '作业分配表的工位 CT 直接取 analysis.station_rows[].ct_s（并行阶段取最大值），不再前端累加');
+    assert.equal(
+      ctByItemKey.get('station-a-first'),
+      ctByItemKey.get('station-a-parallel'),
+      '同一工位的所有作业共用同一 CT 值',
+    );
+    assert.equal(
+      planStationCtByItemKey([{ client_key: 'zero-ct', station_id: 'station-z' }], [{ station_id: 'station-z', ct_s: 0 }]).get('zero-ct'),
+      null,
+      '分析尚未给出 CT 时显示为空而不是 0',
+    );
 
     const issueGroups = groupPlanIssues([
       { code: 'invalid-time', item_ids: ['item-a'], message: 'invalid time item-a' },
@@ -480,7 +486,8 @@ async function main() {
     assert.match(planPage, /<th scope="col">OP<\/th>\s*<th scope="col">\s*<div className="lbp-assignment-column-heading">\s*<span>Code<\/span>\s*<AssignmentColumnFilter/);
     assert.match(planPage, /id="lbp-edit-code-filter"[\s\S]*id="lbp-edit-station-filter"/);
     assert.match(planPage, /id="lbp-readonly-code-filter"[\s\S]*id="lbp-readonly-station-filter"/);
-    assert.match(assignmentColumnFilter, /<search[\s\S]*popover="auto"[\s\S]*<fieldset>[\s\S]*<legend>按 \{label\} 筛选<\/legend>/);
+    assert.match(assignmentColumnFilter, /aria-controls=\{popoverId\}\s+aria-expanded=\{open\}/);
+    assert.match(assignmentColumnFilter, /createPortal\([\s\S]*className="lbp-column-filter-popover"[\s\S]*<fieldset>[\s\S]*<legend>按 \{label\} 筛选<\/legend>/);
     assert.match(planPage, /filterPlanAssignmentRows\(/);
     assert.match(planPage, /当前筛选没有作业/);
     assert.match(planPage, /scope="col" aria-label=\{`\$\{column\.label\}（秒\/件）`\}>\{column\.shortLabel\}/);
@@ -500,7 +507,8 @@ async function main() {
     assert.match(planPage, /stationCt\.toFixed\(1\)/);
     assert.match(planPage, /wctTimes\[column\.key\]\?\.toFixed\(1\)/);
     assert.match(planPage, /<th scope="col">工位 CT<\/th>/);
-    assert.match(planPage, /planCumulativeCtByItemKey/);
+    assert.match(planPage, /planStationCtByItemKey/);
+    assert.doesNotMatch(planPage, /planCumulativeCtByItemKey/);
     assert.equal((planPage.match(/stationCtByItemKey\.get\(item\.client_key\)/g) ?? []).length, 2);
     assert.match(planPage, /PlanWctTimelineCell/);
     assert.match(planPage, /<dialog[\s\S]*aria-labelledby="lbp-delete-dialog-title"/);
@@ -568,7 +576,7 @@ async function main() {
     assert.match(planStyles, /\.lbp-wct-swatch\.lbp-category-work \{ background: var\(--lbp-wct-work\); \}/);
     assert.match(planStyles, /\.lbp-wct-swatch\.lbp-category-walk, \.lbp-wct-swatch\.lbp-category-wait \{ background: var\(--lbp-wct-walk-wait\); \}/);
     assert.match(planStyles, /\.lbp-readonly-description/);
-    console.log('task-line-balance-chart: inline WCT, cumulative station CT, bulk OP assignment, charts, and task detail passed');
+    console.log('task-line-balance-chart: inline WCT, station CT from analysis (parallel stage max), bulk OP assignment, charts, and task detail passed');
   } finally {
     await server.close();
   }

@@ -154,3 +154,88 @@ export async function buildIndex(
     vfr,
   };
 }
+
+/** HLS event playlist：分段一旦完成即可播放，不等待整段视频编码完毕。 */
+export async function buildStream(
+  ffmpeg: string,
+  src: string,
+  outDir: string,
+  meta: VideoMeta,
+  enc: EncoderKind | null,
+  onProgress?: (outTimeSeconds: number) => void,
+): Promise<BuildResult> {
+  const streamDir = path.join(outDir, 'stream');
+  fs.rmSync(streamDir, { recursive: true, force: true });
+  fs.mkdirSync(streamDir, { recursive: true });
+  const playlist = path.join(streamDir, 'index.m3u8');
+  const args = ['-y', '-hide_banner', '-i', src, '-map', '0:v:0', '-an'];
+  if (enc) {
+    const encoderArgs = enc === 'h264_qsv'
+      ? ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '26', '-pix_fmt', 'yuv420p']
+      : enc === 'h264_nvenc'
+        ? ['-c:v', 'h264_nvenc', '-preset', 'p1', '-cq', '26', '-pix_fmt', 'yuv420p']
+        : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-pix_fmt', 'yuv420p'];
+    args.push(...encoderArgs, '-force_key_frames', 'expr:gte(t,n_forced*4)');
+    if (meta.width > 1280) args.push('-vf', 'scale=1280:-2');
+  } else {
+    args.push('-c:v', 'copy');
+  }
+  args.push(
+    '-hls_time', '4',
+    '-hls_list_size', '0',
+    '-hls_playlist_type', 'event',
+    '-hls_flags', 'independent_segments+temp_file',
+    '-hls_segment_filename', path.join(streamDir, 'segment%05d.ts'),
+    '-progress', 'pipe:1',
+    playlist,
+  );
+  await runFfmpeg(ffmpeg, args, onProgress);
+  if (!fs.existsSync(playlist) || fs.statSync(playlist).size === 0) {
+    throw new Error('HLS 播放清单为空');
+  }
+  return {
+    path: playlist,
+    size: fs.readdirSync(streamDir).reduce((sum, file) => sum + fs.statSync(path.join(streamDir, file)).size, 0),
+    frames: null,
+    durationMs: meta.durationMs,
+    width: meta.width || null,
+    height: meta.height || null,
+    fps: meta.fps,
+    vfr: meta.vfr,
+  };
+}
+
+/** 用户显式选择的完整 MP4 转码回退；始终丢弃音轨。 */
+export async function buildFullTranscode(
+  ffmpeg: string,
+  src: string,
+  outDir: string,
+  enc: EncoderKind,
+  meta: VideoMeta,
+  onProgress?: (outTimeSeconds: number) => void,
+): Promise<BuildResult> {
+  const out = path.join(outDir, 'transcoded.mp4');
+  const args = ['-y', '-hide_banner', '-i', src, '-map', '0:v:0', '-an'];
+  const encoderArgs = enc === 'h264_qsv'
+    ? ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '23', '-pix_fmt', 'yuv420p']
+    : enc === 'h264_nvenc'
+      ? ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '23', '-pix_fmt', 'yuv420p']
+      : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p'];
+  args.push(...encoderArgs);
+  if (meta.width > 1280) args.push('-vf', 'scale=1280:-2');
+  args.push('-movflags', '+faststart', '-progress', 'pipe:1', out);
+  await runFfmpeg(ffmpeg, args, onProgress);
+  if (!fs.existsSync(out) || fs.statSync(out).size === 0) throw new Error('MP4 转码输出为空');
+  const width = Math.min(meta.width || 1280, 1280);
+  const height = meta.width > 1280 ? Math.max(2, Math.round((meta.height * width) / meta.width / 2) * 2) : meta.height;
+  return {
+    path: out,
+    size: fs.statSync(out).size,
+    frames: null,
+    durationMs: meta.durationMs,
+    width: width || null,
+    height: height || null,
+    fps: meta.fps,
+    vfr: meta.vfr,
+  };
+}

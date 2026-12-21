@@ -48,6 +48,7 @@ module.exports = {
       'api:batch-export-contract',
       'api:smoke-isolated',
       'eval:ai-segment',
+      'eval:line-balance',
       'repo:traceability',
     ],
     full: [
@@ -66,6 +67,7 @@ module.exports = {
       'api:smoke-isolated',
       'api:isolated-all',
       'eval:ai-segment',
+      'eval:line-balance',
       'repo:traceability',
       'api:deps',
     ],
@@ -244,6 +246,23 @@ module.exports = {
         const passed = Number(m[1]);
         const total = Number(m[2]);
         return { pass: passed, fail: total - passed, unit: '验收项' };
+      },
+    },
+    {
+      id: 'eval:line-balance',
+      title: '线平衡 AI Harness 评测（7 项指标；demo 真值明确 SKIPPED）',
+      command: { kind: 'node', script: 'scripts/gates/run-line-balance-eval-gate.cjs', cwd: '.' },
+      blocking: false,
+      timeoutMs: 180000,
+      allowSkip: true,
+      note: 'F 批：确定性候选 + 两阶段提案走同一校验器/评分卡；真值须为人工发布过的两版方案，'
+        + 'status=demo 只做结构自检（退出码 78），替换为 verified 后再转 blocking 并 --enforce。',
+      parse: (out) => {
+        const m = out.match(/EVAL_ACCEPTED=(\d+)\/(\d+)/);
+        if (!m) return null;
+        const passed = Number(m[1]);
+        const total = Number(m[2]);
+        return { pass: passed, fail: total - passed, unit: '验收指标' };
       },
     },
     {

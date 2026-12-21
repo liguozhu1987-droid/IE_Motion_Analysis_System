@@ -450,7 +450,7 @@ export default function MyWorkbenchPage({ lines }: Props) {
                 加载 CMC 产线失败：{lineLoadError}。请关闭窗口后重试。
               </small>}
             </label>
-            <label className="task-field">
+            <label className="task-field task-field-wide">
               <span>CMC 项目号 <b aria-hidden="true">*</b></span>
               <SelectMenu ariaLabel="CMC 项目号（必填）" value={projectSelection} required
                 onChange={(value) => { setProjectSelection(value); setCreateError(null); }}

@@ -116,7 +116,7 @@ const DDL: string[] = [
     owner_user_id NVARCHAR(32) NOT NULL,
     owner_username NVARCHAR(64) NULL,
     created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())`,
-  // —— 视频派生物（SPEC-VID-P0 §3：proxy|sprite|index 懒生成；唯一键 (file_name,kind) 保幂等，不加 FK）——
+  // —— 视频派生物（SPEC-VID-P0 §3：proxy|sprite|index|stream|mp4 懒生成；唯一键 (file_name,kind) 保幂等，不加 FK）——
   // status：pending|running|ready|error；retry<2 的 error 行由 worker 下轮自动重入
   // last_accessed_at 为 LRU 预留列（P0 不写入，P0.5 磁盘告警/LRU 删代理启用，无迁移）
   `IF OBJECT_ID('t_video_derivative','U') IS NULL CREATE TABLE t_video_derivative (
@@ -126,6 +126,7 @@ const DDL: string[] = [
     status NVARCHAR(16) NOT NULL DEFAULT 'pending',
     path NVARCHAR(512) NULL,
     size BIGINT NULL,
+    progress_pct SMALLINT NULL,
     frames INT NULL,
     duration_ms INT NULL,
     width INT NULL,
@@ -796,10 +797,46 @@ const DDL: string[] = [
     predecessor_item_id NVARCHAR(36) NOT NULL,
     successor_item_id NVARCHAR(36) NOT NULL,
     created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())`,
+
+  // v3.71（2026-12-20 用户书面同意，白名单 47→50）：显式工艺路线优先图与工位产能约束。
+  //  与 deploy/sql/manual/2026-12-20-line-balance-route-graph.sql、src/entities/line-balance-*.entity.ts 严格对齐。
+  `IF OBJECT_ID('t_line_balance_route_node','U') IS NULL CREATE TABLE t_line_balance_route_node (
+    node_id NVARCHAR(36) NOT NULL PRIMARY KEY,
+    tenant_id NVARCHAR(32) NOT NULL,
+    task_id NVARCHAR(32) NOT NULL,
+    stage_no INT NOT NULL,
+    name NVARCHAR(128) NOT NULL,
+    anchor INT NOT NULL CONSTRAINT DF_line_balance_route_node_anchor DEFAULT 0,
+    source_element_id NVARCHAR(96) NULL,
+    note NVARCHAR(512) NULL,
+    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())`,
+  `IF OBJECT_ID('t_line_balance_route_edge','U') IS NULL CREATE TABLE t_line_balance_route_edge (
+    edge_id NVARCHAR(36) NOT NULL PRIMARY KEY,
+    tenant_id NVARCHAR(32) NOT NULL,
+    task_id NVARCHAR(32) NOT NULL,
+    from_node_id NVARCHAR(36) NOT NULL,
+    to_node_id NVARCHAR(36) NOT NULL,
+    kind NVARCHAR(16) NOT NULL CONSTRAINT DF_line_balance_route_edge_kind DEFAULT N'hard',
+    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())`,
+  `IF OBJECT_ID('t_line_balance_station_capacity','U') IS NULL CREATE TABLE t_line_balance_station_capacity (
+    capacity_id NVARCHAR(36) NOT NULL PRIMARY KEY,
+    tenant_id NVARCHAR(32) NOT NULL,
+    task_id NVARCHAR(32) NOT NULL,
+    station_id NVARCHAR(32) NOT NULL,
+    device_code NVARCHAR(64) NULL,
+    fixture_code NVARCHAR(64) NULL,
+    capacity_qty DECIMAL(10,2) NULL,
+    capacity_unit NVARCHAR(16) NULL,
+    max_parallel_ops INT NULL,
+    note NVARCHAR(512) NULL,
+    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())`,
 ];
 
 /** 存量库幂等升级（DDL 仅对新建库生效；老库需下列 ALTER 补齐增量） */
 const MIGRATIONS: string[] = [
+  `IF COL_LENGTH('t_video_derivative','progress_pct') IS NULL ALTER TABLE t_video_derivative ADD progress_pct SMALLINT NULL`,
   `IF COL_LENGTH('t_user','task_digest_enabled') IS NULL ALTER TABLE t_user ADD task_digest_enabled INT NOT NULL DEFAULT 0`,
   `IF COL_LENGTH('t_user','task_digest_last_attempt_at') IS NULL ALTER TABLE t_user ADD task_digest_last_attempt_at DATETIME2 NULL`,
   `IF COL_LENGTH('t_user','task_digest_last_sent_at') IS NULL ALTER TABLE t_user ADD task_digest_last_sent_at DATETIME2 NULL`,
@@ -1126,6 +1163,8 @@ const MIGRATIONS: string[] = [
   `IF COL_LENGTH('t_improvement_case','element_mapping_json') IS NULL ALTER TABLE t_improvement_case ADD element_mapping_json NVARCHAR(MAX) NULL`,
   `IF COL_LENGTH('t_improvement_case','attribution_confirmed_by') IS NULL ALTER TABLE t_improvement_case ADD attribution_confirmed_by NVARCHAR(32) NULL`,
   `IF COL_LENGTH('t_improvement_case','attribution_confirmed_at') IS NULL ALTER TABLE t_improvement_case ADD attribution_confirmed_at DATETIME2 NULL`,
+  // v3.71：方案作业挂接显式路线节点（存量行保持 NULL，按 source_element_id 反查节点）
+  `IF COL_LENGTH('t_line_balance_plan_item','route_node_id') IS NULL ALTER TABLE t_line_balance_plan_item ADD route_node_id NVARCHAR(36) NULL`,
 ];
 
 const INDEXES: string[] = [
@@ -1185,7 +1224,13 @@ const INDEXES: string[] = [
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_line_balance_plan_item_station_order') CREATE INDEX idx_line_balance_plan_item_station_order ON t_line_balance_plan_item (tenant_id, plan_id, station_id, station_order)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_line_balance_plan_item_op_order') CREATE INDEX idx_line_balance_plan_item_op_order ON t_line_balance_plan_item (tenant_id, plan_id, op_code, op_order)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_line_balance_plan_dependency_plan') CREATE INDEX idx_line_balance_plan_dependency_plan ON t_line_balance_plan_dependency (tenant_id, plan_id)`,
-
+  // v3.71：显式优先图与工位产能索引；版本号唯一兜底先自检重复，避免脏数据让迁移中断
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_line_balance_route_node_task') CREATE INDEX idx_line_balance_route_node_task ON t_line_balance_route_node (tenant_id, task_id, stage_no)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_line_balance_route_edge_task') CREATE INDEX idx_line_balance_route_edge_task ON t_line_balance_route_edge (tenant_id, task_id)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_line_balance_station_capacity_station') CREATE INDEX idx_line_balance_station_capacity_station ON t_line_balance_station_capacity (tenant_id, task_id, station_id)`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'uq_line_balance_plan_version' AND object_id = OBJECT_ID('t_line_balance_plan','U'))
+   AND NOT EXISTS (SELECT 1 FROM t_line_balance_plan GROUP BY tenant_id, task_id, version_no HAVING COUNT(*) > 1)
+   CREATE UNIQUE INDEX uq_line_balance_plan_version ON t_line_balance_plan (tenant_id, task_id, version_no)`,
 ];
 
 async function main() {

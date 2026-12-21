@@ -78,10 +78,45 @@ assert.equal(result.line_bottleneck_s, 59);
 assert.equal(result.takt_load_pct, 118.0);
 assert.equal(result.operator_rows.find((row) => row.op_code === 'OP01').is_bottleneck, true);
 assert.equal(result.station_rows.find((row) => row.station_id === 'station-a').is_bottleneck, false);
+assert.equal(result.smoothness_index, 22, 'SX 以工位最大 CT 为基准：sqrt((48-48)² + (48-26)²) = 22');
+assert.equal(result.station_balance_rate, 62.71, '工位平衡率仍以全线瓶颈 59（含人员负荷）为分母');
 const timeline = new Map(result.timeline.map((row) => [row.item_id, row]));
 assert.deepEqual(timeline.get('item-2'), { item_id: 'item-2', start_s: 56, end_s: 96 });
 assert.deepEqual(timeline.get('item-7'), { item_id: 'item-7', start_s: 96, end_s: 104 });
 assert.equal(result.elapsed_s, 104);
+
+// 并行组口径：同一 station_order 视为同时进行，工位 CT 取阶段内最大值而不是累加。
+const parallelCtResult = analyzeLineBalancePlan(
+  [{ station_id: 'stage-station', station_code: 'S01', station_name: '并行站', seq_no: 1 }],
+  [
+    { op_code: 'OP01', seq_no: 1, label: null },
+    { op_code: 'OP02', seq_no: 2, label: null },
+  ],
+  [
+    {
+      item_id: 'p-1', station_id: 'stage-station', op_code: 'OP01', time_category: 'work',
+      standard_time_s: 20, station_order: 1, op_order: 1, parallel_group: 'g1',
+      wait_mode: null, operator_required: 0,
+    },
+    {
+      item_id: 'p-2', station_id: 'stage-station', op_code: 'OP02', time_category: 'work',
+      standard_time_s: 12, station_order: 1, op_order: 1, parallel_group: 'g1',
+      wait_mode: null, operator_required: 0,
+    },
+    {
+      item_id: 'p-3', station_id: 'stage-station', op_code: 'OP01', time_category: 'work',
+      standard_time_s: 5, station_order: 2, op_order: 2, parallel_group: null,
+      wait_mode: null, operator_required: 0,
+    },
+  ],
+  null,
+);
+assert.equal(
+  parallelCtResult.station_rows[0].ct_s,
+  25,
+  '并行阶段取最大值：max(20, 12) + 5 = 25，而不是 20 + 12 + 5 = 37',
+);
+assert.equal(parallelCtResult.smoothness_index, 0, '各工位负荷一致（单工位）时平滑指数为 0');
 
 const sourceBucketResolver = makeBucketResolver({
   groups: [{ level1: '规则等待', time_bucket: 'wait' }],
@@ -363,7 +398,12 @@ assert.match(missingItemTable.body.detail, /缺少规划表 t_line_balance_plan_
 
 async function testCloneUsesLatestSourceSnapshot() {
   const saved = new Map();
+  const queries = [];
   const manager = {
+    async query(sql, params) {
+      queries.push({ sql, params });
+      return [{ next_version: 7 }];
+    },
     getRepository(entity) {
       return {
         async save(rows) {
@@ -374,8 +414,12 @@ async function testCloneUsesLatestSourceSnapshot() {
       };
     },
   };
+  const planAudits = [];
   const dataSource = {
-    getRepository() {
+    getRepository(entity) {
+      if (entity && entity.name === 'AuditLog') {
+        return { create: (value) => value, save: async (value) => planAudits.push(value) };
+      }
       return { count: async () => 1 };
     },
     transaction: (callback) => callback(manager),
@@ -476,7 +520,16 @@ async function testCloneUsesLatestSourceSnapshot() {
   const clonedItems = saved.get('LineBalancePlanItem');
 
   assert.notEqual(result.plan.plan_id, source.plan_id);
+  assert.equal(clonedPlan.version_no, 7, '版本号取自事务内 MAX(version_no)+1 的锁定查询，而不是 count+1');
+  assert.match(queries[0].sql, /MAX\(version_no\)/);
+  assert.match(queries[0].sql, /WITH \(UPDLOCK, HOLDLOCK\)/);
+  assert.deepEqual([...queries[0].params], ['tenant-1', 'task-1']);
   assert.equal(clonedPlan.source_fingerprint, 'fingerprint-latest');
+  assert.equal(planAudits.length, 1, '克隆会写一条方案级审计');
+  assert.equal(planAudits[0].action, 'line_balance_plan_clone');
+  assert.equal(planAudits[0].entity, 'line_balance_plan');
+  assert.equal(JSON.parse(planAudits[0].before_json).parent_plan_id, 'plan-old');
+  assert.equal(JSON.parse(planAudits[0].after_json).plan_id, result.plan.plan_id);
   assert.equal(clonedPlan.takt_s, 60);
   assert.equal(source.source_fingerprint, 'fingerprint-old', 'the original plan remains unchanged');
   assert.ok(clonedOperators.some((operator) =>
@@ -490,6 +543,43 @@ async function testCloneUsesLatestSourceSnapshot() {
   assert.equal(refreshedExistingItem.wait_mode, 'free_to_leave');
   assert.ok(clonedItems.some((item) =>
     item.source_element_id === 'element-pa10' && item.station_id === 'station-pa10' && item.op_code === 'OP02'));
+}
+
+async function testSubmitWritesPlanAudit() {
+  const { AuditLog } = require('../dist/src/entities/audit-log.entity');
+  const { LineBalancePlan } = require('../dist/src/entities/line-balance-plan.entity');
+  const audits = [];
+  const dataSource = {
+    getRepository(entity) {
+      if (entity === AuditLog) return { create: (value) => value, save: async (value) => audits.push(value) };
+      if (entity === LineBalancePlan) return { update: async () => ({ affected: 1 }) };
+      throw new Error(`Unexpected repository ${entity.name}`);
+    },
+  };
+  const service = new LineBalancePlanningService(dataSource, {
+    getActive: () => ({ json: { groups: [] } }),
+  });
+  service.assertPlanEditor = async () => ({ task_id: 'task-1' });
+  const plan = {
+    plan_id: 'plan-1', task_id: 'task-1', tenant_id: 'tenant-1', plan_name: '方案A',
+    status: 'draft', version_no: 3, source_fingerprint: 'fp-1', takt_s: 60,
+  };
+  const analysis = {
+    issues: [], line_bottleneck_s: 55, takt_s: 60, takt_load_pct: 91.67,
+    station_balance_rate: 80, operator_balance_rate: 90, smoothness_index: 3, elapsed_s: 60,
+    station_rows: [], operator_rows: [],
+  };
+  service.detail = async () => ({
+    plan, items: [], operators: [], dependencies: [], stations: [], source_is_current: true, analysis,
+  });
+  const user = { tenantId: 'tenant-1', userId: 'user-1', username: 'operator-1' };
+
+  await service.submit('task-1', 'plan-1', user);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].action, 'line_balance_plan_submit');
+  assert.equal(audits[0].entity, 'line_balance_plan');
+  assert.equal(JSON.parse(audits[0].before_json).version_no, 3);
+  assert.equal(JSON.parse(audits[0].after_json).metrics.station_balance_rate, 80);
 }
 
 async function testRemovalReasonValidation() {
@@ -550,7 +640,9 @@ async function testSavingRemovalWritesQueryableAudit() {
     getRepository: repository,
     transaction: (callback) => callback(manager),
   };
-  const service = new LineBalancePlanningService(dataSource, {});
+  const service = new LineBalancePlanningService(dataSource, {
+    getActive: () => ({ json: { groups: [] } }),
+  });
   service.assertPlanEditor = async () => ({ task_id: 'task-1' });
   service.findPlan = async () => currentPlan;
   service.loadSourceSnapshot = async () => ({
@@ -598,12 +690,19 @@ async function testSavingRemovalWritesQueryableAudit() {
 
   await service.save('task-1', 'plan-1', payload, user);
 
-  assert.equal(auditRows.length, 1, 'the removal log is saved in the plan transaction');
-  assert.equal(auditRows[0].action, 'line_balance_plan_item_remove');
-  assert.equal(auditRows[0].task_id, 'task-1');
-  assert.equal(auditRows[0].entity_id, 'plan-1');
-  assert.equal(JSON.parse(auditRows[0].before_json).item.description, '安装支架');
-  assert.equal(JSON.parse(auditRows[0].after_json).reason, '重复动作，合并至上一项');
+  assert.equal(auditRows.length, 2, '方案保存与要素删除各写入一条审计');
+  const removalLog = auditRows.find((row) => row.action === 'line_balance_plan_item_remove');
+  const saveLog = auditRows.find((row) => row.action === 'line_balance_plan_save');
+  assert.ok(removalLog, 'the removal log is saved in the plan transaction');
+  assert.ok(saveLog, 'the plan-level save audit is written');
+  assert.equal(saveLog.entity, 'line_balance_plan');
+  assert.equal(saveLog.entity_id, 'plan-1');
+  assert.equal(JSON.parse(saveLog.before_json).plan_id, 'plan-1');
+  assert.equal(JSON.parse(saveLog.after_json).removed_item_count, 1);
+  assert.equal(removalLog.task_id, 'task-1');
+  assert.equal(removalLog.entity_id, 'plan-1');
+  assert.equal(JSON.parse(removalLog.before_json).item.description, '安装支架');
+  assert.equal(JSON.parse(removalLog.after_json).reason, '重复动作，合并至上一项');
 
   const { DecompositionTask } = require('../dist/src/entities/decomposition-task.entity');
   const historyFilters = [];
@@ -613,7 +712,7 @@ async function testSavingRemovalWritesQueryableAudit() {
     orderBy: (...args) => { historyFilters.push(args); return queryBuilder; },
     skip: (value) => { historyFilters.push(['skip', value]); return queryBuilder; },
     take: (value) => { historyFilters.push(['take', value]); return queryBuilder; },
-    getManyAndCount: async () => [auditRows, auditRows.length],
+    getManyAndCount: async () => [auditRows.filter((row) => row.action === 'line_balance_plan_item_remove'), auditRows.filter((row) => row.action === 'line_balance_plan_item_remove').length],
   };
   const historyService = new LineBalancePlanningService({
     getRepository(entity) {
@@ -947,7 +1046,9 @@ function testMachineOnlyStationsHaveNoOperatorAssignment() {
 }
 
 async function testMachineOnlyPreviewUsesStationMachineCt() {
-  const service = new LineBalancePlanningService({}, {});
+  const service = new LineBalancePlanningService({}, {
+    getActive: () => ({ json: { groups: [] } }),
+  });
   const station = {
     station_id: 'machine-station',
     station_code_snapshot: 'M01',
@@ -1213,6 +1314,7 @@ async function testDeleteDraftPlanSafety() {
 }
 
 testCloneUsesLatestSourceSnapshot()
+  .then(() => testSubmitWritesPlanAudit())
   .then(() => {
     testPlanningUsesOneStandardCyclePerSegment();
     testAlignedMachineAndPersonnelIntervalsKeepDistinctTimeBases();

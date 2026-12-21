@@ -1,0 +1,57 @@
+{
+  "schema": "ie-gate-report/v1",
+  "generatedAt": "2026-12-20T02:56:49.262Z",
+  "startedAt": "2026-12-20T02:56:47.749Z",
+  "finishedAt": "2026-12-20T02:56:49.262Z",
+  "profile": "fast",
+  "overall": "SKIPPED",
+  "blocking": {
+    "total": 0,
+    "executed": 0,
+    "failed": 0,
+    "passed": 0
+  },
+  "advisory": {
+    "total": 1,
+    "failed": 0,
+    "failedIds": []
+  },
+  "skipped": [
+    {
+      "id": "eval:line-balance",
+      "reason": "EVAL_REASON=夹具尚未由人工标注（status=demo，labeler=demo-fixture）"
+    }
+  ],
+  "noGo": {
+    "maintained": true,
+    "note": "门禁基线不等于解禁声明；QA No-Go 仍以 todo.md §一 与 risk_log.md §四 为准。"
+  },
+  "repo": {
+    "head": "e10cad07cccd965216b8c6ecc8416c222f34db79",
+    "headShort": "e10cad0",
+    "dirtyCount": 78,
+    "tags": [],
+    "branch": "feature/new_machine_time_added"
+  },
+  "gates": [
+    {
+      "id": "eval:line-balance",
+      "title": "线平衡 AI Harness 评测（7 项指标；demo 真值明确 SKIPPED）",
+      "blocking": false,
+      "status": "SKIP",
+      "exitCode": 78,
+      "durationMs": 298,
+      "counts": {
+        "pass": 0,
+        "fail": 0,
+        "unit": "验收指标"
+      },
+      "skipReason": "EVAL_REASON=夹具尚未由人工标注（status=demo，labeler=demo-fixture）",
+      "error": null,
+      "note": "F 批：确定性候选 + 两阶段提案走同一校验器/评分卡；真值须为人工发布过的两版方案，status=demo 只做结构自检（退出码 78），替换为 verified 后再转 blocking 并 --enforce。",
+      "command": "node scripts/gates/run-line-balance-eval-gate.cjs",
+      "log": "deliverables/gates/logs/gate-report-20261220-105648/eval_line_balance.log"
+    }
+  ],
+  "reportBase": "deliverables/gates/gate-report-20261220-105648"
+}

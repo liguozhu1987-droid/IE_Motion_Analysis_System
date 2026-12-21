@@ -13,6 +13,8 @@ export class LineBalancePlanItem {
   @Column({ length: 96, nullable: true }) source_element_id: string | null;
   @Column({ length: 36, nullable: true }) source_segment_id: string | null;
   @Column({ type: 'int', nullable: true }) source_seq: number | null;
+  /** 显式优先图节点（`t_line_balance_route_node.node_id`）；存量行 NULL，按 source_element_id 反查 */
+  @Column({ length: 36, nullable: true }) route_node_id: string | null;
   @Column({ length: 160 }) description: string;
   @Column({ length: 32 }) station_id: string;
   @Column({ length: 64 }) station_code_snapshot: string;

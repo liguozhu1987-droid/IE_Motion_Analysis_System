@@ -39,6 +39,8 @@ export interface AppConfig {
   aiSuggestTimeoutMs: number;
   aiBatchCeiling: number;
   aiQuotaScope: 'station' | 'station+version';
+  /** 线平衡 AI 提案开关，默认关闭；关闭时不发起任何外部请求 */
+  aiLineBalanceEnabled: boolean;
   // 告警监控（盘点第 3 类：登录锁定激增 / ai_task 堆积 / HTTP 错误率 → 日志 + 可选 SMTP 邮件。
   // 日志告警默认开启零成本；SMTP 未配 = 只落日志不发信）
   alertCheckSec: number;
@@ -169,6 +171,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     aiSuggestTimeoutMs: positiveTimeout('AI_SUGGEST_TIMEOUT_MS', env.AI_SUGGEST_TIMEOUT_MS, 180_000),
     aiBatchCeiling: Number(env.AI_BATCH_CEILING ?? 0.5),
     aiQuotaScope: (env.AI_QUOTA_SCOPE === 'station+version' ? 'station+version' : 'station') as 'station' | 'station+version',
+    aiLineBalanceEnabled: (env.AI_LINE_BALANCE_ENABLED ?? 'false') === 'true',
     alertCheckSec: Math.max(10, Number(env.ALERT_CHECK_SEC ?? 60)),
     alertLoginLockedMax: Number(env.ALERT_LOGIN_LOCKED_MAX ?? 5),
     alertAiTaskBacklog: Number(env.ALERT_AI_TASK_BACKLOG ?? 50),

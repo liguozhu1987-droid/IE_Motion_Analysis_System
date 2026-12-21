@@ -1,0 +1,188 @@
+{
+  "version": 1,
+  "status": "demo",
+  "labeler": "demo-fixture",
+  "seed": 20261220,
+  "prompt_version": "LBP-PV1",
+  "note": "结构自检夹具：两版方案均由本仓库人工编写的小样本，不是生产库中人工发布过的历史方案。status=demo 时评测器照常跑分，但门禁按纪律判 SKIPPED（退出码 78）。替换为真实历史两版方案（脱敏）后把 status 改为 verified、labeler 填实际标注人，才允许作为生产基线留档。禁止用 AI 候选反向生成真值。",
+  "cases": [
+    {
+      "case_id": "demo-3s-6ops",
+      "task_id": "demo-task-001",
+      "source_fingerprint": "demo-fp-001",
+      "baseline_plan_id": "demo-plan-001-v1",
+      "ground_truth_plan_id": "demo-plan-001-v2",
+      "labeler": "demo-fixture",
+      "labeled_at": "2026-12-20",
+      "human_accept": true,
+      "takt_s": 30,
+      "stations": [
+        { "station_id": "S01", "station_code": "S01", "station_name": "上料", "seq_no": 1, "operation_mode": "person_only" },
+        { "station_id": "S02", "station_code": "S02", "station_name": "装配", "seq_no": 2, "operation_mode": "person_only" },
+        { "station_id": "S03", "station_code": "S03", "station_name": "检测", "seq_no": 3, "operation_mode": "person_only" }
+      ],
+      "operators": [
+        { "op_code": "OP01", "seq_no": 1, "label": null },
+        { "op_code": "OP02", "seq_no": 2, "label": null }
+      ],
+      "elements": [
+        { "element_id": "e1", "station_id": "S01", "type": "manual" },
+        { "element_id": "e2", "station_id": "S01", "type": "manual" },
+        { "element_id": "e3", "station_id": "S02", "type": "manual" },
+        { "element_id": "e4", "station_id": "S02", "type": "manual" },
+        { "element_id": "e5", "station_id": "S03", "type": "manual" },
+        { "element_id": "e6", "station_id": "S03", "type": "manual" }
+      ],
+      "baseline_items": [
+        { "item_id": "i1", "source_element_id": "e1", "description": "取料", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 10, "station_order": 1, "op_order": 1, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i2", "source_element_id": "e2", "description": "定位", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 12, "station_order": 2, "op_order": 2, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i3", "source_element_id": "e3", "description": "锁付", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 14, "station_order": 3, "op_order": 3, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i4", "source_element_id": "e4", "description": "插线", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 8, "station_order": 4, "op_order": 4, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i5", "source_element_id": "e5", "description": "外观检查", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 6, "station_order": 5, "op_order": 5, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i6", "source_element_id": "e6", "description": "贴标", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 4, "station_order": 6, "op_order": 6, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" }
+      ],
+      "ground_truth_items": [
+        { "item_id": "i1", "source_element_id": "e1", "description": "取料", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 10, "station_order": 1, "op_order": 1, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i2", "source_element_id": "e2", "description": "定位", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 12, "station_order": 2, "op_order": 2, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i3", "source_element_id": "e3", "description": "锁付", "station_id": "S02", "op_code": "OP01", "time_category": "work", "standard_time_s": 14, "station_order": 1, "op_order": 3, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i4", "source_element_id": "e4", "description": "插线", "station_id": "S02", "op_code": "OP02", "time_category": "work", "standard_time_s": 8, "station_order": 2, "op_order": 4, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i5", "source_element_id": "e5", "description": "外观检查", "station_id": "S03", "op_code": "OP01", "time_category": "work", "standard_time_s": 6, "station_order": 1, "op_order": 5, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i6", "source_element_id": "e6", "description": "贴标", "station_id": "S03", "op_code": "OP02", "time_category": "work", "standard_time_s": 4, "station_order": 2, "op_order": 6, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" }
+      ],
+      "llm_calls": []
+    },
+    {
+      "case_id": "demo-4s-8ops",
+      "task_id": "demo-task-002",
+      "source_fingerprint": "demo-fp-002",
+      "baseline_plan_id": "demo-plan-002-v1",
+      "ground_truth_plan_id": "demo-plan-002-v2",
+      "labeler": "demo-fixture",
+      "labeled_at": "2026-12-20",
+      "human_accept": true,
+      "takt_s": 36,
+      "stations": [
+        { "station_id": "S01", "station_code": "S01", "station_name": "上料", "seq_no": 1, "operation_mode": "person_only" },
+        { "station_id": "S02", "station_code": "S02", "station_name": "预装", "seq_no": 2, "operation_mode": "person_only" },
+        { "station_id": "S03", "station_code": "S03", "station_name": "装配", "seq_no": 3, "operation_mode": "person_only" },
+        { "station_id": "S04", "station_code": "S04", "station_name": "检测", "seq_no": 4, "operation_mode": "person_only" }
+      ],
+      "operators": [
+        { "op_code": "OP01", "seq_no": 1, "label": null },
+        { "op_code": "OP02", "seq_no": 2, "label": null },
+        { "op_code": "OP03", "seq_no": 3, "label": null }
+      ],
+      "elements": [
+        { "element_id": "e1", "station_id": "S01", "type": "manual" },
+        { "element_id": "e2", "station_id": "S01", "type": "manual" },
+        { "element_id": "e3", "station_id": "S02", "type": "manual" },
+        { "element_id": "e4", "station_id": "S02", "type": "manual" },
+        { "element_id": "e5", "station_id": "S03", "type": "manual" },
+        { "element_id": "e6", "station_id": "S03", "type": "manual" },
+        { "element_id": "e7", "station_id": "S04", "type": "manual" },
+        { "element_id": "e8", "station_id": "S04", "type": "manual" }
+      ],
+      "baseline_items": [
+        { "item_id": "i1", "source_element_id": "e1", "description": "取料", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 12, "station_order": 1, "op_order": 1, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i2", "source_element_id": "e2", "description": "定位", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 8, "station_order": 2, "op_order": 2, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i3", "source_element_id": "e3", "description": "预装 A", "station_id": "S01", "op_code": "OP03", "time_category": "work", "standard_time_s": 10, "station_order": 3, "op_order": 3, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i4", "source_element_id": "e4", "description": "预装 B", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 10, "station_order": 4, "op_order": 4, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i5", "source_element_id": "e5", "description": "装配 A", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 9, "station_order": 5, "op_order": 5, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i6", "source_element_id": "e6", "description": "装配 B", "station_id": "S01", "op_code": "OP03", "time_category": "work", "standard_time_s": 9, "station_order": 6, "op_order": 6, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i7", "source_element_id": "e7", "description": "检测 A", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 12, "station_order": 7, "op_order": 7, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i8", "source_element_id": "e8", "description": "检测 B", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 10, "station_order": 8, "op_order": 8, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" }
+      ],
+      "ground_truth_items": [
+        { "item_id": "i1", "source_element_id": "e1", "description": "取料", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 12, "station_order": 1, "op_order": 1, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i2", "source_element_id": "e2", "description": "定位", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 8, "station_order": 2, "op_order": 2, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i3", "source_element_id": "e3", "description": "预装 A", "station_id": "S02", "op_code": "OP03", "time_category": "work", "standard_time_s": 10, "station_order": 1, "op_order": 3, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i4", "source_element_id": "e4", "description": "预装 B", "station_id": "S02", "op_code": "OP01", "time_category": "work", "standard_time_s": 10, "station_order": 2, "op_order": 4, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i5", "source_element_id": "e5", "description": "装配 A", "station_id": "S03", "op_code": "OP02", "time_category": "work", "standard_time_s": 9, "station_order": 1, "op_order": 5, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i6", "source_element_id": "e6", "description": "装配 B", "station_id": "S03", "op_code": "OP03", "time_category": "work", "standard_time_s": 9, "station_order": 2, "op_order": 6, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i7", "source_element_id": "e7", "description": "检测 A", "station_id": "S04", "op_code": "OP01", "time_category": "work", "standard_time_s": 12, "station_order": 1, "op_order": 7, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i8", "source_element_id": "e8", "description": "检测 B", "station_id": "S04", "op_code": "OP02", "time_category": "work", "standard_time_s": 10, "station_order": 2, "op_order": 8, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" }
+      ],
+      "llm_calls": []
+    },
+    {
+      "case_id": "demo-2s-4ops",
+      "task_id": "demo-task-003",
+      "source_fingerprint": "demo-fp-003",
+      "baseline_plan_id": "demo-plan-003-v1",
+      "ground_truth_plan_id": "demo-plan-003-v2",
+      "labeler": "demo-fixture",
+      "labeled_at": "2026-12-20",
+      "human_accept": true,
+      "takt_s": 20,
+      "stations": [
+        { "station_id": "S01", "station_code": "S01", "station_name": "上料", "seq_no": 1, "operation_mode": "person_only" },
+        { "station_id": "S02", "station_code": "S02", "station_name": "装配", "seq_no": 2, "operation_mode": "person_only" }
+      ],
+      "operators": [
+        { "op_code": "OP01", "seq_no": 1, "label": null },
+        { "op_code": "OP02", "seq_no": 2, "label": null }
+      ],
+      "elements": [
+        { "element_id": "e1", "station_id": "S01", "type": "manual" },
+        { "element_id": "e2", "station_id": "S01", "type": "manual" },
+        { "element_id": "e3", "station_id": "S02", "type": "manual" },
+        { "element_id": "e4", "station_id": "S02", "type": "manual" }
+      ],
+      "baseline_items": [
+        { "item_id": "i1", "source_element_id": "e1", "description": "取料", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 9, "station_order": 1, "op_order": 1, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i2", "source_element_id": "e2", "description": "定位", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 9, "station_order": 2, "op_order": 2, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i3", "source_element_id": "e3", "description": "锁付", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 8, "station_order": 3, "op_order": 3, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i4", "source_element_id": "e4", "description": "贴标", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 8, "station_order": 4, "op_order": 4, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" }
+      ],
+      "ground_truth_items": [
+        { "item_id": "i1", "source_element_id": "e1", "description": "取料", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 9, "station_order": 1, "op_order": 1, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i2", "source_element_id": "e2", "description": "定位", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 9, "station_order": 2, "op_order": 2, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i3", "source_element_id": "e3", "description": "锁付", "station_id": "S02", "op_code": "OP01", "time_category": "work", "standard_time_s": 8, "station_order": 1, "op_order": 3, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i4", "source_element_id": "e4", "description": "贴标", "station_id": "S02", "op_code": "OP02", "time_category": "work", "standard_time_s": 8, "station_order": 2, "op_order": 4, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" }
+      ],
+      "llm_calls": []
+    },
+    {
+      "case_id": "demo-3s-5ops",
+      "task_id": "demo-task-004",
+      "source_fingerprint": "demo-fp-004",
+      "baseline_plan_id": "demo-plan-004-v1",
+      "ground_truth_plan_id": "demo-plan-004-v2",
+      "labeler": "demo-fixture",
+      "labeled_at": "2026-12-20",
+      "human_accept": true,
+      "takt_s": 30,
+      "stations": [
+        { "station_id": "S01", "station_code": "S01", "station_name": "上料", "seq_no": 1, "operation_mode": "person_only" },
+        { "station_id": "S02", "station_code": "S02", "station_name": "装配", "seq_no": 2, "operation_mode": "person_only" },
+        { "station_id": "S03", "station_code": "S03", "station_name": "检测", "seq_no": 3, "operation_mode": "person_only" }
+      ],
+      "operators": [
+        { "op_code": "OP01", "seq_no": 1, "label": null },
+        { "op_code": "OP02", "seq_no": 2, "label": null }
+      ],
+      "elements": [
+        { "element_id": "e1", "station_id": "S01", "type": "manual" },
+        { "element_id": "e2", "station_id": "S01", "type": "manual" },
+        { "element_id": "e3", "station_id": "S02", "type": "manual" },
+        { "element_id": "e4", "station_id": "S02", "type": "manual" },
+        { "element_id": "e5", "station_id": "S03", "type": "manual" }
+      ],
+      "baseline_items": [
+        { "item_id": "i1", "source_element_id": "e1", "description": "取料", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 9, "station_order": 1, "op_order": 1, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i2", "source_element_id": "e2", "description": "定位", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 6, "station_order": 2, "op_order": 2, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i3", "source_element_id": "e3", "description": "锁付", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 11, "station_order": 3, "op_order": 3, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i4", "source_element_id": "e4", "description": "插线", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 7, "station_order": 4, "op_order": 4, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i5", "source_element_id": "e5", "description": "外观检查", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 8, "station_order": 5, "op_order": 5, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" }
+      ],
+      "ground_truth_items": [
+        { "item_id": "i1", "source_element_id": "e1", "description": "取料", "station_id": "S01", "op_code": "OP01", "time_category": "work", "standard_time_s": 9, "station_order": 1, "op_order": 1, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i2", "source_element_id": "e2", "description": "定位", "station_id": "S01", "op_code": "OP02", "time_category": "work", "standard_time_s": 6, "station_order": 2, "op_order": 2, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i3", "source_element_id": "e3", "description": "锁付", "station_id": "S02", "op_code": "OP01", "time_category": "work", "standard_time_s": 11, "station_order": 1, "op_order": 3, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i4", "source_element_id": "e4", "description": "插线", "station_id": "S02", "op_code": "OP02", "time_category": "work", "standard_time_s": 7, "station_order": 2, "op_order": 4, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" },
+        { "item_id": "i5", "source_element_id": "e5", "description": "外观检查", "station_id": "S03", "op_code": "OP01", "time_category": "work", "standard_time_s": 8, "station_order": 1, "op_order": 5, "parallel_group": null, "wait_mode": null, "walk_from_station_id": null, "walk_to_station_id": null, "operator_required": 0, "activity_kind": "cycle", "frequency_qty": 1, "frequency_unit": "cycle", "station_operation_mode": "person_only" }
+      ],
+      "llm_calls": []
+    }
+  ]
+}

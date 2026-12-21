@@ -1,9 +1,9 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { Logger } from '@nestjs/common';
 import { AppConfig } from '../config/configuration';
 import { loadCapacityConfig } from '../../modules/videos/derivative-capacity';
+import { probeFfmpeg } from '../../modules/videos/ffmpeg-health';
 
 /**
  * 启动自检（P0-3）：
@@ -25,17 +25,28 @@ export interface CheckItem {
 }
 
 function ffmpegStatus(env: NodeJS.ProcessEnv): { ok: boolean; detail: string } {
-  const candidates = [
+  const candidates: string[] = [
     env.FFMPEG_BIN,
     path.resolve(process.cwd(), 'bin', 'ffmpeg.exe'),
     path.resolve(process.cwd(), 'bin', 'ffmpeg'),
   ].filter((p): p is string => !!p);
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const packaged = require('ffmpeg-static') as string | null;
+    if (packaged) candidates.push(packaged);
+  } catch { /* SEA 包通过随包 bin/ffmpeg.exe 提供 */ }
+  candidates.push('ffmpeg');
+  const failures: string[] = [];
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return { ok: true, detail: candidate };
+    if (candidate !== 'ffmpeg' && !fs.existsSync(candidate)) continue;
+    const probe = probeFfmpeg(candidate);
+    if (probe.ok) return { ok: true, detail: `${candidate} (${probe.detail})` };
+    failures.push(`${candidate}: ${probe.detail}`);
   }
-  const probe = spawnSync('ffmpeg', ['-version'], { timeout: 5000, encoding: 'utf8' });
-  if (probe.status === 0) return { ok: true, detail: 'PATH 中的 ffmpeg' };
-  return { ok: false, detail: (probe.error as Error | undefined)?.message ?? '未找到 ffmpeg' };
+  return {
+    ok: false,
+    detail: failures.length > 0 ? failures.join(' | ') : '未找到 ffmpeg',
+  };
 }
 
 function dirWritable(dir: string): { ok: boolean; detail: string } {

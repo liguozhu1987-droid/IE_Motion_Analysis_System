@@ -5,6 +5,7 @@ import {
 import {
   api,
   ApiError,
+  type LineBalanceAiProposalResult,
   type LineBalancePlanAnalysis,
   type LineBalancePlanBundle,
   type LineBalancePlanItem,
@@ -18,6 +19,7 @@ import LineBalancePlanCharts, {
   PlanWctTimelineAxis,
   PlanWctTimelineCell,
 } from '../components/LineBalancePlanCharts';
+import LineBalanceAiProposalPanel from '../components/LineBalanceAiProposalPanel';
 import AssignmentColumnFilter, { type AssignmentFilterOption } from '../components/AssignmentColumnFilter';
 import SelectMenu from '../components/SelectMenu';
 import {
@@ -29,7 +31,7 @@ import {
   isOperatorAssignablePlanItem,
   movePlanItemWithinOperator,
   normalizePlanCode,
-  planCumulativeCtByItemKey,
+  planStationCtByItemKey,
   planCodeRowBackgrounds,
   planWctTimeCells,
 } from '../line-balance-plan-utils';
@@ -193,6 +195,9 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
   const [removalHistoryError, setRemovalHistoryError] = useState<string | null>(null);
   const [removalHistoryPage, setRemovalHistoryPage] = useState(1);
   const [removalHistoryTotal, setRemovalHistoryTotal] = useState(0);
+  const [aiResult, setAiResult] = useState<LineBalanceAiProposalResult | null>(null);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
 
   const installBundle = useCallback((next: LineBalancePlanBundle) => {
     setBundle(next);
@@ -212,6 +217,9 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
     setRemoveTargetKey(null);
     setRemovalReason('');
     setActiveTab('assignment');
+    setAiResult(null);
+    setAiError(null);
+    setAiBusy(false);
   }, []);
 
   const refreshPlans = useCallback(async (selectPlanId?: string) => {
@@ -618,6 +626,76 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
     }
   };
 
+  const generateAiProposal = async () => {
+    if (!bundle) return;
+    setAiBusy(true);
+    setAiError(null);
+    setMessage(null);
+    try {
+      const result = await api.aiProposeLineBalancePlan(taskId, bundle.plan.plan_id, {
+        apply: false,
+        baseline_version_no: Number(bundle.plan.version_no),
+      });
+      setAiResult(result);
+      setMessage(result.accepted ? 'AI 提案已生成，请评审后决定是否采纳。' : 'AI 提案未通过校验，已按规则拒绝并留痕。');
+    } catch (cause) {
+      setAiResult(null);
+      setAiError(readError(cause));
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const acceptAiProposal = async () => {
+    if (!bundle || !aiResult?.proposal) return;
+    setAiBusy(true);
+    setAiError(null);
+    setMessage(null);
+    try {
+      const result = await api.aiProposeLineBalancePlan(taskId, bundle.plan.plan_id, {
+        apply: true,
+        proposal: aiResult.proposal,
+        proposal_hash: aiResult.proposal_hash,
+        baseline_version_no: Number(bundle.plan.version_no),
+      });
+      if (!result.applied || !result.plan_id) {
+        setAiResult(result);
+        setMessage(result.accepted ? '提案已记录，但未生成草稿。' : '提案未通过校验，已按规则拒绝并留痕。');
+        return;
+      }
+      const next = await api.lineBalancePlan(taskId, result.plan_id);
+      installBundle(next);
+      await refreshPlans(result.plan_id);
+      setMessage(`已按 AI 提案生成 v${next.plan.version_no} 草稿「${next.plan.plan_name}」，可在上方版本链查看来源。`);
+    } catch (cause) {
+      setAiError(readError(cause));
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const discardAiProposal = async (reason: string) => {
+    if (!bundle || !aiResult?.proposal) return;
+    setAiBusy(true);
+    setAiError(null);
+    setMessage(null);
+    try {
+      await api.aiProposeLineBalancePlan(taskId, bundle.plan.plan_id, {
+        discard: true,
+        discard_reason: reason.trim() || undefined,
+        proposal: aiResult.proposal,
+        proposal_hash: aiResult.proposal_hash,
+        baseline_version_no: Number(bundle.plan.version_no),
+      });
+      setAiResult(null);
+      setMessage('已丢弃该 AI 提案，决定与原因已写入审计。');
+    } catch (cause) {
+      setAiError(readError(cause));
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
   const deletePlan = async () => {
     if (!bundle) return;
     setBusy(true);
@@ -718,15 +796,11 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
     [assignmentDisplayRows, stationById],
   );
   const stationCtByItemKey = useMemo(
-    () => planCumulativeCtByItemKey(assignmentDisplayRows.map(({ item }) => ({
-      client_key: item.client_key,
-      station_code: stationById.get(item.station_id)?.station_code ?? item.station_code_snapshot ?? null,
-      time_category: item.time_category,
-      standard_time_s: item.standard_time_s,
-      source_actor_kind: item.source_actor_kind,
-      station_operation_mode: item.station_operation_mode,
-    }))),
-    [assignmentDisplayRows, stationById],
+    () => planStationCtByItemKey(
+      assignmentDisplayRows.map(({ item }) => ({ client_key: item.client_key, station_id: item.station_id })),
+      assignmentAnalysis?.station_rows ?? [],
+    ),
+    [assignmentDisplayRows, assignmentAnalysis],
   );
   const sourceIsCurrent = previewSourceIsCurrent ?? bundle?.source_is_current ?? false;
   const validationIssues = draftTouched ? previewAnalysis?.issues ?? [] : bundle?.analysis.issues ?? [];
@@ -818,9 +892,23 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
             <div><span>客户 Takt</span><strong>{activeAnalysis?.takt_s === null ? '待确认' : `${Number(activeAnalysis?.takt_s).toFixed(2)} s`}</strong></div>
             <div><span>全线瓶颈</span><strong>{Number(activeAnalysis?.line_bottleneck_s ?? 0).toFixed(2)} s</strong></div>
             <div><span>工位平衡率</span><strong>{Number(activeAnalysis?.station_balance_rate ?? 0).toFixed(1)}%</strong></div>
+            <div title="平滑指数 SX = √Σ(工位最大 CT − 各工位 CT)²，基于工位 CT 计算，0 表示各工位负荷完全一致"><span>平滑指数 SX</span><strong>{Number(activeAnalysis?.smoothness_index ?? 0).toFixed(2)}</strong></div>
             <div><span>人员平衡率</span><strong>{Number(activeAnalysis?.operator_balance_rate ?? 0).toFixed(1)}%</strong></div>
             <div><span>瓶颈 / Takt</span><strong>{activeAnalysis?.takt_load_pct === null ? '—' : `${Number(activeAnalysis?.takt_load_pct ?? 0).toFixed(1)}%`}</strong></div>
           </section>
+
+          {canEdit && (
+            <LineBalanceAiProposalPanel
+              result={aiResult}
+              busy={aiBusy}
+              error={aiError}
+              disabled={draftTouched || pendingRemovals.length > 0 || busy}
+              onGenerate={() => void generateAiProposal()}
+              onAccept={() => void acceptAiProposal()}
+              onDiscard={(reason) => void discardAiProposal(reason)}
+              onClose={() => { setAiResult(null); setAiError(null); }}
+            />
+          )}
 
           {draftTouched && (
             <div className="lbp-preview-status" role="status">
@@ -967,7 +1055,7 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
                 <div className="lbp-section-heading">
                   <div>
                     <h2 id="lbp-operations-title">计划作业分配</h2>
-                    <p>时间类别按动作标准自动匹配；频次保留来源属性，不参与本方案计算；工位 CT 按相同 Code 的显示顺序累计 Work/Walk/Wait（含本行），Machine 不计入 CT。</p>
+                    <p>时间类别按动作标准自动匹配；频次保留来源属性，不参与本方案计算；工位 CT 取当前分析中该工位的完整循环节拍（同一并行阶段取最大值，设备辅助时间不计入），与平衡图同源；草稿编辑后待预览完成再显示。</p>
                   </div>
                   <button type="button" className="btn ghost sm" onClick={addItem}>添加计划作业</button>
                 </div>
@@ -1346,7 +1434,7 @@ export default function LineBalancePlanPage({ taskId, initialPlanId }: Props) {
               <div className="lbp-section-heading">
                 <div>
                   <h2 id="lbp-readonly-assignments-title">OP 作业分配</h2>
-                  <p>OP 为方案中的人员编号；工位 CT 按相同 Code 的表格行序累计，WCT 显示方案排程。</p>
+                  <p>OP 为方案中的人员编号；工位 CT 取自当前分析结果（与平衡图同源，同一并行阶段取最大值）；WCT 显示方案排程。</p>
                 </div>
               </div>
               <ul className="lbp-wct-legend lbp-inline-wct-legend" aria-label="WCT 时间类别图例">

@@ -1,0 +1,324 @@
+{
+  "generated_at": "2026-12-20T02:56:49.227Z",
+  "seed": 20261220,
+  "fixture": "deliverables/line-balance/eval/fixtures.json",
+  "fixture_status": "demo",
+  "labeler": "demo-fixture",
+  "prompt_version": "LBP-PV1",
+  "case_count": 4,
+  "metrics": {
+    "hard_constraint_rate": 1,
+    "executable_ratio": 1,
+    "time_conservation_rate": 1,
+    "non_degradation_rate": 1,
+    "human_gap_pass_rate": 1,
+    "parse_failure_rate": null,
+    "human_acceptance_rate": 1
+  },
+  "rows": [
+    {
+      "key": "hard_constraint_rate",
+      "label": "硬约束通过率",
+      "target": 1,
+      "comparator": "gte",
+      "applicable": true,
+      "actual": 1,
+      "passed": true,
+      "note": null
+    },
+    {
+      "key": "executable_ratio",
+      "label": "提案可执行率",
+      "target": 0.98,
+      "comparator": "gte",
+      "applicable": true,
+      "actual": 1,
+      "passed": true,
+      "note": null
+    },
+    {
+      "key": "time_conservation_rate",
+      "label": "工时守恒通过率",
+      "target": 1,
+      "comparator": "gte",
+      "applicable": true,
+      "actual": 1,
+      "passed": true,
+      "note": null
+    },
+    {
+      "key": "non_degradation_rate",
+      "label": "指标不劣化率",
+      "target": 1,
+      "comparator": "gte",
+      "applicable": true,
+      "actual": 1,
+      "passed": true,
+      "note": null
+    },
+    {
+      "key": "human_gap_pass_rate",
+      "label": "与人工方案差距（top-1 在 5% 内）",
+      "target": 1,
+      "comparator": "gte",
+      "applicable": true,
+      "actual": 1,
+      "passed": true,
+      "note": null
+    },
+    {
+      "key": "parse_failure_rate",
+      "label": "解析失败率",
+      "target": 0.02,
+      "comparator": "lte",
+      "applicable": false,
+      "actual": null,
+      "passed": false,
+      "note": "夹具未记录 LLM 调用 / 人工评审标签，本项计为 N/A"
+    },
+    {
+      "key": "human_acceptance_rate",
+      "label": "人工评审通过率",
+      "target": 0.7,
+      "comparator": "gte",
+      "applicable": true,
+      "actual": 1,
+      "passed": true,
+      "note": null
+    }
+  ],
+  "acceptance": {
+    "accepted": 6,
+    "total": 6
+  },
+  "cases": [
+    {
+      "case_id": "demo-3s-6ops",
+      "task_id": "demo-task-001",
+      "labeler": "demo-fixture",
+      "baseline_plan_id": "demo-plan-001-v1",
+      "ground_truth_plan_id": "demo-plan-001-v2",
+      "takt_s": 30,
+      "human_accept": true,
+      "candidate_key": "balance-first",
+      "infeasible_reason": null,
+      "baseline": {
+        "bottleneck_s": 54,
+        "smoothness_index": 76.37,
+        "station_balance_rate": 33.33
+      },
+      "truth": {
+        "bottleneck_s": 30,
+        "smoothness_index": 12,
+        "score_total": 85.21
+      },
+      "pass": {
+        "hard_constraint": true,
+        "time_conservation": true,
+        "non_degradation": true,
+        "human_gap": true
+      },
+      "operations": {
+        "total": 7,
+        "executable": 7,
+        "dropped": 0
+      },
+      "violations": [],
+      "score": {
+        "total": 84.61,
+        "reference_total": 45,
+        "passed_gate": true,
+        "bottleneck": {
+          "baseline": 54,
+          "candidate": 30,
+          "delta": -24
+        },
+        "smoothness": {
+          "baseline": 76.37,
+          "candidate": 8.94,
+          "delta": -67.43
+        },
+        "balance": {
+          "baseline": 33.33,
+          "candidate": 60,
+          "delta": 26.67
+        },
+        "changed_item_count": 6
+      },
+      "error": null,
+      "proposal_hash": "cd414670eb7c2cd59fbc5fb51cb8f14b92310d1f8c21ee85a7ab1e4720df9c55",
+      "llm_calls": []
+    },
+    {
+      "case_id": "demo-4s-8ops",
+      "task_id": "demo-task-002",
+      "labeler": "demo-fixture",
+      "baseline_plan_id": "demo-plan-002-v1",
+      "ground_truth_plan_id": "demo-plan-002-v2",
+      "takt_s": 36,
+      "human_accept": true,
+      "candidate_key": "balance-first",
+      "infeasible_reason": null,
+      "baseline": {
+        "bottleneck_s": 80,
+        "smoothness_index": 138.56,
+        "station_balance_rate": 25
+      },
+      "truth": {
+        "bottleneck_s": 34,
+        "smoothness_index": 4.9,
+        "score_total": 89.21
+      },
+      "pass": {
+        "hard_constraint": true,
+        "time_conservation": true,
+        "non_degradation": true,
+        "human_gap": true
+      },
+      "operations": {
+        "total": 10,
+        "executable": 10,
+        "dropped": 0
+      },
+      "violations": [],
+      "score": {
+        "total": 88.21,
+        "reference_total": 45,
+        "passed_gate": true,
+        "bottleneck": {
+          "baseline": 80,
+          "candidate": 34,
+          "delta": -46
+        },
+        "smoothness": {
+          "baseline": 138.56,
+          "candidate": 4.9,
+          "delta": -133.66
+        },
+        "balance": {
+          "baseline": 25,
+          "candidate": 58.82,
+          "delta": 33.82
+        },
+        "changed_item_count": 8
+      },
+      "error": null,
+      "proposal_hash": "624ea71f94935f24d83a0017b76bd9ed4faa39c7b03423135ea715094fc1e2a2",
+      "llm_calls": []
+    },
+    {
+      "case_id": "demo-2s-4ops",
+      "task_id": "demo-task-003",
+      "labeler": "demo-fixture",
+      "baseline_plan_id": "demo-plan-003-v1",
+      "ground_truth_plan_id": "demo-plan-003-v2",
+      "takt_s": 20,
+      "human_accept": true,
+      "candidate_key": "balance-first",
+      "infeasible_reason": null,
+      "baseline": {
+        "bottleneck_s": 34,
+        "smoothness_index": 34,
+        "station_balance_rate": 50
+      },
+      "truth": {
+        "bottleneck_s": 18,
+        "smoothness_index": 2,
+        "score_total": 88.31
+      },
+      "pass": {
+        "hard_constraint": true,
+        "time_conservation": true,
+        "non_degradation": true,
+        "human_gap": true
+      },
+      "operations": {
+        "total": 4,
+        "executable": 4,
+        "dropped": 0
+      },
+      "violations": [],
+      "score": {
+        "total": 87.31,
+        "reference_total": 45,
+        "passed_gate": true,
+        "bottleneck": {
+          "baseline": 34,
+          "candidate": 18,
+          "delta": -16
+        },
+        "smoothness": {
+          "baseline": 34,
+          "candidate": 2,
+          "delta": -32
+        },
+        "balance": {
+          "baseline": 50,
+          "candidate": 94.44,
+          "delta": 44.44
+        },
+        "changed_item_count": 4
+      },
+      "error": null,
+      "proposal_hash": "8b01d8ef71b156532c8d8859144fc12eec47f6ddc1dfba6557f7bcb095c335f5",
+      "llm_calls": []
+    },
+    {
+      "case_id": "demo-3s-5ops",
+      "task_id": "demo-task-004",
+      "labeler": "demo-fixture",
+      "baseline_plan_id": "demo-plan-004-v1",
+      "ground_truth_plan_id": "demo-plan-004-v2",
+      "takt_s": 30,
+      "human_accept": true,
+      "candidate_key": "balance-first",
+      "infeasible_reason": null,
+      "baseline": {
+        "bottleneck_s": 41,
+        "smoothness_index": 57.98,
+        "station_balance_rate": 33.33
+      },
+      "truth": {
+        "bottleneck_s": 28,
+        "smoothness_index": 10.44,
+        "score_total": 80.73
+      },
+      "pass": {
+        "hard_constraint": true,
+        "time_conservation": true,
+        "non_degradation": true,
+        "human_gap": true
+      },
+      "operations": {
+        "total": 6,
+        "executable": 6,
+        "dropped": 0
+      },
+      "violations": [],
+      "score": {
+        "total": 80.84,
+        "reference_total": 49,
+        "passed_gate": true,
+        "bottleneck": {
+          "baseline": 41,
+          "candidate": 28,
+          "delta": -13
+        },
+        "smoothness": {
+          "baseline": 57.98,
+          "candidate": 4,
+          "delta": -53.98
+        },
+        "balance": {
+          "baseline": 33.33,
+          "candidate": 48.81,
+          "delta": 15.48
+        },
+        "changed_item_count": 5
+      },
+      "error": null,
+      "proposal_hash": "8570ee996f3f5912e70912ce676557e3c699247d469601c870c3907de72b7fb8",
+      "llm_calls": []
+    }
+  ]
+}
